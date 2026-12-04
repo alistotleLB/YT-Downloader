@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/alistotleLB/YT-Downloader/releases/latest/download/YT-Downloader-Windows.zip"><img src="https://img.shields.io/badge/Download%20for%20Windows-5B8CFF?style=for-the-badge&logo=windows&logoColor=white" alt="Download YT Downloader for Windows" height="44"></a>
+  <a href="https://github.com/alistotleLB/YT-Downloader/releases/latest/download/YT-Downloader-Setup.exe"><img src="https://img.shields.io/badge/Download%20for%20Windows-5B8CFF?style=for-the-badge&logo=windows&logoColor=white" alt="Download YT Downloader for Windows" height="44"></a>
 </p>
 
 <p align="center">
@@ -21,12 +21,14 @@
 
 ## Download and start
 
-1. Click **Download for Windows** above. You get one file, `YT-Downloader-Windows.zip`.
-2. Right-click the file and choose **Extract All…**, then **Extract**.
-3. Open the new **YT Downloader** folder and double-click **YT Downloader.exe**.
-4. If Windows says "Windows protected your PC", click **More info**, then **Run anyway**. This appears because the app is new and not signed. It only happens the first time.
+1. Click **Download for Windows** above. You get one file, `YT-Downloader-Setup.exe`.
+2. Open it (in your browser's downloads, or your **Downloads** folder).
+3. If Windows says "Windows protected your PC", click **More info**, then **Run anyway**. This appears because the app is new and not signed.
+4. Click **Install**, then **Finish**. YT Downloader opens, and you'll find it in the Start menu and on your desktop from now on.
 
-The app opens with a short tour that points at the four things you need. That's it: nothing is installed, and you can move the folder anywhere (keep everything in it together).
+No administrator password is needed. The app opens with a short tour that points at the four things you need.
+
+Prefer nothing installed? Get [`YT-Downloader-Windows.zip`](https://github.com/alistotleLB/YT-Downloader/releases/latest/download/YT-Downloader-Windows.zip) instead, extract it and double-click **YT Downloader.exe**. That portable copy doesn't update itself.
 
 ![YT Downloader with a video looked up, one download in progress and two finished](docs/images/main-window.png)
 
@@ -53,7 +55,7 @@ Files go to **Downloads\YT Downloader** unless you choose another folder with **
 
 YouTube changes often, and the download engine inside the app (yt-dlp) has to keep up. The bottom of the window always shows its status: a green dot means up to date, amber means an update is out.
 
-Click it, or **About**, to see the installed and newest versions and what changed. When a new version of YT Downloader itself is published, About says so and gives you a button to get it. After you update, the app shows you once what's new.
+Click it, or **About**, to see the installed and newest versions and what changed. When a new version of YT Downloader itself is published, the app downloads it in the background. About then shows what's new in it and a **Restart to update** button: the app closes, updates and opens again by itself. After you update, the app shows you once what's new.
 
 | First-run tour | About |
 | --- | --- |
@@ -71,22 +73,25 @@ Click it, or **About**, to see the installed and newest versions and what change
 Only download videos you made, that are licensed for reuse, or that you otherwise have permission to save. Downloading can be against YouTube's terms.
 
 **The Version list only goes up to 360p.**
-A yellow message under the preview explains why. Click **Engine check** at the bottom: it tests the parts the app needs. If something is missing, download the app again and extract it fresh.
+A yellow message under the preview explains why. Click **Engine check** at the bottom: it tests the parts the app needs. If something is missing, download the installer again and run it.
 
 **Downloads stopped working after a while.**
-YouTube probably changed something. Open **About**: if a newer YT Downloader is out, click the button to get it. The downloaded app carries its own engine, so a new version is how it catches up.
+YouTube probably changed something. Open **About**: if a newer YT Downloader is out, click **Restart to update**. The app carries its own engine, so a new version is how it catches up.
+
+**How do I remove it?**
+Open **Settings**, then **Apps**, then **Installed apps**, find YT Downloader and choose **Uninstall**. Your downloaded videos stay where they are.
 
 **A video says it's members-only or asks you to sign in.**
 Pick your browser under **Sign-in from** and try again. Firefox works most reliably; close Chrome first if you use it.
 
 **Something went wrong. What do I send?**
-The file `YT Downloader.log` in the app's folder records every lookup and download. It contains the links you used, so check it before sending it to anyone.
+The file `YT Downloader.log` records every lookup and download. In the installed app it's in `%APPDATA%\YT Downloader` (paste that into the File Explorer address bar); in the portable copy it's next to the exe. It contains the links you used, so check it before sending it to anyone.
 
 ## Known limitations
 
 - Windows only.
-- The app isn't signed, so Windows warns you the first time you open it (see step 4 above).
-- In the downloaded app, **Update engine** is switched off: get a newer YT Downloader instead. People who run the app from its source files (see below) can update the engine from About.
+- The app isn't signed, so Windows warns you the first time you open the installer (see step 3 above).
+- In the downloaded app, **Update engine** is switched off: new versions of YT Downloader bring the newest engine. People who run the app from its source files (see below) can update the engine from About.
 
 ## For developers
 

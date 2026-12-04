@@ -1,6 +1,6 @@
 # YT Downloader: where things stand
 
-**Version 1.5.0** (2026-12-04). Under git since the 2026-12-04 audit; no GitHub repo yet.
+**Version 1.6.0** (2026-12-04). Public repo github.com/alistotleLB/YT-Downloader.
 
 ## Design direction
 Inherited dark tool look (from `app.py` tokens): near-black navy surfaces (#0E1016 / #161A24 / #1C2130, borders #262C3C), one blue accent #5B8CFF for actions and selection, green / amber / red only for status; Segoe UI; rounded 10–16 px cards; one column in task order (link → preview → options → Download → queue); signature element: the preview card with the video's real version list.
@@ -19,6 +19,12 @@ Inherited dark tool look (from `app.py` tokens): near-black navy surfaces (#0E10
 ## Published (2026-12-04)
 - Public repo github.com/alistotleLB/YT-Downloader (MIT, Ali's choice), README with screenshots from `tests/visual.py` (20, 21, 11), release v1.5.0 with `YT-Downloader-Windows.zip`.
 - About checks GitHub's latest release at start: "This is the newest version" / "Version X is out" with a "Get X" button that opens the release page; the footer adds "New version X — see About".
+
+## 1.6.0: installable app (2026-12-04)
+- NSIS installer `YT-Downloader-Setup.exe` (`installer\`), built by `build_exe.bat` with the portable zip into `dist\release\`. Per-user into `%LOCALAPPDATA%\Programs\YT Downloader`, no admin, Start menu + desktop shortcuts, Installed apps entry, skinned in the app's navy/blue with drawn sidebar and header pictures, finishes with "Open YT Downloader". Uninstall keeps settings and downloads.
+- Installed copies keep settings and log in `%APPDATA%\YT Downloader`.
+- Self-update for installed copies: downloads the new installer in the background, About shows progress, "Restart to update" and "See what's new" (from the release notes). The portable zip says it doesn't update itself.
+- `tests\check_installer.py`: install, open, update while open, remove, all on the hidden desktop.
 
 ## Not done yet
 - The exe isn't code-signed (SmartScreen warning on first start, explained in the README).

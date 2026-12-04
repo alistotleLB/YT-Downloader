@@ -396,6 +396,51 @@ def first_run_screen():
     assert s({"tour_seen": True, "last_version_seen": "1.6.0"}, True, "1.5.0") is None, "older build: nothing"
 
 
+@check
+def app_release():
+    """The newest release as GitHub describes it: version, installer link, What's new items."""
+    import pathlib
+
+    import appinfo
+
+    repo = "alistotleLB/YT-Downloader"
+    setup = f"https://github.com/{repo}/releases/download/v1.6.0/YT-Downloader-Setup.exe"
+    body = ("# YT Downloader 1.6.0\n\nIntro.\n\n## Download\n\n- not this\n\n## What's new\n\n"
+            "- **Installer:** install it like any app.\n- **Updates itself:** in the background.\n\n"
+            "## Known issues\n\n- not this either\n")
+    data = {"tag_name": "v1.6.0", "html_url": f"https://github.com/{repo}/releases/tag/v1.6.0", "body": body,
+            "assets": [{"name": "YT-Downloader-Windows.zip", "browser_download_url": setup[:-21] + "Windows.zip"},
+                       {"name": "YT-Downloader-Setup.exe", "browser_download_url": setup}]}
+    r = appinfo.parse_release(data, repo)
+    assert r["version"] == "1.6.0" and r["setup_url"] == setup, r
+    assert r["notes"] == [("Installer", "install it like any app."), ("Updates itself", "in the background.")], r
+    data["assets"][1]["browser_download_url"] = "https://example.com/YT-Downloader-Setup.exe"
+    assert appinfo.parse_release(data, repo)["setup_url"] is None, "an installer from anywhere else is ignored"
+    data["assets"] = []
+    assert appinfo.parse_release(dict(data, body=""), repo)["notes"] == []
+    # Installed copies are recognised by the uninstaller the installer writes next to the exe.
+    d = tempfile.mkdtemp(dir=TMP)
+    assert not appinfo.is_installed(d)
+    open(os.path.join(d, appinfo.UNINSTALLER), "wb").close()
+    assert appinfo.is_installed(d)
+    # Downloading: a whole installer is kept; a file that isn't one is refused and nothing is left behind.
+    good = os.path.join(d, "good.exe")
+    with open(good, "wb") as f:
+        f.write(b"MZ" + b"\0" * 1_200_000)
+    seen = []
+    out = appinfo.download_file(pathlib.Path(good).as_uri(), os.path.join(d, "got.exe"), seen.append)
+    assert os.path.getsize(out) == 1_200_002 and seen and seen[-1] == 1.0, seen[-3:]
+    bad = os.path.join(d, "bad.html")
+    with open(bad, "wb") as f:
+        f.write(b"<html>" + b"x" * 1_200_000)
+    try:
+        appinfo.download_file(pathlib.Path(bad).as_uri(), os.path.join(d, "bad.exe"))
+        raise AssertionError("a non-installer was accepted")
+    except OSError:
+        pass
+    assert not os.path.exists(os.path.join(d, "bad.exe")) and not os.path.exists(os.path.join(d, "bad.exe.part"))
+
+
 # --------------------------------------------------------------------------- #
 # Real downloads (opt-in): a 19-second public clip, small qualities
 # --------------------------------------------------------------------------- #

@@ -274,6 +274,31 @@ def inside(argv) -> int:
         shot("19", "footer-update-available")
         a.open_about()
         about_shot("14", "about-update-available")
+        # The installed app updates itself: downloading, couldn't download, ready, and What's new before it.
+        app.INSTALLED = True
+        a.app_release = {"setup_url": "https://github.com/alistotleLB/YT-Downloader/releases/download/v9.9.0/"
+                                      "YT-Downloader-Setup.exe",
+                         "notes": [("Faster lookups", "a video's versions appear about twice as fast."),
+                                   ("Clearer errors", "when YouTube refuses a video, the row says why.")]}
+        a._app_dl_event("downloading", "9.9.0", 0.42)
+        about_shot("22", "about-app-downloading")
+        a._app_dl_event("failed", "9.9.0", "timed out")
+        about_shot("23", "about-app-download-failed")
+        a._app_dl_event("ready", "9.9.0", "C:\\Nowhere\\YT-Downloader-Setup-9.9.0.exe")
+        a._app_dl_event("downloading", "9.9.0", 0.9)  # a late progress tick must not undo "ready"
+        assert a.app_dl[0] == "ready", a.app_dl
+        assert a.about.app_upd_btn.cget("text") == "Restart to update"
+        about_shot("24", "about-app-ready")
+        shot("25", "footer-app-ready")
+        before = set(a.about.winfo_children())
+        a.show_update_notes()
+        settle(0.4)
+        notes = [w for w in a.about.winfo_children() if w not in before and isinstance(w, app.ConfirmDialog)]
+        assert notes and "Faster lookups" in notes[0].body.cget("text"), "See what's new did not open"
+        shot("26", "update-whats-new", notes[0])
+        notes[0].destroy()
+        app.INSTALLED = False
+        a.app_dl, a.app_release = ("idle",), {}
         a._set_engine("updating")
         about_shot("15", "about-updating")
         a._app_checked(app.APP_VERSION, "https://github.com/x/y", None)  # back to "newest version"

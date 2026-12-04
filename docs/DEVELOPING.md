@@ -8,7 +8,12 @@ Double-click `run.bat`. The first time it creates a private `.venv` and installs
 
 ## Build the Windows app
 
-Run `build_exe.bat` (after `run.bat` has created `.venv`). It updates the engine, bundles everything with PyInstaller into `dist\YT Downloader\`, copies `deno.exe` next to the exe and checks it starts. Zip that folder for a release (`YT-Downloader-Windows.zip`, with the folder inside).
+Run `build_exe.bat` (after `run.bat` has created `.venv`; needs [NSIS](https://nsis.sourceforge.io): `winget install NSIS.NSIS`). It updates the engine, bundles everything with PyInstaller into `dist\YT Downloader\`, copies `deno.exe` next to the exe and checks it starts, then builds into `dist\release\`:
+
+- `YT-Downloader-Setup.exe`, the installer (`installer\YT Downloader.nsi`; its pictures are drawn by `installer\prepare.py` in the app's colours). Per-user, no admin, into `%LOCALAPPDATA%\Programs\YT Downloader`, with Start menu and desktop shortcuts and an Installed apps entry. `/UPDATE` is what the app's "Restart to update" uses.
+- `YT-Downloader-Windows.zip`, the portable copy (the folder inside).
+
+`build_exe.bat nopause` skips the final "press a key".
 
 ## Checks
 
@@ -24,8 +29,13 @@ Offline checks of file names, options, error wording, clean-up, the download hel
 ```
 Runs the real window on a hidden Windows desktop and saves screenshots to `dist\visual\`. Fails if a window of ours ever becomes the foreground window. `--only 03` takes one screen; `--exe` tests the built exe (fresh install, second start, first start after an update).
 
+```powershell
+.venv\Scripts\python.exe tests\check_installer.py
+```
+Runs the real installer on the hidden desktop: installs like a person would (into a temporary folder), checks the app opens with its settings in AppData, updates it with `/UPDATE` while it's open, then removes it and checks nothing is left. The Start menu and desktop shortcuts exist for a few seconds during the run. Refuses to run while YT Downloader is installed on the PC.
+
 ## Releasing
 
 1. Raise `APP_VERSION` in `app.py` (the only place it's written) and add a `CHANGELOG.md` section in the same shape as the others: `## X.Y.Z (date)` and at most five `- **Name:** what it does for you` lines. The app's What's new is built from it.
-2. Run both checks and `build_exe.bat`, then `tests\visual.py --exe`.
-3. Zip `dist\YT Downloader` as `YT-Downloader-Windows.zip`, tag `vX.Y.Z` and publish a GitHub release with that file. The app's About window compares its version with the latest release's tag.
+2. Run both checks and `build_exe.bat`, then `tests\visual.py --exe` and `tests\check_installer.py`.
+3. Write `docs\releases\X.Y.Z.md` (its "## What's new" items are what the app shows before updating), tag `vX.Y.Z` and publish a GitHub release with both files from `dist\release\`. Installed copies find `YT-Downloader-Setup.exe` on the latest release, download it in the background and offer "Restart to update"; keep that exact file name.

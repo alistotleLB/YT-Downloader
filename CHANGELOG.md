@@ -2,6 +2,11 @@
 
 What changed for you in each version. Newest first.
 
+## 1.6.0 (2026-12-04)
+- **Installer:** install YT Downloader like any other app, with Start menu and desktop shortcuts. No administrator password needed, and you can remove it from Installed apps.
+- **Updates itself:** when a new version is out, the installed app downloads it in the background. About then shows what's new and a "Restart to update" button.
+- General performance and stability improvements.
+
 ## 1.5.0 (2026-12-04)
 - **Engine status at a glance:** the bottom of the window shows whether the download engine is up to date. Click it to check or update.
 - **About window:** your version, the engine's installed and newest versions, and what changed in each version.

@@ -47,10 +47,10 @@ OPTIONS
                        not a bot" message: choose the browser where you're signed in
                        to YouTube (Firefox is the most reliable; close Chrome first).
 
-OPTIONAL: single EXE
-  Run run.bat once, then build_exe.bat -> dist\YT Downloader\YT Downloader.exe
-  (keep the folder together). The exe can't update itself; run build_exe.bat again
-  to bundle the newest yt-dlp. run.bat is the recommended way to launch.
+OPTIONAL: the Windows app and its installer
+  Run run.bat once, then build_exe.bat (needs NSIS: winget install NSIS.NSIS).
+  dist\release\ then holds YT-Downloader-Setup.exe (the installer) and
+  YT-Downloader-Windows.zip (portable). run.bat stays the way to run from source.
 
 TROUBLESHOOTING
   Every lookup and download is written to "YT Downloader.log" in this folder.

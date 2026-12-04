@@ -1,7 +1,7 @@
 """YT Downloader — paste a link, pick a quality, download. Powered by yt-dlp."""
 from __future__ import annotations
 
-APP_VERSION = "1.5.0"  # the one place the version is written
+APP_VERSION = "1.6.0"  # the one place the version is written
 GITHUB_REPO = "alistotleLB/YT-Downloader"
 GITHUB_URL = f"https://github.com/{GITHUB_REPO}"
 
@@ -95,7 +95,25 @@ def font(size=13, weight="normal"):
 APP_DIR = engine.app_dir()
 # Test-only switch (ignored in the built .exe): keep settings and log in a test folder, not the real ones.
 _TEST_DATA = os.environ.get("YTDL_TEST_DATA_DIR") if not getattr(sys, "frozen", False) else None
-DATA_DIR = _TEST_DATA or APP_DIR
+# Installed copies (Program files can't hold per-user files safely) keep settings and log in AppData;
+# the portable zip keeps them next to the exe.
+INSTALLED = getattr(sys, "frozen", False) and appinfo.is_installed(APP_DIR)
+
+
+def _data_dir() -> str:
+    if _TEST_DATA:
+        return _TEST_DATA
+    if INSTALLED:
+        d = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "YT Downloader")
+        try:
+            os.makedirs(d, exist_ok=True)
+            return d
+        except OSError:
+            pass
+    return APP_DIR
+
+
+DATA_DIR = _data_dir()
 SETTINGS_PATH = os.path.join(DATA_DIR, "settings.json")
 ICON_PATH = os.path.join(getattr(sys, "_MEIPASS", APP_DIR), "assets", "icon.ico")
 
@@ -347,11 +365,12 @@ class AboutWindow(ctk.CTkToplevel):
         self.app_upd_lbl.pack(fill="x", padx=18, pady=(2, 0))
         self.app_upd_btn = ctk.CTkButton(left, text="", width=164, height=32, corner_radius=10,
                                          font=font(13, "bold"), fg_color=ACCENT, hover_color=ACCENT_HOVER,
-                                         text_color="white", command=lambda: webbrowser.open(app.app_update[2]))
-        self._app_gap = ctk.CTkFrame(left, fg_color="transparent", width=1, height=14)
-        self._app_gap.pack(padx=18)
+                                         text_color="white")
         link = dict(height=26, corner_radius=6, font=ctk.CTkFont(family=FONT, size=13, underline=True),
                     fg_color="transparent", hover_color=CARD2, text_color=ACCENT, anchor="w")
+        self.app_notes_btn = ctk.CTkButton(left, text="See what's new", command=app.show_update_notes, **link)
+        self._app_gap = ctk.CTkFrame(left, fg_color="transparent", width=1, height=14)
+        self._app_gap.pack(padx=18)
         if GITHUB_URL:
             ctk.CTkButton(left, text="GitHub page", command=lambda: webbrowser.open(GITHUB_URL), **link).pack(
                 fill="x", padx=12)
@@ -463,17 +482,42 @@ class AboutWindow(ctk.CTkToplevel):
     def refresh(self):
         """Show the app's current engine and app-update status (called whenever either changes)."""
         a = self.app
-        upd = a.app_update
-        if upd[0] == "available":
-            self.app_upd_lbl.configure(text=f"Version {upd[1]} is out.", text_color=AMBER)
-            self.app_upd_btn.configure(text=f"Get {upd[1]}")
+        upd, dl = a.app_update, a.app_dl
+        text, color, button, notes = "", MUTED, None, False  # button: (words, command)
+        if INSTALLED and dl[0] == "downloading":
+            pct = f" {round(dl[2] * 100)}%" if dl[2] is not None else ""
+            text, color, notes = f"Downloading version {dl[1]}…{pct}", AMBER, True
+        elif INSTALLED and dl[0] == "ready":
+            text, color, notes = f"Version {dl[1]} is ready to install.", AMBER, True
+            button = ("Restart to update", a.restart_to_update)
+        elif upd[0] == "available":
+            page = upd[2]
+            if INSTALLED and dl[0] == "failed" and a.app_release.get("setup_url"):
+                text, color = f"Couldn't download version {upd[1]}. Check your internet connection.", RED
+                button = ("Try again", a._download_update)
+            elif INSTALLED and a.app_release.get("setup_url"):
+                text, color = f"Version {upd[1]} is out.", AMBER
+            elif INSTALLED:
+                text, color = f"Version {upd[1]} is out.", AMBER
+                button = (f"Get {upd[1]}", lambda: webbrowser.open(page))
+            else:
+                text, color = f"Version {upd[1]} is out. This portable copy doesn't update itself.", AMBER
+                button = (f"Get {upd[1]}", lambda: webbrowser.open(page))
+            notes = True
+        else:
+            text = {"current": "This is the newest version.",
+                    "offline": "Couldn't check for a newer version.",
+                    "checking": "Checking for a newer version…"}.get(upd[0], "")
+        self.app_upd_lbl.configure(text=text, text_color=color)
+        if button:
+            self.app_upd_btn.configure(text=button[0], command=button[1])
             self.app_upd_btn.pack(fill="x", padx=18, pady=(6, 0), before=self._app_gap)
         else:
             self.app_upd_btn.pack_forget()
-            self.app_upd_lbl.configure(text={"current": "This is the newest version.",
-                                             "offline": "Couldn't check for a newer version.",
-                                             "checking": "Checking for a newer version…"}.get(upd[0], ""),
-                                       text_color=MUTED)
+        if notes:
+            self.app_notes_btn.pack(fill="x", padx=12, pady=(2, 0), before=self._app_gap)
+        else:
+            self.app_notes_btn.pack_forget()
         color, words = ENGINE_STATES[a.engine_state]
         self.dot.configure(fg_color=color)
         self.state_lbl.configure(text=words, text_color=color if a.engine_state != "checking" else TEXT)
@@ -551,6 +595,9 @@ class App(ctk.CTk):
         self.engine_latest = None
         self.engine_msg = None  # (text, colour) that overrides the usual detail line, e.g. why an update failed
         self.app_update = ("checking",)  # or ("current",), ("offline",), ("available", version, page link)
+        self.app_release = {}  # newest release: "setup_url" (installer link or None), "notes" [(name, text)]
+        self.app_dl = ("idle",)  # installed copies: ("downloading", v, fraction|None), ("ready", v, path),
+        # ("failed", v, why)
         self.about = None
         self._tour_step = None
 
@@ -1290,8 +1337,10 @@ class App(ctk.CTk):
                     _, latest, err = ev
                     self._engine_checked(latest, err)
                 elif kind == "app_latest":
-                    _, version, page, err = ev
-                    self._app_checked(version, page, err)
+                    _, version, page, err, setup_url, notes = ev
+                    self._app_checked(version, page, err, setup_url, notes)
+                elif kind == "app_dl":
+                    self._app_dl_event(*ev[1:])
                 elif kind == "update":
                     _, ok, why, version = ev
                     self._engine_updated(ok, why, version)
@@ -1411,8 +1460,7 @@ class App(ctk.CTk):
             return "You have the newest version.", MUTED
         if st == "available":
             if frozen:
-                return (f"Version {latest} is out. This app carries its own engine: run build_exe.bat "
-                        "again to get it."), MUTED
+                return f"Version {latest} is out. It comes with the next YT Downloader update.", MUTED
             return f"Version {latest} is out. Updating keeps YouTube downloads working.", MUTED
         if st == "updating":
             return "Downloading and installing. This can take a minute.", MUTED
@@ -1430,7 +1478,10 @@ class App(ctk.CTk):
         color, words = ENGINE_STATES[self.engine_state]
         self.eng_dot.configure(fg_color=color)
         self.eng_btn.configure(text=words)
-        if self.app_update[0] == "available":
+        if INSTALLED and self.app_dl[0] == "ready":
+            self.app_upd_foot.configure(text=f"Version {self.app_dl[1]} is ready — see About")
+            self.app_upd_foot.grid(row=1, column=1, columnspan=3, sticky="e")
+        elif self.app_update[0] == "available":
             self.app_upd_foot.configure(text=f"New version {self.app_update[1]} — see About")
             self.app_upd_foot.grid(row=1, column=1, columnspan=3, sticky="e")
         else:
@@ -1459,22 +1510,108 @@ class App(ctk.CTk):
 
         def work():
             try:
-                v, page = appinfo.latest_app_release(GITHUB_REPO)
-                self.events.put(("app_latest", v, page, None))
+                r = appinfo.latest_app_release_info(GITHUB_REPO)
+                self.events.put(("app_latest", r["version"], r["page"], None, r["setup_url"], r["notes"]))
             except Exception as e:  # noqa: BLE001 - offline, no release yet, odd answer: "couldn't check"
-                self.events.put(("app_latest", None, None, str(e)))
+                self.events.put(("app_latest", None, None, str(e), None, None))
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _app_checked(self, version, page, err):
+    def _app_checked(self, version, page, err, setup_url=None, notes=None):
         if version is None:
             LOG.info("app update check failed: %s", err)
             self.app_update = ("offline",)
         elif appinfo.is_newer(version, APP_VERSION):
             self.app_update = ("available", version, page)
+            self.app_release = {"setup_url": setup_url, "notes": list(notes or [])}
+            if INSTALLED and setup_url and not (self.app_dl[0] in ("downloading", "ready")
+                                                and self.app_dl[1] == version):
+                self._download_update()
         else:
             self.app_update = ("current",)
         self._render_engine()
+
+    # ------------------------------------------- app updates (installed) --- #
+    def _download_update(self):
+        """Fetch the new version's installer in the background; About then offers "Restart to update"."""
+        if self.app_update[0] != "available" or not self.app_release.get("setup_url"):
+            return
+        if self.app_dl[0] == "downloading":
+            return
+        v, url = self.app_update[1], self.app_release["setup_url"]
+        dest = os.path.join(tempfile.gettempdir(), f"YT-Downloader-Setup-{v}.exe")
+        self.app_dl = ("downloading", v, None)
+        self._render_engine()
+        LOG.info("downloading app update %s", v)
+        last = [0.0]
+
+        def progress(frac):
+            now = time.time()
+            if now - last[0] >= 0.25:
+                last[0] = now
+                self.events.put(("app_dl", "downloading", v, frac))
+
+        def work():
+            try:
+                appinfo.download_file(url, dest, progress)
+                self.events.put(("app_dl", "ready", v, dest))
+            except Exception as e:  # noqa: BLE001
+                self.events.put(("app_dl", "failed", v, str(e)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _app_dl_event(self, state, version, value):
+        if self.app_dl[0] in ("ready", "failed") and state == "downloading":
+            return  # a late progress tick
+        if state != "downloading":
+            LOG.info("app update %s: %s %s", version, state, value)
+        self.app_dl = (state, version, value)
+        self._render_engine()
+
+    def show_update_notes(self):
+        """ "See what's new" before updating: the new version's items, or its release page if it has none."""
+        notes = self.app_release.get("notes") or []
+        v = self.app_dl[1] if self.app_dl[0] != "idle" else (self.app_update + (None, None))[1]
+        if not notes:
+            page = self.app_update[2] if self.app_update[0] == "available" else f"{GITHUB_URL}/releases/latest"
+            webbrowser.open(page)
+            return
+        body = "\n\n".join((f"{n}: {t}" if n else t) for n, t in notes)
+        ready = self.app_dl[0] == "ready"
+        ConfirmDialog(self.about if self.about is not None and self.about.winfo_exists() else self,
+                      f"What's new in {v}", body, "Later" if ready else "Close",
+                      "Restart to update" if ready else "Release page",
+                      on_confirm=self.restart_to_update if ready else
+                      (lambda: webbrowser.open(self.app_update[2] if self.app_update[0] == "available"
+                                               else f"{GITHUB_URL}/releases/latest")))
+
+    def restart_to_update(self):
+        if self.app_dl[0] != "ready":
+            return
+        busy = self._busy_rows()
+        if busy or self.active is not None:
+            ConfirmDialog(self, "Update while downloading?",
+                          "Downloads that are running or waiting stop, and their unfinished files are removed. "
+                          "YT Downloader opens again by itself in about a minute.",
+                          "Keep downloading", "Update now", on_confirm=self._run_update)
+            return
+        self._run_update()
+
+    def _run_update(self):
+        path = self.app_dl[2]
+        try:
+            # /UPDATE: the installer skips its welcome page, waits for this window to close, installs over
+            # this copy and opens the new version. Started on its own so it outlives this process.
+            subprocess.Popen([path, "/UPDATE"], close_fds=True,
+                             creationflags=getattr(subprocess, "DETACHED_PROCESS", 0)
+                             | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+        except OSError as e:
+            LOG.warning("could not start the installer: %s", e)
+            self.app_dl = ("failed", self.app_dl[1], str(e))
+            self._render_engine()
+            return
+        LOG.info("restarting to update to %s", self.app_dl[1])
+        self._quit_now()
 
     def _engine_checked(self, latest, err):
         if self.engine_state == "updating":
