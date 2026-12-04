@@ -1,4 +1,4 @@
-YT DOWNLOADER  v1.3.0  (portable, Windows 10/11)
+YT DOWNLOADER  v1.3.1  (portable, Windows 10/11)
 ================================================
 
 START
@@ -19,6 +19,8 @@ USE
                                 Premiere). YouTube only offers H.264 up to 1080p.
      Pick Audio instead for MP3 / M4A / WAV. "All versions..." shows every stream.
      The queue row shows what was actually downloaded, e.g. "Done · 2160p VP9 · 412 MB".
+     Files are named "Title - 1080p [video ID].mp4", so different qualities never overwrite
+     each other. If that exact file is already there, the row says "Already in folder".
      If the list only goes up to 360p, a yellow warning explains why - open
      "Engine check" (bottom right) to see if the JavaScript runtime is working.
   3. Click Download (or press Enter). Add as many links as you like - they queue up.
@@ -26,6 +28,7 @@ USE
 
 OPTIONS
   Whole playlist     - downloads every video of a playlist into its own sub-folder.
+                       Videos that are private or deleted are skipped ("Done · 48 of 50 videos").
   Subtitles          - saves English + Arabic subtitles as .srt next to the video.
   Sign-in from       - for age-restricted / members-only videos, or the "confirm you're
                        not a bot" message: choose the browser where you're signed in
@@ -50,6 +53,9 @@ Please only download content you own, that is licensed for reuse, or that you
 otherwise have permission to save. Downloading may be against the platform's terms.
 
 VERSION HISTORY
+  1.3.1  Fixed: a file with the same name was skipped but shown as "Done"; one missing video
+         stopped a whole playlist; playlists now really get their own folder; a subtitle
+         that can't be fetched no longer stops the video; clearer error messages.
   1.3.0  Fixed: a second link got stuck on "Looking up video..." (thumbnail bug).
   1.2.0  Lookups run separately with a 60 s timeout + Retry button; log file added.
   1.1.0  "Version" list shows the real qualities a video offers; Engine check window.

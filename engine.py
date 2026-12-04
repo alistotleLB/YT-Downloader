@@ -112,6 +112,9 @@ class Options:
     # When set (from the "available versions" list) the exact streams are downloaded, e.g. "313+251".
     format_id: Optional[str] = None
     merge: Optional[str] = None  # container for the merge: "mp4" or None (let yt-dlp decide)
+    # Resolution and codec family of that pick, so a fallback stays close to it if the streams vanish.
+    height: Optional[int] = None
+    family: Optional[str] = None
     out_dir: str = ""
     mode: str = "video"  # "video" | "audio"
     quality: str = "1080p"  # key of QUALITIES
@@ -136,10 +139,13 @@ class CaptureLogger:
     """Collects yt-dlp warnings/errors so the UI can explain problems instead of hiding them."""
 
     def __init__(self) -> None:
-        self.messages: list[str] = []
+        self.messages: list[str] = []  # warnings and errors, in order
+        self.errors: list[str] = []
+        self.already: int = 0  # files skipped because they were already in the folder
 
     def debug(self, msg: str) -> None:
-        pass
+        if "has already been downloaded" in str(msg):
+            self.already += 1
 
     def info(self, msg: str) -> None:
         pass
@@ -148,7 +154,9 @@ class CaptureLogger:
         self.messages.append(_ANSI.sub("", str(msg)))
 
     def error(self, msg: str) -> None:
-        self.messages.append(_ANSI.sub("", str(msg)))
+        m = _ANSI.sub("", str(msg))
+        self.messages.append(m)
+        self.errors.append(m)
 
 
 def base_opts(logger: Optional[CaptureLogger] = None) -> dict:
@@ -174,6 +182,23 @@ def base_opts(logger: Optional[CaptureLogger] = None) -> dict:
     return o
 
 
+def output_name(opts: Options) -> str:
+    """File name template. The resolution and video ID keep two different downloads from sharing a
+    name: otherwise yt-dlp sees the file already there, skips the download and we'd report the old file.
+    e.g. "My video - 1080p [VRMmBZUNBWw].mp4", "My video [VRMmBZUNBWw].mp3".
+    (yt-dlp can't parse brackets "()" inside the &-replacement, hence the dash.)"""
+    name = "%(title).150B"
+    if opts.mode != "audio":
+        name += "%(height& - {}p|)s"
+    name += " [%(id)s].%(ext)s"
+    if opts.playlist:
+        # Playlists go into their own sub-folder with numbered files. The folder must be a separate path
+        # part: a "/" produced inside a field is cleaned into a look-alike "⧸" and no folder is made.
+        # .80B keeps long playlist titles inside Windows' 260-character path limit.
+        name = os.path.join("%(playlist_title|).80B", "%(playlist_index&{:0>3} - |)s" + name)
+    return name
+
+
 def build_ydl_opts(opts: Options) -> dict:
     o = base_opts()
     ff = find_ffmpeg()
@@ -181,11 +206,10 @@ def build_ydl_opts(opts: Options) -> dict:
         o["ffmpeg_location"] = ff
 
     o["noplaylist"] = not opts.playlist
-    # Playlists go into their own sub-folder with numbered files; single videos land directly in out_dir.
-    name = "%(title).150B.%(ext)s"
-    if opts.playlist:
-        name = "%(playlist_title&{}/|)s%(playlist_index&{:0>3} - |)s%(title).150B.%(ext)s"
-    o["outtmpl"] = os.path.join(opts.out_dir, name)
+    # Keep going when one item fails: a deleted playlist video is skipped and a subtitle that can't be
+    # fetched becomes a warning. run_job reads the captured errors to decide between Done and Error.
+    o["ignoreerrors"] = True
+    o["outtmpl"] = os.path.join(opts.out_dir, output_name(opts))
 
     pps = []
     if opts.mode == "audio":
@@ -195,8 +219,18 @@ def build_ydl_opts(opts: Options) -> dict:
             pp["preferredquality"] = opts.audio_bitrate
         pps.append(pp)
     elif opts.format_id:
-        # Exact streams picked from the "available versions" list; fall back to best if they vanish.
+        # Exact streams picked from the "available versions" list. If they vanish (e.g. a retry the next
+        # day), fall back to the nearest match: same codec family when it's H.264, at or below that height.
         o["format"] = f"{opts.format_id}/bv*+ba/b"
+        sort = []
+        if opts.family == "H.264":
+            sort.append("vcodec:h264")
+        if opts.height:
+            sort.append(f"res:{opts.height}")
+        if opts.family == "H.264":
+            sort.append("acodec:aac")
+        if sort:
+            o["format_sort"] = sort
         if opts.merge:
             o["merge_output_format"] = opts.merge
     else:
@@ -416,8 +450,8 @@ def format_table_text(info: dict) -> str:
             "video" if _has(f.get("vcodec")) else "audio")
         res = ((f"{f['width']}x{f['height']}" if f.get("width") else f"{f['height']}p") if f.get("height") else "audio only")
         rows.append((
-            str(f.get("format_id", "")), f.get("ext", ""), res, str(int(f["fps"])) if f.get("fps") else "",
-            (f.get("vcodec") if _has(f.get("vcodec")) else f.get("acodec")) or "", kind,
+            str(f.get("format_id") or ""), str(f.get("ext") or ""), res, str(int(f["fps"])) if f.get("fps") else "",
+            str((f.get("vcodec") if _has(f.get("vcodec")) else f.get("acodec")) or ""), kind,
             fmt_size(_fsize(f, duration)) or "?", f"{f['tbr']:.0f}k" if f.get("tbr") else "",
             (f.get("format_note") or "").strip(),
         ))
@@ -516,7 +550,8 @@ def friendly_error(exc: BaseException) -> str:
     msg = _ANSI.sub("", str(exc))
     msg = re.sub(r"^ERROR:\s*", "", msg).strip()
     low = msg.lower()
-    if "sign in to confirm" in low or "not a bot" in low or "age" in low and "restricted" in low:
+    age = ("age-restricted", "age restricted", "confirm your age", "inappropriate for some users")
+    if "sign in to confirm" in low or "not a bot" in low or any(a in low for a in age):
         return msg.split("\n")[0] + "  → Pick your browser in “Sign-in from” below the options and try again."
     if "requested format is not available" in low:
         return "That quality/codec isn't available for this video.  → Try “Best available” or the other codec."
@@ -620,29 +655,49 @@ def run_job(job: Job, emit: Emit) -> None:
         emit(status="fetching", detail="Reading video info…")
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(job.url, download=True)
-        if info:
+        if cancel is not None and cancel.is_set():
+            raise DownloadCancelled("Cancelled")
+        # ignoreerrors is on, so failures arrive as captured errors instead of exceptions.
+        entries = info.get("entries") if info and info.get("_type") == "playlist" else None
+        if entries is not None:
+            entries = list(entries)
+            failed = sum(1 for e in entries if not e)
+            if failed == len(entries):
+                raise DownloadError(log.errors[0] if log.errors else "None of the playlist's videos could be downloaded.")
+        elif not info or log.errors:
+            raise DownloadError(log.errors[0] if log.errors else "The download didn't finish.")
+        if info and entries is None:
             rd = (info.get("requested_downloads") or [{}])[0]
             path = rd.get("filepath") or info.get("filepath")
             if path:
                 st["last"] = path
-        done = "Done"
-        if info:
+        if entries is not None:
+            parts = ["Done", f"{len(entries) - failed} of {len(entries)} videos"]
+            if failed:
+                parts.append(f"{failed} unavailable")
+            if log.already:
+                parts.append(f"{log.already} already in folder")
+        else:
             rd = (info.get("requested_downloads") or [info])[0]
-            d2 = describe_streams(rd.get("requested_formats") or [rd])
-            size = ""
+            parts = ["Already in folder" if log.already else "Done",
+                     describe_streams(rd.get("requested_formats") or [rd])]
             try:
-                size = fmt_size(os.path.getsize(st["last"])) if st["last"] and os.path.isfile(st["last"]) else ""
+                if st["last"] and os.path.isfile(st["last"]):
+                    parts.append(fmt_size(os.path.getsize(st["last"])))
             except OSError:
                 pass
-            done = " · ".join(x for x in ("Done", d2, size) if x)
-        emit(status="done", progress=1.0, detail=done, filepath=st["last"] or job.opts.out_dir)
+        if job.opts.subtitles and job.opts.mode != "audio" and any(
+                "unable to download video subtitles" in m.lower() for m in log.messages):
+            parts.append("subtitles unavailable")
+        emit(status="done", progress=1.0, detail=" · ".join(x for x in parts if x),
+             filepath=st["last"] or job.opts.out_dir, problems=list(log.messages))
     except DownloadCancelled:
         emit(status="cancelled", detail="Cancelled")
     except DownloadError as e:
         if cancel is not None and cancel.is_set():
             emit(status="cancelled", detail="Cancelled")
         else:
-            emit(status="error", detail=friendly_error(e))
+            emit(status="error", detail=friendly_error(e), problems=list(log.messages))
     except Exception as e:  # noqa: BLE001 - surface anything to the UI instead of dying silently
         if cancel is not None and cancel.is_set():
             emit(status="cancelled", detail="Cancelled")

@@ -1,7 +1,7 @@
 """YT Downloader — paste a link, pick a quality, download. Powered by yt-dlp."""
 from __future__ import annotations
 
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 
 import io
 import json
@@ -470,6 +470,8 @@ class App(ctk.CTk):
             if v:
                 o.format_id = engine.format_selector(v)
                 o.merge = v.get("merge")
+                o.height = v.get("height")
+                o.family = v.get("family")
         return o
 
     def _collect_base(self) -> Options:
@@ -831,6 +833,8 @@ class App(ctk.CTk):
                      job.opts.format_id or job.opts.quality)
 
             def emit(_id=job.id, **k):
+                for m in dict.fromkeys(k.pop("problems", None) or []):
+                    LOG.warning("job #%d yt-dlp: %s", _id, m[:400])
                 if k.get("status") in ("done", "error", "cancelled"):
                     LOG.info("job #%d %s: %s", _id, k["status"], k.get("detail"))
                 self.events.put(("job", _id, k))
