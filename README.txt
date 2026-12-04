@@ -10,6 +10,14 @@ START
   - Later launches: once a day it first checks for a newer yt-dlp, which takes a few
     seconds (YouTube changes often - updating is what keeps downloads working).
     Without internet it skips the check and starts anyway.
+  - The first time you open the app, a 4-step tour shows you around (Skip any time).
+
+ENGINE STATUS AND ABOUT
+  Bottom right, a coloured dot says whether the download engine (yt-dlp) is up to date:
+  green = up to date, amber = an update is out, red = an update failed,
+  grey = couldn't check (no internet). Click it, or "About", to see the installed and
+  newest versions, check again, update the engine, see what's new, or replay the tour.
+  After the app itself is updated, it shows "What's new" once.
 
 USE
   1. Copy a video link and open the app - it fills the box automatically
@@ -51,7 +59,7 @@ TROUBLESHOOTING
   click Download (the Quality menu is used instead of the version list).
 
 FILES
-  app.py / engine.py   source        settings.json   your choices, saved as you go
+  app.py, engine.py, appinfo.py   source   settings.json   your choices, saved as you go
   CHANGELOG.md         what changed in each version
   Downloads go to      %USERPROFILE%\Downloads\YT Downloader   (change with Browse)
 

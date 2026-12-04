@@ -5,6 +5,7 @@ Ali's portable Windows app: paste a YouTube link, pick a version, download. Pyth
 ## Map
 - `app.py` - the window, queue, lookups, settings, log. `APP_VERSION` here is the only place the version is written.
 - `engine.py` - everything yt-dlp: options, file names, version list, `run_job`, the helper process (`JobProcess`), clean-up.
+- `appinfo.py` - no window code: What's new from `CHANGELOG.md`, which first-run screen to show, the PyPI engine-version check, the GitHub latest-release check. Repo: `GITHUB_REPO` in `app.py` (github.com/alistotleLB/YT-Downloader). Releases ship `YT-Downloader-Windows.zip` (the README's download button links to that exact name). Release steps: `docs/DEVELOPING.md`.
 - `tests/check_engine.py` - engine checks; `tests/visual.py` - screenshots of the real app.
 - Detail: `docs/ARCHITECTURE.md`. Where the work stands: `PROJECT.md`. User-facing changes: `CHANGELOG.md`.
 
@@ -13,9 +14,11 @@ Ali's portable Windows app: paste a YouTube link, pick a version, download. Pyth
 - File names must keep `[%(id)s]` and the height, or yt-dlp skips a "same name" file and the app reports someone else's file as done.
 - `ignoreerrors` is on: failures arrive as captured log errors, and `run_job` turns them into Done or Error. Don't remove that check.
 - Clean-up only touches names derived from the files the job itself reported (`cleanup_partials`). Never glob a folder more widely.
-- No Windows message boxes: use `ConfirmDialog` / `show_crash`.
+- No Windows message boxes: use `ConfirmDialog` / `show_crash` / `AboutWindow`.
+- `CHANGELOG.md` ships inside the exe (`--add-data` in `build_exe.bat`) and feeds What's new: keep the `## X.Y.Z (date)` / `- **Name:** text` shape, at most 5 items per version.
+- `settings.json` only gains fields (`tour_seen`, `last_version_seen`); `_persist` must carry them over.
 
 ## Testing (quiet: nothing ever takes Ali's screen or keyboard)
 - `.venv\Scripts\python.exe tests\check_engine.py` (no internet; `--only <name>`, `--live` adds real YouTube downloads)
-- `.venv\Scripts\python.exe tests\visual.py` runs the app on a hidden Windows desktop and saves `dist\visual\*.png`; fails if our window ever becomes the foreground window. `--only 03` for one screen.
+- `.venv\Scripts\python.exe tests\visual.py` runs the app on a hidden Windows desktop and saves `dist\visual\*.png`; fails if our window ever becomes the foreground window. `--only 03` for one screen; `--exe` tests the built exe (run `build_exe.bat` first; it uses and then removes `settings.json` and the log in `dist\YT Downloader`).
 - Settings and log in tests go to `YTDL_TEST_DATA_DIR`, never the real files.

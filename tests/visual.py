@@ -2,6 +2,8 @@
 
     .venv\\Scripts\\python.exe tests\\visual.py              all screens -> dist\\visual\\NN-name.png
     .venv\\Scripts\\python.exe tests\\visual.py --only 03    one screen
+    .venv\\Scripts\\python.exe tests\\visual.py --exe        the built exe (build_exe.bat first): fresh
+                                                      install, second start, first start after an update
 
 How it stays quiet: the app runs on a separate, invisible Windows desktop, so its windows can never take
 the keyboard or appear on screen. Pictures are taken with PrintWindow. The run fails if any window of ours
@@ -58,7 +60,10 @@ def outside(argv) -> int:
     si.lpDesktop = DESKTOP
     pi = _PI()
     report = os.path.join(data, "report.txt")
-    cmd = subprocess.list2cmdline([sys.executable, "-I", os.path.abspath(__file__), "--inside", report] + argv)
+    mode = "--inside-exe" if "--exe" in argv else "--inside"
+    cmd = subprocess.list2cmdline([sys.executable, "-I", os.path.abspath(__file__), mode, report] + argv)
+    pids_file = report + ".pids"  # the exe's process ids, written by the inside part
+    ours, last_read = set(), 0.0
     t0 = time.time()
     ok = k.CreateProcessW(None, ctypes.create_unicode_buffer(cmd), None, None, False,
                           0x08000000 | 0x00000400, ctypes.create_unicode_buffer(block), ROOT,
@@ -71,7 +76,14 @@ def outside(argv) -> int:
         h = u.GetForegroundWindow()
         pid = W.DWORD()
         u.GetWindowThreadProcessId(h, ctypes.byref(pid))
-        if pid.value == pi.pid and not stolen:
+        if time.time() - last_read > 0.2:
+            last_read = time.time()
+            try:
+                with open(pids_file) as f:
+                    ours = {int(x) for x in f.read().split()}
+            except (OSError, ValueError):
+                pass
+        if (pid.value == pi.pid or pid.value in ours) and not stolen:
             stolen.append(time.time() - t0)
         if time.time() - t0 > 180:
             k.TerminateProcess(pi.hp, 1)
@@ -98,7 +110,7 @@ def grab(win, path):
     from PIL import Image
 
     g = ctypes.windll.gdi32
-    hwnd = int(win.wm_frame(), 16)
+    hwnd = win if isinstance(win, int) else int(win.wm_frame(), 16)
     r = W.RECT()
     u.GetWindowRect(hwnd, ctypes.byref(r))
     w, h = r.right - r.left, r.bottom - r.top
@@ -196,8 +208,23 @@ def inside(argv) -> int:
         grab(win or a, path)
         lines.append(f"{num}-{name}")
 
+    def about_shot(num, name):
+        settle(0.6)  # past customtkinter's icon swap
+        shot(num, name, a.about)
+
     try:
-        settle(0.8)
+        settle(1.0)
+        # A fresh install (no settings file): the tour starts by itself, inside the Downloads card.
+        assert a._tour_step == 0, "the first-run tour did not start on a fresh install"
+        import json
+        with open(app.SETTINGS_PATH, encoding="utf-8") as f:
+            saved = json.load(f)
+        assert saved.get("tour_seen") is True and saved.get("last_version_seen") == app.APP_VERSION, saved
+        assert a.about is None, "What's new must not open on a fresh install"
+        for i in range(len(app.TOUR)):
+            shot(f"1{i}", f"tour-{i + 1}")
+            a._tour_go(1)
+        assert a._tour_step is None, "Done on the last step should end the tour"
         shot("01", "empty")
         preview()
         shot("02", "preview")
@@ -223,6 +250,49 @@ def inside(argv) -> int:
             settle(0.2)
         shot("07", "engine-check", details)
         details.destroy()
+        # Engine status in the footer and in About, in every state
+        a._engine_checked("2099.1.1", None)
+        assert a.engine_state == "available" and a.engine_latest == "2099.1.1"
+        a._engine_checked(a.engine_installed, None)
+        assert a.engine_state == "current"
+        a._engine_checked(None, "no internet")
+        assert a.engine_state == "offline"
+        a._engine_updated(False, "network down", None)
+        assert a.engine_state == "failed" and "network down" in a.engine_detail()[0]
+        a._engine_updated(True, "", "2099.1.1")
+        assert a.engine_state == "updated" and "2099.1.1" in a.foot_lbl.cget("text")
+        a.engine_installed = "2026.10.26"
+        a.foot_lbl.configure(text=f"YT Downloader v{app.APP_VERSION}  ·  yt-dlp 2026.10.26")
+        a._app_checked(app.APP_VERSION, "https://github.com/x/y/releases/tag/v1", None)
+        assert a.app_update == ("current",)
+        a._app_checked(None, None, "no internet")
+        assert a.app_update == ("offline",)
+        a._app_checked("9.9.0", "https://github.com/alistotleLB/YT-Downloader/releases/tag/v9.9.0", None)
+        assert a.app_update[0] == "available"
+        a.engine_latest = "2026.11.30"
+        a._set_engine("available")
+        shot("19", "footer-update-available")
+        a.open_about()
+        about_shot("14", "about-update-available")
+        a._set_engine("updating")
+        about_shot("15", "about-updating")
+        a._app_checked(app.APP_VERSION, "https://github.com/x/y", None)  # back to "newest version"
+        a.engine_installed = "2026.11.30"
+        a._set_engine("updated")
+        about_shot("16", "about-updated")
+        a._set_engine("failed", ("The update didn't work: Could not reach the package index.", app.RED))
+        about_shot("16b", "about-update-failed")
+        a.engine_latest = None
+        a._set_engine("offline")
+        about_shot("17", "about-offline")
+        a.about._tour()  # "Take the tour again"
+        settle(0.2)
+        assert a._tour_step == 0 and not a.about.winfo_exists(), "replaying the tour from About failed"
+        a.end_tour()
+        a.open_about(whats_new=True)
+        about_shot("18", "whats-new")
+        assert a.about.close_btn.cget("text") == "Got it"
+        a.about.destroy()
         a.dir_var.set("Q:\\Nowhere\\Downloads")
         a._open_dir()
         shot("08", "folder-error")
@@ -230,6 +300,30 @@ def inside(argv) -> int:
         settle(0.3)
         a.list._parent_canvas.yview_moveto(0.35)
         shot("09", "small-window")
+        # README pictures: a typical moment, and About with everything up to date
+        a.geometry("940x800")
+        for jid in list(a.rows):
+            a.rows.pop(jid).destroy()
+        a.dir_var.set(out_dir)
+        preview()
+        row("Interview tips for documentary producers", status="done", progress=1.0,
+            detail="Done · 1080p H.264 · 153.1 MB", filepath=out_dir)
+        row("Location sound basics (full course)", status="done", progress=1.0,
+            detail="Done · 48 of 50 videos · 2 unavailable", filepath=out_dir)
+        row("Night exterior lighting: three setups compared", status="downloading", progress=0.42,
+            detail="2160p VP9 · video · 42% · 6.8 MB/s · ETA 1:12 · 1.4 GB")
+        a.engine_installed = a.engine_latest = "2026.11.23"
+        a.foot_lbl.configure(text=f"YT Downloader v{app.APP_VERSION}  ·  yt-dlp 2026.11.23")
+        a._app_checked(app.APP_VERSION, "https://github.com/x/y", None)
+        a._set_engine("current")
+        a._set_state("Ready to download — pick a version below", app.GREEN)
+        a.dir_var.set(app.default_download_dir())  # shown only; nothing is saved there
+        settle(0.2)
+        a.list._parent_canvas.yview_moveto(0.0)
+        shot("20", "readme-main")
+        a.open_about()
+        about_shot("21", "readme-about")
+        a.about.destroy()
     except Exception:  # noqa: BLE001
         errors.append(traceback.format_exc())
     if errors:
@@ -240,7 +334,97 @@ def inside(argv) -> int:
     os._exit(0)
 
 
+# --------------------------------------------------------------------------- #
+# Inside, --exe: the real built exe, started three times
+# --------------------------------------------------------------------------- #
+def windows_of(pid) -> dict:
+    """Visible top-level windows of a process on this (hidden) desktop: {title: hwnd}."""
+    found = {}
+
+    @ctypes.WINFUNCTYPE(W.BOOL, W.HWND, W.LPARAM)
+    def each(h, _):
+        p = W.DWORD()
+        u.GetWindowThreadProcessId(h, ctypes.byref(p))
+        if p.value == pid and u.IsWindowVisible(h):
+            buf = ctypes.create_unicode_buffer(256)
+            u.GetWindowTextW(h, buf, 256)
+            found[buf.value] = h
+        return True
+    u.EnumWindows(each, 0)
+    return found
+
+
+def inside_exe(argv) -> int:
+    import json
+    import re
+
+    report_path = argv[argv.index("--inside-exe") + 1]
+    exe_dir = os.path.join(ROOT, "dist", "YT Downloader")
+    exe = os.path.join(exe_dir, "YT Downloader.exe")
+    lines, errors = [], []
+    with open(os.path.join(ROOT, "app.py"), encoding="utf-8") as f:
+        version = re.search(r'^APP_VERSION = "(.+?)"', f.read(), re.M).group(1)
+    made = [os.path.join(exe_dir, n) for n in ("settings.json", "YT Downloader.log", "crash.log")]
+    pids = []
+
+    def clean():
+        for f in made:
+            try:
+                os.remove(f)
+            except OSError:
+                pass
+
+    def run(name, title_start, wait=4.0):
+        proc = subprocess.Popen([exe], cwd=exe_dir)
+        pids.append(proc.pid)
+        with open(report_path + ".pids", "w") as f:
+            f.write(" ".join(map(str, pids)))
+        try:
+            end, hwnd = time.time() + 40, None
+            while time.time() < end and hwnd is None:
+                hwnd = next((h for t, h in windows_of(proc.pid).items() if t.startswith(title_start)), None)
+                time.sleep(0.2)
+            if hwnd is None:
+                raise AssertionError(f"{name}: no window titled {title_start!r} (has {list(windows_of(proc.pid))})")
+            time.sleep(wait)  # tour / What's new / engine check settle
+            grab(hwnd, os.path.join(OUT, f"exe-{name}.png"))
+            lines.append(f"exe-{name}")
+        finally:
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True)
+            proc.wait(10)
+        with open(made[1], encoding="utf-8") as f:
+            return f.read().split("---- app start")[-1]
+
+    try:
+        if not os.path.exists(exe):
+            raise AssertionError("no exe: run build_exe.bat first")
+        assert os.path.exists(os.path.join(exe_dir, "_internal", "CHANGELOG.md")), "CHANGELOG.md is not in the exe"
+        clean()
+        log = run("01-fresh-install", "YT Downloader")
+        assert f" v{version} " in log, f"the exe is not version {version}: rebuild it"
+        assert "first-run screen: tour" in log, log
+        log = run("02-second-start", "YT Downloader", wait=2.0)
+        assert "first-run screen: none" in log, log
+        with open(made[0], "w", encoding="utf-8") as f:
+            json.dump({"version": 1, "tour_seen": True, "last_version_seen": "1.4.0"}, f)
+        log = run("03-after-update", "What's new in YT Downloader")
+        assert "first-run screen: whats_new" in log, log
+        assert not os.path.exists(made[2]), "the exe wrote crash.log"
+    except Exception:  # noqa: BLE001
+        errors.append(traceback.format_exc())
+    finally:
+        clean()
+    nl = chr(10)
+    if errors:
+        lines.append("ERRORS:" + nl + nl.join(errors))
+    with open(report_path, "w", encoding="utf-8") as f:
+        f.write(nl.join(lines) + nl)
+    return 0
+
+
 if __name__ == "__main__":
+    if "--inside-exe" in sys.argv:
+        sys.exit(inside_exe(sys.argv))
     if "--inside" in sys.argv:
         sys.exit(inside(sys.argv))
     sys.exit(outside(sys.argv[1:]))

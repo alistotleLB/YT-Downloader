@@ -353,6 +353,50 @@ def helper_cancel_conversion():
 
 
 # --------------------------------------------------------------------------- #
+# The app itself: What's new, first-run screen, engine update check (appinfo.py)
+# --------------------------------------------------------------------------- #
+@check
+def whats_new_from_changelog():
+    import re
+
+    import appinfo
+
+    root = os.path.dirname(os.path.abspath(engine.__file__))
+    with open(os.path.join(root, "app.py"), encoding="utf-8") as f:  # not imported: that would start a log
+        version = re.search(r'^APP_VERSION = "(.+?)"', f.read(), re.M).group(1)
+    items = appinfo.whats_new(appinfo.read_changelog(root), version)
+    assert items, f"CHANGELOG.md has no section for {version}: What's new would be empty"
+    assert len(items) <= 5, "What's new shows at most 5 items"
+    named = [n for n, t in items if n]
+    assert named and all(t for _n, t in items), items
+    sample = "## 2.0.0 (2027-01-01)\n- **Big thing:** does it.\n- General improvements.\n## 1.9.0\n- **Old:** x\n"
+    assert appinfo.whats_new(sample, "2.0.0") == [("Big thing", "does it."), ("", "General improvements.")]
+    assert appinfo.whats_new(sample, "3.0.0") == []
+
+
+@check
+def engine_versions():
+    import appinfo
+
+    assert appinfo.is_newer("2026.11.30", "2026.10.26")
+    assert not appinfo.is_newer("2026.1.5", "2026.01.05"), "PyPI drops leading zeros: same version"
+    assert appinfo.is_newer("2026.10.26.1", "2026.10.26")
+    assert not appinfo.is_newer("", "2026.10.26")
+
+
+@check
+def first_run_screen():
+    import appinfo
+
+    s = appinfo.startup_screen
+    assert s({}, False, "1.5.0") == "tour", "fresh install: the tour"
+    assert s({"tour_seen": True, "last_version_seen": "1.5.0"}, True, "1.5.0") is None
+    assert s({"version": 1, "mode": "Video"}, True, "1.5.0") == "whats_new", "settings from 1.4.0: What's new"
+    assert s({"tour_seen": True, "last_version_seen": "1.5.0"}, True, "1.6.0") == "whats_new"
+    assert s({"tour_seen": True, "last_version_seen": "1.6.0"}, True, "1.5.0") is None, "older build: nothing"
+
+
+# --------------------------------------------------------------------------- #
 # Real downloads (opt-in): a 19-second public clip, small qualities
 # --------------------------------------------------------------------------- #
 LIVE_URL = "https://www.youtube.com/watch?v=jNQXAC9IVRw"

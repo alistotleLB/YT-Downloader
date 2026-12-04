@@ -2,6 +2,13 @@
 
 What changed for you in each version. Newest first.
 
+## 1.5.0 (2026-12-04)
+- **Engine status at a glance:** the bottom of the window shows whether the download engine is up to date. Click it to check or update.
+- **About window:** your version, the engine's installed and newest versions, and what changed in each version.
+- **Quick tour:** the first time you open the app, four short steps show you around. You can replay it from About.
+- **What's new:** after an update, the app shows you once what changed.
+- **New versions:** About tells you when a newer YT Downloader is out, with a button to get it.
+
 ## 1.4.0 (2026-12-04)
 - **Cancel works at any moment:** a download stops straight away, even while it is merging or converting, and its unfinished files are removed.
 - **Safe quit:** closing the window while downloads are running asks first, instead of silently cutting them off.

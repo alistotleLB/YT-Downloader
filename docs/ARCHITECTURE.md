@@ -29,13 +29,21 @@ app.py (window)  ──Popen──▶  app.py --probe URL …     one lookup; wr
 `analyze_formats` groups YouTube's streams by height / fps / codec family / HDR. A pick downloads `vid+aid` exactly; if those streams have gone (e.g. a retry next day) the fallback is sorted to the same height and, for H.264, the same codec.
 
 ## Settings
-`settings.json` next to the app, written to a temp file and swapped in (`os.replace`). It has `"version": 1`; every value is checked against the menus when loaded, so damaged or older files fall back to defaults.
+`settings.json` next to the app, written to a temp file and swapped in (`os.replace`). It has `"version": 1`; every value is checked against the menus when loaded, so damaged or older files fall back to defaults. 1.5.0 added `tour_seen` and `last_version_seen` (older builds ignore them; `_persist` keeps them).
+
+## Engine status, About, What's new, tour
+- Engine status: `App.engine_state` is one of `ENGINE_STATES` (colour plus words). At start (not in tests) `check_engine` asks PyPI for the newest yt-dlp in a thread (`appinfo.latest_engine_version`); the answer comes back as an `engine_latest` event. `_render_engine` repaints the footer dot and, if it's open, the About window.
+- App updates: `check_app` (started with every engine check) reads `releases/latest` of `GITHUB_REPO` via the GitHub API (`appinfo.latest_app_release`). `App.app_update` is `checking`, `current`, `offline` or `available` with the version and release page; About shows it under the version, and the footer adds a line only when a newer version is out.
+- `AboutWindow` (not modal, one at a time via `App.open_about`): identity on the left; Engine card and What's new for every version on the right, read from `CHANGELOG.md` (`appinfo.changelog_sections`; the exe carries the file via `--add-data`).
+- First run (`App._first_run`, from `appinfo.startup_screen`): no `settings.json` yet means a fresh install, so the tour runs and What's new doesn't. Otherwise, if `last_version_seen` is missing or older than `APP_VERSION`, About opens in What's new mode. Both fields are saved at once, so each screen shows only once.
+- Tour: a card in row 1 of the Downloads card (never a window, never blocks), plus a 2 px ring of four `tk.Frame` strips placed around the target widget. `TOUR` lists each step's widget attribute and sentence.
 
 ## Updating
 - `run.bat`: once a day, `pip install -U "yt-dlp[default]" deno` (10 s timeout, 1 retry); the day is marked done only if it worked. The window libraries are pinned in `requirements.txt`.
-- "Update downloader engine" button: same packages, refused while downloads run. Helpers start fresh, so new lookups and downloads use the new version without a restart.
+- About → "Update engine": same packages, refused while downloads run, disabled in the exe. Afterwards a fresh Python reports the installed version (the window process still has the old yt-dlp loaded). Helpers start fresh, so new lookups and downloads use the new version without a restart.
 - `build_exe.bat` updates the engine before bundling and checks the copied `deno.exe` starts.
 
 ## Tests
 - `tests/check_engine.py`: names, options, error wording, `run_job` results with a stand-in yt-dlp, clean-up rules, and the helper process against a local web server (normal download, Cancel during download, Cancel during conversion, run under `pythonw`). `--live` downloads a 19-second public clip from YouTube at two qualities.
-- `tests/visual.py`: runs the real window on a hidden Windows desktop (`CreateDesktop`), drives it into each screen with fictional sample data, captures with `PrintWindow`, and fails if a window of ours ever becomes the foreground window.
+- `tests/visual.py`: runs the real window on a hidden Windows desktop (`CreateDesktop`), drives it into each screen with fictional sample data, captures with `PrintWindow`, and fails if a window of ours ever becomes the foreground window. It also covers the tour (10–13, which starts by itself in the fresh test folder), About in each engine state (14–17), What's new (18) and the footer status (19). `--exe` starts the built exe three times on the hidden desktop (fresh install, second start, first start after an update), reads its log for the first-run screen, captures `exe-*.png`, and watches the exe's process too for the foreground.
+- `tests/check_engine.py` also checks `appinfo`: the current version has What's new items in `CHANGELOG.md` (at most 5), engine version comparison, and which first-run screen shows.

@@ -1,7 +1,9 @@
 """YT Downloader — paste a link, pick a quality, download. Powered by yt-dlp."""
 from __future__ import annotations
 
-APP_VERSION = "1.4.0"  # the one place the version is written
+APP_VERSION = "1.5.0"  # the one place the version is written
+GITHUB_REPO = "alistotleLB/YT-Downloader"
+GITHUB_URL = f"https://github.com/{GITHUB_REPO}"
 
 import json
 import os
@@ -33,11 +35,14 @@ if __name__ == "__main__" and ("--probe" in sys.argv or "--job" in sys.argv):
 import logging
 import logging.handlers
 import tempfile
+import tkinter as tk
+import webbrowser
 
 import customtkinter as ctk
 import yt_dlp
 from PIL import Image
 
+import appinfo
 import engine
 from engine import Job, Options
 
@@ -61,6 +66,26 @@ AMBER = "#FFB454"
 RED = "#FF6B6B"
 
 FONT = "Segoe UI"
+
+# Download engine (yt-dlp) status: one colour, one meaning, always with words.
+#   green = fine, amber = needs you, red = failed, blue = working, grey = unknown
+ENGINE_STATES = {
+    "checking": (MUTED, "Checking for engine updates…"),
+    "current": (GREEN, "Engine up to date"),
+    "available": (AMBER, "Engine update available"),
+    "updating": (ACCENT, "Updating engine…"),
+    "updated": (GREEN, "Engine updated"),
+    "failed": (RED, "Engine update failed"),
+    "offline": (MUTED, "Couldn't check for engine updates"),
+}
+
+# First-run tour: (widget attribute on App, one plain sentence)
+TOUR = [
+    ("url_entry", "Paste a YouTube link here. The app looks the video up straight away."),
+    ("q_menu", "Pick the version you want. Once a link is in, this list shows the qualities that video really offers."),
+    ("dl_btn", "Press Download. You can add more links while it works; they wait their turn."),
+    ("qwrap", "Your downloads show up here. Cancel stops one at once, and Show file opens its folder."),
+]
 
 
 def font(size=13, weight="normal"):
@@ -281,6 +306,199 @@ class ConfirmDialog(ctk.CTkToplevel):
         self._on_confirm()
 
 
+def _px_font(widget, size: int, weight: str = "normal") -> tuple:
+    """A plain Tk font tuple at the same scaled size customtkinter would use (for text-widget tags)."""
+    scale = ctk.ScalingTracker.get_widget_scaling(widget)
+    return (FONT, -round(size * scale), weight)
+
+
+class AboutWindow(ctk.CTkToplevel):
+    """About, engine status and What's new in one window. Left: who and what; right: engine, then changes.
+    Opened from the footer, or by itself (whats_new=True) the first time a new version starts."""
+
+    def __init__(self, app: "App", whats_new: bool = False):
+        super().__init__(app, fg_color=BG)
+        self.app = app
+        self.title(f"What's new in YT Downloader {APP_VERSION}" if whats_new else "About YT Downloader")
+        brand_window(self)
+        self.resizable(False, False)
+        self.transient(app)
+        self.grid_columnconfigure(1, weight=1)
+        self.grid_rowconfigure(0, weight=1)
+
+        # Left: identity
+        left = ctk.CTkFrame(self, fg_color=CARD, corner_radius=14, border_width=1, border_color=BORDER,
+                            width=200, height=548)
+        left.grid(row=0, column=0, rowspan=2, sticky="ns", padx=(16, 8), pady=16)
+        left.pack_propagate(False)
+        try:
+            ico = Image.open(ICON_PATH)
+            ico.size = (256, 256)  # pick the largest picture inside the .ico
+            self._icon = ctk.CTkImage(light_image=ico.convert("RGBA"), dark_image=ico.convert("RGBA"), size=(72, 72))
+            ctk.CTkLabel(left, text="", image=self._icon).pack(anchor="w", padx=18, pady=(22, 14))
+        except Exception:  # noqa: BLE001 - icon missing: no picture
+            pass
+        ctk.CTkLabel(left, text="YT Downloader", font=font(20, "bold"), text_color=TEXT, anchor="w").pack(
+            fill="x", padx=18)
+        ctk.CTkLabel(left, text=f"Version {APP_VERSION}", font=font(13), text_color=MUTED, anchor="w").pack(
+            fill="x", padx=18)
+        self.app_upd_lbl = ctk.CTkLabel(left, text="", font=font(12), text_color=MUTED, anchor="w",
+                                        justify="left", wraplength=164)
+        self.app_upd_lbl.pack(fill="x", padx=18, pady=(2, 0))
+        self.app_upd_btn = ctk.CTkButton(left, text="", width=164, height=32, corner_radius=10,
+                                         font=font(13, "bold"), fg_color=ACCENT, hover_color=ACCENT_HOVER,
+                                         text_color="white", command=lambda: webbrowser.open(app.app_update[2]))
+        self._app_gap = ctk.CTkFrame(left, fg_color="transparent", width=1, height=14)
+        self._app_gap.pack(padx=18)
+        link = dict(height=26, corner_radius=6, font=ctk.CTkFont(family=FONT, size=13, underline=True),
+                    fg_color="transparent", hover_color=CARD2, text_color=ACCENT, anchor="w")
+        if GITHUB_URL:
+            ctk.CTkButton(left, text="GitHub page", command=lambda: webbrowser.open(GITHUB_URL), **link).pack(
+                fill="x", padx=12)
+        ctk.CTkButton(left, text="Take the tour again", command=self._tour, **link).pack(fill="x", padx=12)
+        ctk.CTkLabel(left, text="Created by Ali Chehade Farhat", font=font(12), text_color=MUTED, anchor="w",
+                     justify="left", wraplength=164).pack(side="bottom", fill="x", padx=18, pady=(0, 18))
+
+        right = ctk.CTkFrame(self, fg_color="transparent")
+        right.grid(row=0, column=1, sticky="nsew", padx=(8, 16), pady=(16, 0))
+        right.grid_columnconfigure(0, weight=1)
+        right.grid_rowconfigure(1, weight=1)
+
+        # Right, top: the download engine
+        eng = ctk.CTkFrame(right, fg_color=CARD, corner_radius=14, border_width=1, border_color=BORDER)
+        eng.grid(row=0, column=0, sticky="ew")
+        eng.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(eng, text="Engine", font=font(15, "bold"), text_color=TEXT, anchor="w").grid(
+            row=0, column=0, columnspan=3, sticky="w", padx=18, pady=(14, 2))
+        ctk.CTkLabel(eng, text="yt-dlp", font=font(13), text_color=MUTED, anchor="w").grid(
+            row=1, column=0, sticky="w", padx=(18, 24))
+        st = ctk.CTkFrame(eng, fg_color="transparent")
+        st.grid(row=1, column=1, columnspan=2, sticky="w")
+        self.dot = ctk.CTkFrame(st, width=10, height=10, corner_radius=5, fg_color=MUTED)
+        self.dot.pack(side="left", padx=(0, 8))
+        self.state_lbl = ctk.CTkLabel(st, text="", font=font(13), text_color=TEXT, anchor="w")
+        self.state_lbl.pack(side="left")
+        ctk.CTkLabel(eng, text="Installed", font=font(13), text_color=MUTED, anchor="w").grid(
+            row=2, column=0, sticky="w", padx=(18, 24), pady=(8, 0))
+        self.inst_lbl = ctk.CTkLabel(eng, text="", font=font(13), text_color=TEXT, anchor="w")
+        self.inst_lbl.grid(row=2, column=1, sticky="w", pady=(8, 0))
+        ctk.CTkLabel(eng, text="Latest", font=font(13), text_color=MUTED, anchor="w").grid(
+            row=3, column=0, sticky="w", padx=(18, 24))
+        self.latest_lbl = ctk.CTkLabel(eng, text="", font=font(13), text_color=TEXT, anchor="w")
+        self.latest_lbl.grid(row=3, column=1, sticky="w")
+        holder = ctk.CTkFrame(eng, fg_color="transparent", height=6)  # keeps its height when the bar hides
+        holder.grid(row=4, column=0, columnspan=3, sticky="ew", padx=18, pady=(10, 0))
+        holder.pack_propagate(False)
+        self.bar = ctk.CTkProgressBar(holder, height=4, corner_radius=2, fg_color=BORDER, progress_color=ACCENT,
+                                      mode="indeterminate")
+        self.detail = ctk.CTkLabel(eng, text="", font=font(12), text_color=MUTED, anchor="w", justify="left",
+                                   wraplength=440)
+        self.detail.grid(row=5, column=0, columnspan=3, sticky="ew", padx=18, pady=(6, 0))
+        btns = ctk.CTkFrame(eng, fg_color="transparent")
+        btns.grid(row=6, column=0, columnspan=3, sticky="e", padx=16, pady=(8, 14))
+        self.check_btn = ctk.CTkButton(btns, text="Check for updates", width=150, height=34, corner_radius=10,
+                                       font=font(13), fg_color=CARD2, hover_color=BORDER, text_color=TEXT,
+                                       command=app.check_engine)
+        self.check_btn.pack(side="left", padx=(0, 8))
+        self.update_btn = ctk.CTkButton(btns, text="Update engine", width=140, height=34, corner_radius=10,
+                                        font=font(13, "bold"), command=app._update_engine)
+        self.update_btn.pack(side="left")
+
+        # Right, below: What's new (this version first, then earlier ones)
+        wn = ctk.CTkFrame(right, fg_color=CARD, corner_radius=14, border_width=1, border_color=BORDER)
+        wn.grid(row=1, column=0, sticky="nsew", pady=(12, 0))
+        wn.grid_columnconfigure(0, weight=1)
+        wn.grid_rowconfigure(1, weight=1)
+        ctk.CTkLabel(wn, text=f"What's new in {APP_VERSION}", font=font(15, "bold"), text_color=TEXT,
+                     anchor="w").grid(row=0, column=0, sticky="w", padx=18, pady=(14, 0))
+        self.notes = ctk.CTkTextbox(wn, fg_color=CARD, text_color=TEXT, font=font(13), wrap="word",
+                                    border_width=0, activate_scrollbars=True)
+        self.notes.grid(row=1, column=0, sticky="nsew", padx=(10, 6), pady=(2, 10))
+        self._fill_notes()
+
+        self.close_btn = ctk.CTkButton(self, text="Got it" if whats_new else "Close", width=110, height=34,
+                                       corner_radius=10, font=font(13, "bold"), fg_color=ACCENT,
+                                       hover_color=ACCENT_HOVER, text_color="white", command=self.destroy)
+        self.close_btn.grid(row=1, column=1, sticky="e", padx=16, pady=(12, 16))
+        self.bind("<Escape>", lambda e: self.destroy())
+        self.bind("<Return>", lambda e: self.destroy())
+
+        self.refresh()
+        self.update_idletasks()
+        w, h = 720, 580
+        x = app.winfo_rootx() + (app.winfo_width() - w) // 2
+        y = app.winfo_rooty() + (app.winfo_height() - h) // 3
+        self.geometry(f"{w}x{h}+{max(0, x)}+{max(0, y)}")
+        self.after(150, self.lift)
+
+    def _fill_notes(self):
+        tb = self.notes._textbox
+        tb.tag_configure("b", font=_px_font(self, 13, "bold"))
+        tb.tag_configure("h", font=_px_font(self, 13, "bold"), foreground=MUTED, spacing1=6)
+        tb.tag_configure("gap", font=_px_font(self, 6))
+        sections = appinfo.changelog_sections(appinfo.read_changelog(APP_DIR))
+        current = [s for s in sections if s[0] == APP_VERSION]
+        older = [s for s in sections if s[0] != APP_VERSION]
+        if not current:
+            self.notes.insert("end", "General performance and stability improvements.\n")
+        for _v, _d, items in current:
+            for name, text in items:
+                if name:
+                    self.notes.insert("end", name + ": ", "b")
+                self.notes.insert("end", text + "\n")
+                self.notes.insert("end", "\n", "gap")
+        if older:
+            self.notes.insert("end", "\nEarlier versions\n", "h")
+        for v, d, items in older:
+            self.notes.insert("end", f"{v}" + (f"  ·  {d}" if d else "") + "\n", "b")
+            for name, text in items:
+                self.notes.insert("end", (f"{name}: " if name else "") + text + "\n")
+            self.notes.insert("end", "\n", "gap")
+        self.notes.configure(state="disabled")
+
+    def _tour(self):
+        self.destroy()
+        self.app.start_tour()
+
+    def refresh(self):
+        """Show the app's current engine and app-update status (called whenever either changes)."""
+        a = self.app
+        upd = a.app_update
+        if upd[0] == "available":
+            self.app_upd_lbl.configure(text=f"Version {upd[1]} is out.", text_color=AMBER)
+            self.app_upd_btn.configure(text=f"Get {upd[1]}")
+            self.app_upd_btn.pack(fill="x", padx=18, pady=(6, 0), before=self._app_gap)
+        else:
+            self.app_upd_btn.pack_forget()
+            self.app_upd_lbl.configure(text={"current": "This is the newest version.",
+                                             "offline": "Couldn't check for a newer version.",
+                                             "checking": "Checking for a newer version…"}.get(upd[0], ""),
+                                       text_color=MUTED)
+        color, words = ENGINE_STATES[a.engine_state]
+        self.dot.configure(fg_color=color)
+        self.state_lbl.configure(text=words, text_color=color if a.engine_state != "checking" else TEXT)
+        self.inst_lbl.configure(text=a.engine_installed)
+        self.latest_lbl.configure(text=a.engine_latest or "—")
+        msg, msg_color = a.engine_detail()
+        self.detail.configure(text=msg, text_color=msg_color)
+        working = a.engine_state in ("checking", "updating")
+        if working:
+            self.bar.pack(fill="x", expand=True)
+            self.bar.start()
+        else:
+            self.bar.stop()
+            self.bar.pack_forget()
+        self.check_btn.configure(state="disabled" if working else "normal")
+        needs = a.engine_state in ("available", "failed")
+        if getattr(sys, "frozen", False):
+            self.update_btn.configure(state="disabled", fg_color=CARD2, text_color_disabled=MUTED)
+        else:
+            self.update_btn.configure(state="disabled" if working else "normal",
+                                      fg_color=ACCENT if needs else CARD2,
+                                      hover_color=ACCENT_HOVER if needs else BORDER,
+                                      text_color="white" if needs else TEXT, text_color_disabled=MUTED)
+
+
 # --------------------------------------------------------------------------- #
 # Main window
 # --------------------------------------------------------------------------- #
@@ -304,6 +522,7 @@ class App(ctk.CTk):
         except Exception:
             pass
 
+        self._had_settings = os.path.exists(SETTINGS_PATH)  # no file yet = fresh install (tour, not What's new)
         self.settings = load_settings()
         self.events: "queue.Queue" = queue.Queue()
         self.jobq: "queue.Queue" = queue.Queue()
@@ -327,8 +546,24 @@ class App(ctk.CTk):
         threading.excepthook = lambda a: LOG.error("thread error:\n%s", "".join(
             traceback.format_exception(a.exc_type, a.exc_value, a.exc_traceback)))
 
+        self.engine_state = "checking"  # see ENGINE_STATES
+        self.engine_installed = yt_dlp.version.__version__
+        self.engine_latest = None
+        self.engine_msg = None  # (text, colour) that overrides the usual detail line, e.g. why an update failed
+        self.app_update = ("checking",)  # or ("current",), ("offline",), ("available", version, page link)
+        self.about = None
+        self._tour_step = None
+
         self._build()
         self._load_settings_into_ui()
+        self._render_engine()
+        if _TEST_DATA:  # tests set the engine status themselves and never go online
+            self.engine_state = "offline"
+            self.app_update = ("offline",)
+            self._render_engine()
+        else:
+            self.check_engine()
+        self._first_run()
 
         threading.Thread(target=self._worker, daemon=True).start()
         self.after(100, self._poll)
@@ -399,6 +634,7 @@ class App(ctk.CTk):
         self.p_avail = ctk.CTkLabel(prev, text="", font=font(12), text_color=MUTED, anchor="w",
                                     justify="left", wraplength=500)
         self.p_avail.grid(row=3, column=1, sticky="nw", padx=(4, 12), pady=(0, 12))
+        prev.bind("<Configure>", self._fit_preview_text)
         ctk.CTkButton(prev, text="All versions…", width=104, height=28, corner_radius=8, font=font(12),
                       fg_color=BG, hover_color=BORDER, text_color=TEXT, command=self._open_details).grid(
             row=0, column=2, padx=12, pady=12, sticky="ne")
@@ -488,10 +724,10 @@ class App(ctk.CTk):
         self.dl_btn.grid(row=0, column=4)
 
         # Queue
-        qwrap = self._card(self)
+        qwrap = self.qwrap = self._card(self)
         qwrap.grid(row=4, column=0, sticky="nsew", padx=24, pady=(0, 6))
         qwrap.grid_columnconfigure(0, weight=1)
-        qwrap.grid_rowconfigure(1, weight=1)
+        qwrap.grid_rowconfigure(2, weight=1)
         qh = ctk.CTkFrame(qwrap, fg_color="transparent")
         qh.grid(row=0, column=0, sticky="ew", padx=16, pady=(12, 0))
         qh.grid_columnconfigure(0, weight=1)
@@ -500,8 +736,9 @@ class App(ctk.CTk):
         ctk.CTkButton(qh, text="Clear finished", width=110, height=26, font=font(12), corner_radius=8,
                       fg_color="transparent", hover_color=BORDER, text_color=MUTED,
                       command=self._clear_finished).grid(row=0, column=1)
+        self._build_tour_card(qwrap)  # row 1, shown only during the tour
         self.list = ctk.CTkScrollableFrame(qwrap, fg_color="transparent")
-        self.list.grid(row=1, column=0, sticky="nsew", padx=8, pady=(4, 8))
+        self.list.grid(row=2, column=0, sticky="nsew", padx=8, pady=(4, 8))
         self.list.grid_columnconfigure(0, weight=1)
         self.empty = ctk.CTkLabel(self.list, text="Nothing yet — downloads you start will show up here.",
                                   font=font(12), text_color=MUTED)
@@ -514,19 +751,28 @@ class App(ctk.CTk):
         self.foot_lbl = ctk.CTkLabel(foot, text=f"YT Downloader v{APP_VERSION}  ·  yt-dlp {yt_dlp.version.__version__}", font=font(11),
                                      text_color=MUTED, anchor="w")
         self.foot_lbl.grid(row=0, column=0, sticky="w")
-        ctk.CTkButton(foot, text="Engine check", width=100, height=26, font=font(11), corner_radius=8,
+        # Engine status: a coloured dot plus words; clicking it opens About, where the update buttons are.
+        status = ctk.CTkFrame(foot, fg_color="transparent")
+        status.grid(row=0, column=1, padx=(8, 4))
+        self.eng_dot = ctk.CTkFrame(status, width=10, height=10, corner_radius=5, fg_color=MUTED)
+        self.eng_dot.pack(side="left", padx=(0, 2))
+        self.eng_btn = ctk.CTkButton(status, text="", height=30, font=font(12), corner_radius=8,
+                                     fg_color="transparent", hover_color=BORDER, text_color=TEXT,
+                                     command=self.open_about)
+        self.eng_btn.pack(side="left")
+        self.app_upd_foot = ctk.CTkButton(foot, text="", height=30, font=font(12, "bold"), corner_radius=8,
+                                          fg_color="transparent", hover_color=BORDER, text_color=AMBER,
+                                          command=self.open_about)  # shown only when a new app version is out
+        ctk.CTkButton(foot, text="Engine check", width=100, height=30, font=font(12), corner_radius=8,
                       fg_color="transparent", hover_color=BORDER, text_color=MUTED,
-                      command=self._open_details).grid(row=0, column=1)
-        self.upd_btn = ctk.CTkButton(foot, text="Update downloader engine", width=170, height=26, font=font(11),
-                                     corner_radius=8, fg_color="transparent", hover_color=BORDER,
-                                     text_color=MUTED, command=self._update_engine)
-        self.upd_btn.grid(row=0, column=2)
+                      command=self._open_details).grid(row=0, column=2)
+        ctk.CTkButton(foot, text="About", width=76, height=30, font=font(12), corner_radius=8,
+                      fg_color=CARD2, hover_color=BORDER, text_color=TEXT, command=self.open_about).grid(
+            row=0, column=3, padx=(6, 0))
         if not engine.find_deno() and not shutil.which("node"):
             self.foot_lbl.configure(
                 text="⚠ No JavaScript runtime found — YouTube quality will be limited. Click “Engine check”.",
                 text_color=AMBER)
-        if getattr(sys, "frozen", False):
-            self.upd_btn.configure(state="disabled", text="Rebuild exe to update engine")
 
     # ---------------------------------------------------------- settings --- #
     def _load_settings_into_ui(self):
@@ -579,6 +825,7 @@ class App(ctk.CTk):
             "out_dir": o.out_dir, "mode": self.mode_var.get(), "quality": o.quality, "codec": o.codec,
             "audio_format": o.audio_format, "audio_bitrate": o.audio_bitrate, "playlist": o.playlist,
             "subtitles": o.subtitles, "cookies": o.cookies,
+            **{k: self.settings[k] for k in ("tour_seen", "last_version_seen") if k in self.settings},
         })
 
     def _busy_rows(self) -> list:
@@ -684,6 +931,16 @@ class App(ctk.CTk):
             self._set_state(f"Can't open that folder: {e.strerror or e}. Choose another with Browse…", RED)
             return
         reveal(d)
+
+    def _fit_preview_text(self, event):
+        """Wrap the preview's text to the room it really has, so nothing is cut off in a small window.
+        Room = card width minus the picture (216 px) and the buttons column (about 144 px)."""
+        scale = ctk.ScalingTracker.get_widget_scaling(self)
+        wrap = max(240, int(event.width / scale) - 360)
+        if wrap != getattr(self, "_preview_wrap", None):
+            self._preview_wrap = wrap
+            for lbl in (self.p_title, self.p_state, self.p_avail):
+                lbl.configure(wraplength=wrap)
 
     def _set_state(self, text, color=ACCENT):
         self.p_state.configure(text=text, text_color=color)
@@ -932,6 +1189,7 @@ class App(ctk.CTk):
     def _enqueue(self, job: Job):
         self.next_id = max(self.next_id, job.id) + 1
         self.empty.grid_remove()
+        self.list.grid()  # hidden during the tour while empty
         row = Row(self.list, job, self._cancel_row, self._retry_row)
         row.grid(row=self._next_grid_row(), column=0, sticky="ew", padx=6, pady=(0, 8))
         self.rows[job.id] = row
@@ -1028,36 +1286,244 @@ class App(ctk.CTk):
                 elif kind == "diag":
                     _, win, tb, checks, report = ev
                     self._fill_details(win, tb, checks, report)
+                elif kind == "engine_latest":
+                    _, latest, err = ev
+                    self._engine_checked(latest, err)
+                elif kind == "app_latest":
+                    _, version, page, err = ev
+                    self._app_checked(version, page, err)
                 elif kind == "update":
-                    _, ok, msg = ev
-                    self.upd_btn.configure(state="normal", text="Update downloader engine")
-                    self.foot_lbl.configure(text=msg, text_color=GREEN if ok else RED)
+                    _, ok, why, version = ev
+                    self._engine_updated(ok, why, version)
             except Exception:  # noqa: BLE001
                 LOG.error("event %r failed:\n%s", ev[0], traceback.format_exc())
 
-    # ------------------------------------------------------------ update --- #
-    def _update_engine(self):
-        if self.active is not None or self._busy_rows():
-            self.foot_lbl.configure(text="Wait until the downloads finish, then update the engine.", text_color=AMBER)
+    # ------------------------------------------------- first run & tour --- #
+    def _first_run(self):
+        """Once at start: the tour on a fresh install, What's new the first time a new version opens."""
+        screen = appinfo.startup_screen(self.settings, self._had_settings, APP_VERSION)
+        last = self.settings.get("last_version_seen")
+        changed = False
+        if not isinstance(last, str) or appinfo.is_newer(APP_VERSION, last):
+            self.settings["last_version_seen"] = APP_VERSION
+            changed = True
+        if screen == "tour":
+            self.settings["tour_seen"] = True  # shown once, even if the app is closed halfway through
+            changed = True
+            self.after(500, self.start_tour)
+        elif screen == "whats_new":
+            self.after(800, lambda: self.open_about(whats_new=True))
+        if changed:
+            self._persist()
+        LOG.info("first-run screen: %s", screen or "none")
+
+    def _build_tour_card(self, parent):
+        """The tour lives inside the Downloads card: it never covers the app or blocks it."""
+        card = self.tour_card = ctk.CTkFrame(parent, fg_color=CARD2, corner_radius=12, border_width=1,
+                                             border_color=ACCENT)
+        card.grid(row=1, column=0, sticky="ew", padx=14, pady=(10, 2))
+        card.grid_columnconfigure(2, weight=1)
+        self.tour_num = ctk.CTkLabel(card, text="1", width=56, font=font(40, "bold"), text_color=ACCENT)
+        self.tour_num.grid(row=0, column=0, rowspan=2, padx=(16, 8), pady=12)
+        ctk.CTkFrame(card, width=1, height=1, fg_color=BORDER).grid(row=0, column=1, rowspan=2, sticky="ns", pady=14)
+        self.tour_count = ctk.CTkLabel(card, text="", font=font(12), text_color=MUTED, anchor="w")
+        self.tour_count.grid(row=0, column=2, sticky="sw", padx=16, pady=(12, 0))
+        self.tour_text = ctk.CTkLabel(card, text="", font=font(14), text_color=TEXT, anchor="w", justify="left",
+                                      wraplength=400)
+        self.tour_text.grid(row=1, column=2, sticky="nw", padx=16, pady=(0, 12))
+        btns = ctk.CTkFrame(card, fg_color="transparent")
+        btns.grid(row=0, column=3, rowspan=2, padx=(8, 16))
+        plain = dict(width=76, height=34, corner_radius=10, font=font(13), fg_color="transparent",
+                     border_width=1, border_color=BORDER, hover_color=BORDER, text_color=TEXT)
+        ctk.CTkButton(btns, text="Skip", command=self.end_tour, **plain).pack(side="left", padx=(0, 8))
+        self.tour_back = ctk.CTkButton(btns, text="Back", command=lambda: self._tour_go(-1), **plain)
+        self.tour_back.pack(side="left", padx=(0, 8))
+        self.tour_next = ctk.CTkButton(btns, text="Next", width=84, height=34, corner_radius=10,
+                                       font=font(13, "bold"), fg_color=ACCENT, hover_color=ACCENT_HOVER,
+                                       text_color="white", command=lambda: self._tour_go(1))
+        self.tour_next.pack(side="left")
+        card.grid_remove()
+        # A 2 px ring around the control a step talks about: four thin strips placed around it.
+        self._ring = [tk.Frame(self, bg=ACCENT, highlightthickness=0, bd=0) for _ in range(4)]
+
+    def start_tour(self):
+        if not self.winfo_exists():
             return
-        self.upd_btn.configure(state="disabled", text="Updating…")
-        self.foot_lbl.configure(text="Updating yt-dlp…", text_color=MUTED)
+        self._tour_step = 0
+        self.tour_card.grid()
+        if not self.rows:  # the tour card says what to do first; an empty list would only show a scrollbar
+            self.list.grid_remove()
+        self.bind("<Escape>", lambda e: self.end_tour())
+        self._tour_show()
+
+    def _tour_go(self, step):
+        if self._tour_step is None:
+            return
+        i = self._tour_step + step
+        if i >= len(TOUR):
+            self.end_tour()
+            return
+        self._tour_step = max(0, i)
+        self._tour_show()
+
+    def _tour_show(self):
+        i = self._tour_step
+        name, text = TOUR[i]
+        self.tour_num.configure(text=str(i + 1))
+        self.tour_count.configure(text=f"{i + 1} of {len(TOUR)}")
+        self.tour_text.configure(text=text)
+        self.tour_back.configure(state="normal" if i else "disabled", border_color=BORDER if i else CARD2)
+        self.tour_next.configure(text="Done" if i == len(TOUR) - 1 else "Next")
+        target, gap = getattr(self, name), 4
+        top, bottom, left, right = self._ring
+        top.place(in_=target, x=-gap, y=-gap, relwidth=1, width=2 * gap, height=2)
+        bottom.place(in_=target, x=-gap, rely=1, y=gap - 2, relwidth=1, width=2 * gap, height=2)
+        left.place(in_=target, x=-gap, y=-gap, relheight=1, height=2 * gap, width=2)
+        right.place(in_=target, relx=1, x=gap - 2, y=-gap, relheight=1, height=2 * gap, width=2)
+        for r in self._ring:
+            r.lift()
+
+    def end_tour(self):
+        self._tour_step = None
+        for r in self._ring:
+            r.place_forget()
+        self.tour_card.grid_remove()
+        self.list.grid()
+        self.unbind("<Escape>")
+
+    # ------------------------------------------------------------ about --- #
+    def open_about(self, whats_new: bool = False):
+        if self.about is not None and self.about.winfo_exists():
+            self.about.lift()
+            return
+        self.about = AboutWindow(self, whats_new=whats_new)
+
+    # ----------------------------------------------------- engine status --- #
+    def engine_detail(self) -> tuple:
+        """The one plain sentence under the engine status in About, and its colour."""
+        if self.engine_msg:
+            return self.engine_msg
+        frozen = getattr(sys, "frozen", False)
+        st, latest = self.engine_state, self.engine_latest
+        if st == "checking":
+            return "Looking online for the newest version…", MUTED
+        if st == "current":
+            return "You have the newest version.", MUTED
+        if st == "available":
+            if frozen:
+                return (f"Version {latest} is out. This app carries its own engine: run build_exe.bat "
+                        "again to get it."), MUTED
+            return f"Version {latest} is out. Updating keeps YouTube downloads working.", MUTED
+        if st == "updating":
+            return "Downloading and installing. This can take a minute.", MUTED
+        if st == "updated":
+            return f"Now using {self.engine_installed}. New lookups and downloads use it straight away.", MUTED
+        if st == "offline":
+            return "Check your internet connection, then press Check for updates.", MUTED
+        return "", MUTED
+
+    def _set_engine(self, state, msg=None):
+        self.engine_state, self.engine_msg = state, msg
+        self._render_engine()
+
+    def _render_engine(self):
+        color, words = ENGINE_STATES[self.engine_state]
+        self.eng_dot.configure(fg_color=color)
+        self.eng_btn.configure(text=words)
+        if self.app_update[0] == "available":
+            self.app_upd_foot.configure(text=f"New version {self.app_update[1]} — see About")
+            self.app_upd_foot.grid(row=1, column=1, columnspan=3, sticky="e")
+        else:
+            self.app_upd_foot.grid_remove()
+        if self.about is not None and self.about.winfo_exists():
+            self.about.refresh()
+
+    def check_engine(self):
+        """Compare the installed engine with the newest on PyPI (in the background)."""
+        if self.engine_state == "updating":
+            return
+        self._set_engine("checking")
+        self.check_app()
 
         def work():
             try:
-                r = subprocess.run(
-                    [sys.executable, "-m", "pip", "install", "-U", "-q", "yt-dlp[default]", "deno"],
-                    capture_output=True, text=True, timeout=300,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
-                if r.returncode == 0:
-                    self.events.put(("update", True, "Engine updated — new lookups and downloads use it straight away."))
-                else:
-                    self.events.put(("update", False, "Update failed: " + (r.stderr.strip().splitlines() or ["unknown"])[-1][:120]))
-            except Exception as e:  # noqa: BLE001
-                self.events.put(("update", False, f"Update failed: {e}"))
+                self.events.put(("engine_latest", appinfo.latest_engine_version(), None))
+            except Exception as e:  # noqa: BLE001 - offline, PyPI down, odd answer: all "couldn't check"
+                self.events.put(("engine_latest", None, str(e)))
 
         threading.Thread(target=work, daemon=True).start()
+
+    def check_app(self):
+        """Is a newer YT Downloader published on GitHub? (in the background)"""
+        self.app_update = ("checking",)
+
+        def work():
+            try:
+                v, page = appinfo.latest_app_release(GITHUB_REPO)
+                self.events.put(("app_latest", v, page, None))
+            except Exception as e:  # noqa: BLE001 - offline, no release yet, odd answer: "couldn't check"
+                self.events.put(("app_latest", None, None, str(e)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _app_checked(self, version, page, err):
+        if version is None:
+            LOG.info("app update check failed: %s", err)
+            self.app_update = ("offline",)
+        elif appinfo.is_newer(version, APP_VERSION):
+            self.app_update = ("available", version, page)
+        else:
+            self.app_update = ("current",)
+        self._render_engine()
+
+    def _engine_checked(self, latest, err):
+        if self.engine_state == "updating":
+            return
+        if latest is None:
+            LOG.info("engine update check failed: %s", err)
+            self._set_engine("offline")
+            return
+        self.engine_latest = latest
+        self._set_engine("available" if appinfo.is_newer(latest, self.engine_installed) else "current")
+
+    def _update_engine(self):
+        if getattr(sys, "frozen", False) or self.engine_state == "updating":
+            return
+        if self.active is not None or self._busy_rows():
+            self.engine_msg = ("Wait until the downloads finish, then update the engine.", AMBER)
+            self._render_engine()
+            return
+        self._set_engine("updating")
+        py = sys.executable
+
+        def work():
+            no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            try:
+                r = subprocess.run([py, "-m", "pip", "install", "-U", "-q", "yt-dlp[default]", "deno"],
+                                   capture_output=True, text=True, timeout=300, creationflags=no_window)
+                if r.returncode != 0:
+                    why = (r.stderr.strip().splitlines() or ["unknown reason"])[-1][:160]
+                    self.events.put(("update", False, why, None))
+                    return
+                # This window still has the old engine loaded; ask a fresh Python which version is installed now.
+                v = subprocess.run([py, "-c", "import yt_dlp; print(yt_dlp.version.__version__)"],
+                                   capture_output=True, text=True, timeout=60, creationflags=no_window)
+                self.events.put(("update", True, "", v.stdout.strip() or None))
+            except Exception as e:  # noqa: BLE001
+                self.events.put(("update", False, str(e), None))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _engine_updated(self, ok, why, version):
+        if not ok:
+            LOG.warning("engine update failed: %s", why)
+            self._set_engine("failed", (f"The update didn't work: {why}", RED))
+            return
+        if version:
+            self.engine_installed = version
+            self.foot_lbl.configure(text=f"YT Downloader v{APP_VERSION}  ·  yt-dlp {version}", text_color=MUTED)
+        LOG.info("engine updated to %s", version)
+        self._set_engine("updated")
 
 
 def show_crash(log_path: str) -> None:

@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>YT Downloader: three directions for About, What's new and the tour</title>
+<style>
+  :root { --bg:#0E1016; --card:#161A24; --card2:#1C2130; --border:#262C3C; --text:#E8EBF4; --muted:#8B93A8; --accent:#5B8CFF; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.5 "Segoe UI", system-ui, sans-serif; }
+  main { max-width:1240px; margin:0 auto; padding:32px 24px 64px; }
+  h1 { font-size:24px; margin:0 0 6px; }
+  .lead { color:var(--muted); margin:0 0 28px; max-width:820px; }
+  section { background:var(--card); border:1px solid var(--border); border-radius:14px; padding:22px; margin-bottom:24px; }
+  h2 { font-size:20px; margin:0 0 4px; display:flex; gap:12px; align-items:baseline; flex-wrap:wrap; }
+  .tag { font-size:13px; font-weight:600; color:var(--accent); }
+  .caption { color:var(--muted); margin:0 0 16px; }
+  .imgs { display:grid; grid-template-columns:1fr 1fr; gap:16px; align-items:start; }
+  figure { margin:0; }
+  figure a { display:block; border:1px solid var(--border); border-radius:10px; overflow:hidden; background:#000; }
+  figure img { display:block; width:100%; height:auto; }
+  figcaption { color:var(--muted); font-size:13px; margin-top:6px; }
+  dl { display:grid; grid-template-columns:150px 1fr; gap:6px 16px; margin:18px 0 0; }
+  dt { color:var(--muted); }
+  dd { margin:0; }
+  .wont { margin-top:14px; padding-top:12px; border-top:1px solid var(--border); color:var(--muted); font-size:14px; }
+  .wont b { color:var(--text); font-weight:600; }
+  @media (max-width:800px) { .imgs { grid-template-columns:1fr; } dl { grid-template-columns:1fr; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>Three ways to add About, What's new and the tour</h1>
+  <p class="lead">All three keep the app's current dark look. They differ in where the new screens live. Each shows the same moment: tour step 2 (the Version menu), and About with the engine update status. Click a picture to see it full size.</p>
+
+  <section>
+    <h2>Engine status up front <span class="tag">Most distinctive</span></h2>
+    <p class="caption">You see at the bottom of the window whether the download engine is up to date. The tour card sits in the Downloads area while the control it explains glows blue.</p>
+    <div class="imgs">
+      <figure><a href="direction-c-tour.png" target="_blank"><img src="direction-c-tour.png" alt="Main window with tour step 2 inside the Downloads area"></a><figcaption>Tour, step 2 of 4</figcaption></figure>
+      <figure><a href="direction-c-about.png" target="_blank"><img src="direction-c-about.png" alt="Two-column About window"></a><figcaption>About window (What's new opens this same window)</figcaption></figure>
+    </div>
+    <dl>
+      <dt>Reference</dt><dd>A well-made pro tool that shows its own health, like a camera's status line.</dd>
+      <dt>First, next, feel</dt><dd>You notice the green or amber engine dot in the footer; click About to see installed vs latest and update. Informative, a bit technical.</dd>
+      <dt>What it decides</dt><dd>Footer becomes a status strip with an About button; About is a wide two-column window; What's new reuses it; tour card in the Downloads area.</dd>
+      <dt>Risk</dt><dd>On first run the tour card covers the empty Downloads message; the status strip adds one more thing to read.</dd>
+    </dl>
+    <p class="wont"><b>Won't be built as shown:</b> "Jordan Lee" is a stand-in, the real line says "Created by Ali Chehade Farhat". The window's own maximise button would be removed (fixed size).</p>
+  </section>
+
+  <section>
+    <h2>Quiet dialogs <span class="tag">Best for speed</span></h2>
+    <p class="caption">A small speech bubble appears right next to the Version menu, which gets a blue ring. About and What's new are small windows like the existing "Quit while downloading?" box.</p>
+    <div class="imgs">
+      <figure><a href="direction-a-tour.png" target="_blank"><img src="direction-a-tour.png" alt="Main window with a tour bubble next to the Version menu"></a><figcaption>Tour, step 2 of 4</figcaption></figure>
+      <figure><a href="direction-a-about.png" target="_blank"><img src="direction-a-about.png" alt="About dialog and What's new dialog side by side"></a><figcaption>About and What's new (two separate small windows)</figcaption></figure>
+    </div>
+    <dl>
+      <dt>Reference</dt><dd>Ordinary Windows dialogs, done carefully in the app's colours.</dd>
+      <dt>First, next, feel</dt><dd>You read the bubble beside the control and click Next; About is a click in the footer and gone with Esc. Calm, familiar, quick.</dd>
+      <dt>What it decides</dt><dd>Footer keeps its look plus an About link; every new screen is a small centred window; tour bubbles float beside each control.</dd>
+      <dt>Risk</dt><dd>The bubble can cover what's under it (here part of the preview line); small windows can get lost behind the main one.</dd>
+    </dl>
+    <p class="wont"><b>Won't be built as shown:</b> "VP9 up to 2180p" is an image typo. The bubble's little pointer may become a plain edge if the window toolkit can't draw it cleanly. "Jordan Lee" becomes Ali's credit.</p>
+  </section>
+
+  <section>
+    <h2>One side panel, no pop-ups</h2>
+    <p class="caption">Nothing opens a new window. The tour is a slim bar at the bottom with a numbered badge on the control; About and What's new slide in as one panel on the right.</p>
+    <div class="imgs">
+      <figure><a href="direction-b-tour.png" target="_blank"><img src="direction-b-tour.png" alt="Main window with a tour bar along the bottom and a number badge on the Version menu"></a><figcaption>Tour, step 2 of 4</figcaption></figure>
+      <figure><a href="direction-b-about.png" target="_blank"><img src="direction-b-about.png" alt="Main window with About and What's new in a panel on the right"></a><figcaption>About and What's new in one side panel</figcaption></figure>
+    </div>
+    <dl>
+      <dt>Reference</dt><dd>A single self-contained tool where everything happens in one window.</dd>
+      <dt>First, next, feel</dt><dd>You see the blue ring and number on the control, read the bar at the bottom, press Next. About slides over the right side; close it with the X.</dd>
+      <dt>What it decides</dt><dd>Tour bar replaces the footer while it runs; one right-hand panel holds About, engine status and every version's What's new.</dd>
+      <dt>Risk</dt><dd>The panel hides the right part of the window (Download button, queue buttons) while open; the bottom bar is far from the control it explains.</dd>
+    </dl>
+    <p class="wont"><b>Won't be built as shown:</b> the slide-in may appear without animation (the window toolkit animates poorly). "Jordan Lee" becomes Ali's credit.</p>
+  </section>
+</main>
+</body>
+</html>
