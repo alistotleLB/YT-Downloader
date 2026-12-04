@@ -1,12 +1,18 @@
 """Download engine: a thin, GUI-free wrapper around yt-dlp."""
 from __future__ import annotations
 
+import glob
+import json
 import os
 import re
 import shutil
+import subprocess
 import sys
+import tempfile
+import threading
+import time
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Callable, Optional
 
 import yt_dlp
@@ -170,6 +176,7 @@ def base_opts(logger: Optional[CaptureLogger] = None) -> dict:
         "socket_timeout": 30,
         "windowsfilenames": True,
         "concurrent_fragment_downloads": 4,
+        "skip_unavailable_fragments": False,
     }
     # Give yt-dlp every JavaScript runtime we might have; it uses the first one that works.
     runtimes: dict = {}
@@ -462,17 +469,9 @@ def format_table_text(info: dict) -> str:
     return "\n".join([fmt.format(*head), fmt.format(*("-" * w for w in widths))] + [fmt.format(*r) for r in rows])
 
 
-def diagnose() -> list[tuple[bool, str]]:
+def diagnose(app_version: str = "?") -> list[tuple[bool, str]]:
     """Quick health check of the pieces YouTube downloads depend on."""
-    import subprocess
-
-    out: list[tuple[bool, str]] = []
-    try:
-        import __main__
-
-        out.append((True, f"YT Downloader {getattr(__main__, 'APP_VERSION', '?')}"))
-    except Exception:
-        pass
+    out: list[tuple[bool, str]] = [(True, f"YT Downloader {app_version}")]
     out.append((True, f"yt-dlp {yt_dlp.version.__version__}"))
     try:
         from importlib.metadata import version
@@ -503,10 +502,41 @@ def diagnose() -> list[tuple[bool, str]]:
     return out
 
 
+THUMB_MAX_BYTES = 5_000_000
+
+
 def fetch_thumbnail(url: str, timeout: int = 15) -> bytes:
+    """Preview picture: web links only (never a local file) and at most 5 MB."""
+    if not re.match(r"^https?://", url or "", re.I):
+        raise ValueError("not a web link")
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read()
+        data = r.read(THUMB_MAX_BYTES + 1)
+    if len(data) > THUMB_MAX_BYTES:
+        raise ValueError("preview picture too large")
+    return data
+
+
+def prepare_thumbnail(data: bytes, size=(192, 108)):
+    """Decode and crop to 16:9 off the UI thread (removes letterbox bars). Returns a small PIL image."""
+    import io
+
+    from PIL import Image
+
+    im = Image.open(io.BytesIO(data))
+    if im.width * im.height > 40_000_000:
+        raise ValueError("preview picture too large")
+    im = im.convert("RGB")
+    w, h = im.size
+    target = 16 / 9
+    if w / h > target:  # crop sides
+        nw = int(h * target)
+        im = im.crop(((w - nw) // 2, 0, (w - nw) // 2 + nw, h))
+    else:  # crop top/bottom
+        nh = int(w / target)
+        im = im.crop((0, (h - nh) // 2, w, (h - nh) // 2 + nh))
+    im.thumbnail((size[0] * 2, size[1] * 2))  # 2x for sharp display on high-DPI screens
+    return im
 
 
 # --------------------------------------------------------------------------- #
@@ -581,19 +611,25 @@ def describe_streams(fmts) -> str:
     return ""
 
 Emit = Callable[..., None]
+SUB_EXTS = (".vtt", ".srt", ".ass", ".ttml", ".srv1", ".srv2", ".srv3", ".json3", ".lrc")
+PROGRESS_EVERY = 0.2  # seconds between progress updates
 
 
 def run_job(job: Job, emit: Emit) -> None:
     """Blocking. Reports progress through emit(**fields); never raises."""
     cancel = job.cancel
-    st = {"pi": None, "name": None, "idx": -1, "last": None, "desc": ""}
+    st = {"pi": None, "name": None, "idx": -1, "last": None, "desc": "", "title": None, "t": 0.0}
     log = CaptureLogger()
 
     def hook(d: dict) -> None:
         if cancel is not None and cancel.is_set():
             raise DownloadCancelled("Cancelled")
         info = d.get("info_dict") or {}
-        if info.get("title"):
+        fname = d.get("filename") or ""
+        if fname.lower().endswith(SUB_EXTS):
+            return  # subtitle files would otherwise count as the "video" stream in the progress bar
+        if info.get("title") and info["title"] != st["title"]:
+            st["title"] = info["title"]
             emit(title=info["title"])
         pi = info.get("playlist_index") or 1
         cnt = info.get("n_entries") or info.get("playlist_count") or 1
@@ -607,9 +643,15 @@ def run_job(job: Job, emit: Emit) -> None:
             if d.get("filename") != st["name"]:
                 st["name"] = d.get("filename")
                 st["idx"] += 1
+                if fname:
+                    emit(file=fname)  # lets Cancel/Quit remove this file's unfinished pieces
             total = d.get("total_bytes") or d.get("total_bytes_estimate")
             done = d.get("downloaded_bytes") or 0
             frac = min(1.0, done / total) if total else 0.0
+            now = time.monotonic()
+            if now - st["t"] < PROGRESS_EVERY and frac < 1.0:
+                return  # at most a few redraws a second
+            st["t"] = now
             overall = ((pi - 1) + (min(st["idx"], n - 1) + frac) / n) / cnt
             bits = []
             if st["desc"]:
@@ -642,7 +684,7 @@ def run_job(job: Job, emit: Emit) -> None:
                 "ExtractAudio": "Converting audio…",
                 "MoveFiles": "Finishing…",
             }.get(pp, "Processing…")
-            emit(status="processing", detail=label)
+            emit(status="processing", detail=label, stage=pp)
         elif d["status"] == "finished" and info.get("filepath"):
             st["last"] = info["filepath"]
 
@@ -717,3 +759,176 @@ def probe_main(argv: list[str]) -> None:
         res = {"ok": False, "error": friendly_error(e), "log": getattr(e, "captured_log", [])}
     with open(out, "w", encoding="utf-8") as f:
         json.dump(res, f, default=str)
+
+
+# --------------------------------------------------------------------------- #
+# Running a job in its own process (so Cancel and Quit work at any moment)
+# --------------------------------------------------------------------------- #
+
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+TERMINAL = ("done", "error", "cancelled")
+
+
+def child_cmd() -> list[str]:
+    """How to start this app again as a helper process (lookups and downloads)."""
+    if getattr(sys, "frozen", False):
+        return [sys.executable]
+    return [sys.executable, os.path.join(app_dir(), "app.py")]
+
+
+def kill_tree(proc: subprocess.Popen) -> None:
+    """Stop a helper process and everything it started (ffmpeg, deno)."""
+    if proc.poll() is not None:
+        return
+    try:
+        if sys.platform == "win32":
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True,
+                           timeout=15, creationflags=NO_WINDOW)
+        else:
+            proc.kill()
+    except Exception:  # noqa: BLE001
+        proc.kill()
+    try:
+        proc.wait(timeout=10)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+_STREAM_RE = re.compile(r"\.f[\w-]+\.\w+$")  # "Title [id].f137.mp4": one stream, before merging
+
+
+def cleanup_partials(files, audio_format: Optional[str] = None, converting: bool = False) -> list[str]:
+    """Remove the unfinished pieces a stopped download leaves behind. Only names derived from the files
+    this job itself was downloading are touched; finished downloads are never removed."""
+    removed: list[str] = []
+
+    def rm(path: str) -> None:
+        try:
+            if os.path.isfile(path):
+                os.remove(path)
+                removed.append(path)
+        except OSError:
+            pass
+
+    for f in dict.fromkeys(files or []):
+        e = glob.escape(f)
+        for p in [f + ".part", f + ".ytdl", *glob.glob(e + ".part-Frag*")]:
+            rm(p)
+        stem = _STREAM_RE.sub("", f) if _STREAM_RE.search(f) else os.path.splitext(f)[0]
+        if _STREAM_RE.search(f):
+            rm(f)  # a single stream waiting to be merged
+        for p in glob.glob(glob.escape(stem) + ".temp.*"):
+            rm(p)  # merge / metadata output being written
+        if audio_format and converting:
+            # Converting audio writes straight to the final name, so a stopped conversion looks finished.
+            rm(stem + "." + audio_format)
+            if not f.lower().endswith("." + audio_format):
+                rm(f)  # the downloaded source, only needed for the conversion
+    return removed
+
+
+class JobProcess:
+    """One download running in a helper process. run() blocks (call it from a worker thread);
+    stop() can be called from any thread, at any moment."""
+
+    def __init__(self, job: Job) -> None:
+        self.job = job
+        self.proc: Optional[subprocess.Popen] = None
+        self.files: list[str] = []
+        self.stage: Optional[str] = None
+        self.stopped = False
+        self.cleaned = False
+        self._lock = threading.Lock()
+
+    def run(self, emit: Emit) -> None:
+        fd, spec = tempfile.mkstemp(prefix="ytdl_job_", suffix=".json")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"url": self.job.url, "opts": asdict(self.job.opts)}, f)
+        final = None
+        try:
+            with self._lock:
+                if self.stopped or (self.job.cancel is not None and self.job.cancel.is_set()):
+                    emit(status="cancelled", detail="Cancelled")
+                    return
+                self.proc = subprocess.Popen(child_cmd() + ["--job", spec], stdin=subprocess.DEVNULL,
+                                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                             cwd=app_dir(), creationflags=NO_WINDOW)
+            for raw in self.proc.stdout:
+                try:
+                    k = json.loads(raw)
+                except ValueError:
+                    continue
+                if "file" in k:
+                    self.files.append(k.pop("file"))
+                if "stage" in k:
+                    self.stage = k.pop("stage")
+                if k.get("status") in TERMINAL:
+                    final = k
+                elif k:
+                    emit(**k)
+            self.proc.wait()
+        except Exception as e:  # noqa: BLE001
+            final = final or {"status": "error", "detail": f"The download couldn't start ({e})."}
+        finally:
+            try:
+                os.remove(spec)
+            except OSError:
+                pass
+        if self.stopped or (self.job.cancel is not None and self.job.cancel.is_set()):
+            self.cleanup()
+            emit(status="cancelled", detail="Cancelled")
+        elif final:
+            emit(**final)
+        else:
+            code = self.proc.returncode if self.proc else "?"
+            emit(status="error", detail=f"The download stopped unexpectedly (code {code}). Press Retry.")
+
+    def stop(self) -> None:
+        """Stop the download, including a merge or conversion in progress."""
+        with self._lock:
+            self.stopped = True
+            proc = self.proc
+        if proc is not None:
+            kill_tree(proc)
+
+    def cleanup(self) -> list[str]:
+        if self.cleaned:
+            return []
+        self.cleaned = True
+        o = self.job.opts
+        return cleanup_partials(self.files, o.audio_format if o.mode == "audio" else None,
+                                converting=self.stage == "ExtractAudio")
+
+
+def _event_stream():
+    """The pipe the parent reads. pythonw.exe and the windowed .exe hide it from sys.stdout (it becomes None
+    and app.py swaps in a null file), so on Windows open the real standard-output handle directly."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            import msvcrt
+
+            get = ctypes.windll.kernel32.GetStdHandle
+            get.restype = ctypes.c_void_p
+            h = get(-11)  # STD_OUTPUT_HANDLE
+            if h and h != ctypes.c_void_p(-1).value:
+                return os.fdopen(msvcrt.open_osfhandle(h, os.O_WRONLY), "w", encoding="ascii", newline="\n")
+        except Exception:  # noqa: BLE001
+            pass
+    return sys.stdout
+
+
+def job_main(argv: list[str]) -> None:
+    """Entry point for the download helper process: app --job SPEC.json. Prints one JSON line per update."""
+    spec = argv[argv.index("--job") + 1]
+    with open(spec, encoding="utf-8") as f:
+        data = json.load(f)
+    fields = {k for k in Options.__dataclass_fields__}
+    opts = Options(**{k: v for k, v in (data.get("opts") or {}).items() if k in fields})
+    out = _event_stream()
+
+    def emit(**k) -> None:
+        out.write(json.dumps(k, ensure_ascii=True, default=str) + "\n")
+        out.flush()
+
+    run_job(Job(0, data["url"], opts), emit)

@@ -1,5 +1,7 @@
+# Kept up to date (run.bat checks once a day): YouTube changes often.
 yt-dlp[default]
-customtkinter
-pillow
-imageio-ffmpeg
 deno
+# Pinned on purpose: the window and picture libraries. Raise these by hand after testing.
+customtkinter==6.0.0
+pillow==13.0.0
+imageio-ffmpeg==0.8.1

@@ -1,18 +1,18 @@
 """YT Downloader — paste a link, pick a quality, download. Powered by yt-dlp."""
 from __future__ import annotations
 
-APP_VERSION = "1.3.1"
+APP_VERSION = "1.4.0"  # the one place the version is written
 
-import io
 import json
 import os
 import queue
+import shutil
 import subprocess
 import sys
 import threading
 import time
 import traceback
-from tkinter import filedialog, messagebox
+from tkinter import filedialog
 
 for _stream in ("stdout", "stderr"):
     if getattr(sys, _stream) is None:  # pythonw.exe
@@ -20,11 +20,14 @@ for _stream in ("stdout", "stderr"):
 if sys.stdin is None:
     sys.stdin = open(os.devnull)
 
-if __name__ == "__main__" and "--probe" in sys.argv:
-    # Child process used for video lookups: no GUI, just write the result and exit.
+if __name__ == "__main__" and ("--probe" in sys.argv or "--job" in sys.argv):
+    # Helper process for a lookup (--probe) or a download (--job): no window, just do the work and exit.
     import engine as _engine
 
-    _engine.probe_main(sys.argv)
+    if "--probe" in sys.argv:
+        _engine.probe_main(sys.argv)
+    else:
+        _engine.job_main(sys.argv)
     sys.exit(0)
 
 import logging
@@ -32,12 +35,15 @@ import logging.handlers
 import tempfile
 
 import customtkinter as ctk
+import yt_dlp
 from PIL import Image
 
 import engine
 from engine import Job, Options
 
 LOOKUP_TIMEOUT = 60  # seconds before a lookup is abandoned
+SETTINGS_VERSION = 1
+BUSY = ("queued", "fetching", "downloading", "processing")
 
 # --------------------------------------------------------------------------- #
 # Look & feel
@@ -62,20 +68,23 @@ def font(size=13, weight="normal"):
 
 
 APP_DIR = engine.app_dir()
-SETTINGS_PATH = os.path.join(APP_DIR, "settings.json")
+# Test-only switch (ignored in the built .exe): keep settings and log in a test folder, not the real ones.
+_TEST_DATA = os.environ.get("YTDL_TEST_DATA_DIR") if not getattr(sys, "frozen", False) else None
+DATA_DIR = _TEST_DATA or APP_DIR
+SETTINGS_PATH = os.path.join(DATA_DIR, "settings.json")
 ICON_PATH = os.path.join(getattr(sys, "_MEIPASS", APP_DIR), "assets", "icon.ico")
 
 
 def _setup_log() -> logging.Logger:
     log = logging.getLogger("ytdl")
     log.setLevel(logging.INFO)
-    for folder in (APP_DIR, tempfile.gettempdir()):
+    for folder in (DATA_DIR, tempfile.gettempdir()):
         try:
             h = logging.handlers.RotatingFileHandler(os.path.join(folder, "YT Downloader.log"),
                                                      maxBytes=1_000_000, backupCount=1, encoding="utf-8")
             h.setFormatter(logging.Formatter("%(asctime)s  %(levelname)-7s %(message)s"))
             log.addHandler(h)
-            log.info("---- app start v%s (yt-dlp %s, python %s)", APP_VERSION, __import__("yt_dlp").version.__version__,
+            log.info("---- app start v%s (yt-dlp %s, python %s)", APP_VERSION, yt_dlp.version.__version__,
                      sys.version.split()[0])
             return log
         except Exception:
@@ -91,19 +100,27 @@ def default_download_dir() -> str:
 
 
 def load_settings() -> dict:
+    """Every value is checked again where it's used, so a damaged or older file just falls back to defaults."""
     try:
         with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
+            data = json.load(f)
+    except FileNotFoundError:
         return {}
+    except Exception:  # noqa: BLE001
+        LOG.warning("settings.json could not be read; using defaults")
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def save_settings(data: dict) -> None:
+    """Write to a temporary file first, then swap it in, so a crash mid-save can't wipe the settings."""
+    tmp = SETTINGS_PATH + ".tmp"
     try:
-        with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
-    except Exception:
-        pass
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"version": SETTINGS_VERSION, **data}, f, indent=2)
+        os.replace(tmp, SETTINGS_PATH)
+    except Exception:  # noqa: BLE001
+        LOG.warning("settings could not be saved:\n%s", traceback.format_exc())
 
 
 def reveal(path: str) -> None:
@@ -153,8 +170,9 @@ class Row(ctk.CTkFrame):
                                  hover_color=BORDER, text_color=TEXT, command=self._click)
         self.btn.grid(row=0, column=1, rowspan=2, padx=(0, 12), pady=10, sticky="e")
 
+        # wraplength fits the smallest window (820 px), so a long error is never cut off
         self.detail = ctk.CTkLabel(self, text="Waiting in queue…", font=font(12), text_color=MUTED,
-                                   anchor="w", justify="left")
+                                   anchor="w", justify="left", wraplength=560)
         self.detail.grid(row=1, column=0, sticky="ew", padx=(14, 8), pady=(0, 2))
 
         self.bar = ctk.CTkProgressBar(self, height=6, corner_radius=3, fg_color=BORDER, progress_color=ACCENT)
@@ -197,6 +215,73 @@ class Row(ctk.CTkFrame):
 
 
 # --------------------------------------------------------------------------- #
+# The app's own dialog (never a Windows message box)
+# --------------------------------------------------------------------------- #
+def brand_window(win) -> None:
+    """Give a pop-up window the app's icon. customtkinter puts its own icon on new windows after about
+    200 ms, so set ours just after that."""
+    def apply():
+        try:
+            win.iconbitmap(ICON_PATH)
+        except Exception:  # noqa: BLE001 - icon missing: keep the default
+            pass
+    win.after(260, apply)
+
+
+class ConfirmDialog(ctk.CTkToplevel):
+    """A yes/no question in the app's look. The safe choice is the default: Enter and Esc pick it."""
+
+    def __init__(self, master, title, body, keep_text, confirm_text, on_confirm):
+        super().__init__(master, fg_color=CARD)
+        self.title("YT Downloader")
+        brand_window(self)
+        self.resizable(False, False)
+        self.transient(master)
+        self._on_confirm = on_confirm
+        wrap = ctk.CTkFrame(self, fg_color="transparent")
+        wrap.pack(fill="both", expand=True, padx=24, pady=(20, 18))
+        ctk.CTkLabel(wrap, text=title, font=font(16, "bold"), text_color=TEXT, anchor="w").pack(fill="x")
+        self.body = ctk.CTkLabel(wrap, text=body, font=font(13), text_color=TEXT, anchor="w", justify="left",
+                                 wraplength=380)
+        self.body.pack(fill="x", pady=(8, 20))
+        btns = ctk.CTkFrame(wrap, fg_color="transparent")
+        btns.pack(fill="x")
+        self.confirm_btn = ctk.CTkButton(btns, text=confirm_text, width=120, height=34, corner_radius=10,
+                                         font=font(13), fg_color="transparent", border_width=1,
+                                         border_color=BORDER, hover_color=BORDER, text_color=TEXT,
+                                         command=self._confirm)
+        self.confirm_btn.pack(side="right")
+        self.keep_btn = ctk.CTkButton(btns, text=keep_text, width=150, height=34, corner_radius=10,
+                                      font=font(13, "bold"), fg_color=ACCENT, hover_color=ACCENT_HOVER,
+                                      text_color="white", command=self.destroy)
+        self.keep_btn.pack(side="right", padx=(0, 8))
+        self.bind("<Escape>", lambda e: self.destroy())
+        self.bind("<Return>", lambda e: self.destroy())
+        self.protocol("WM_DELETE_WINDOW", self.destroy)
+        self.update_idletasks()
+        x = master.winfo_rootx() + (master.winfo_width() - self.winfo_reqwidth()) // 2
+        y = master.winfo_rooty() + (master.winfo_height() - self.winfo_reqheight()) // 3
+        self.geometry(f"+{max(0, x)}+{max(0, y)}")
+        self.after(60, self._take_focus)
+
+    def _take_focus(self):
+        try:
+            self.lift()
+            self.grab_set()
+            self.focus_force()
+        except Exception:  # noqa: BLE001 - window already closed
+            pass
+
+    def _confirm(self):
+        try:
+            self.grab_release()
+        except Exception:  # noqa: BLE001
+            pass
+        self.destroy()
+        self._on_confirm()
+
+
+# --------------------------------------------------------------------------- #
 # Main window
 # --------------------------------------------------------------------------- #
 class _LookupFailed(Exception):
@@ -235,6 +320,9 @@ class App(ctk.CTk):
         self.last_report = None
 
         self._probes: dict = {}  # token -> running lookup process
+        self._probe_lock = threading.Lock()
+        self.active = None  # engine.JobProcess of the download running now
+        self._closing = False
         self.report_callback_exception = self._tk_error
         threading.excepthook = lambda a: LOG.error("thread error:\n%s", "".join(
             traceback.format_exception(a.exc_type, a.exc_value, a.exc_traceback)))
@@ -340,11 +428,11 @@ class App(ctk.CTk):
         self.af_var = ctk.StringVar(value="mp3")
         self.ab_var = ctk.StringVar(value="320")
 
-        def menu(parent, var, values, width):
+        def menu(parent, var, values, width, command=None):
             return ctk.CTkOptionMenu(parent, variable=var, values=values, width=width, height=34,
                                      font=font(12), dropdown_font=font(12), fg_color=BG, button_color=CARD2,
                                      button_hover_color=BORDER, dropdown_fg_color=CARD2,
-                                     dropdown_hover_color=BORDER, text_color=TEXT)
+                                     dropdown_hover_color=BORDER, text_color=TEXT, command=command)
 
         self.video_opts = ctk.CTkFrame(holder, fg_color="transparent")
         self.q_lbl = ctk.CTkLabel(self.video_opts, text="Quality", font=font(12), text_color=MUTED)
@@ -376,7 +464,9 @@ class App(ctk.CTk):
         self.sub_cb.pack(side="left", padx=(0, 20))
         ctk.CTkLabel(row2, text="Sign-in from", font=font(12), text_color=MUTED).pack(side="left", padx=(0, 6))
         self.ck_var = ctk.StringVar(value="None")
-        menu(row2, self.ck_var, engine.COOKIE_BROWSERS, 100).pack(side="left")
+        # A different sign-in can unlock more versions, so look the video up again.
+        menu(row2, self.ck_var, engine.COOKIE_BROWSERS, 100,
+             command=lambda _v: self._url_text().strip() and self._schedule_fetch_now()).pack(side="left")
 
         # Save row + download button
         save = ctk.CTkFrame(self, fg_color="transparent")
@@ -421,8 +511,6 @@ class App(ctk.CTk):
         foot = ctk.CTkFrame(self, fg_color="transparent")
         foot.grid(row=5, column=0, sticky="ew", padx=24, pady=(0, 12))
         foot.grid_columnconfigure(0, weight=1)
-        import yt_dlp
-
         self.foot_lbl = ctk.CTkLabel(foot, text=f"YT Downloader v{APP_VERSION}  ·  yt-dlp {yt_dlp.version.__version__}", font=font(11),
                                      text_color=MUTED, anchor="w")
         self.foot_lbl.grid(row=0, column=0, sticky="w")
@@ -433,8 +521,6 @@ class App(ctk.CTk):
                                      corner_radius=8, fg_color="transparent", hover_color=BORDER,
                                      text_color=MUTED, command=self._update_engine)
         self.upd_btn.grid(row=0, column=2)
-        import shutil
-
         if not engine.find_deno() and not shutil.which("node"):
             self.foot_lbl.configure(
                 text="⚠ No JavaScript runtime found — YouTube quality will be limited. Click “Engine check”.",
@@ -495,11 +581,45 @@ class App(ctk.CTk):
             "subtitles": o.subtitles, "cookies": o.cookies,
         })
 
+    def _busy_rows(self) -> list:
+        return [r for r in self.rows.values() if r.status in BUSY and not r.job.cancel.is_set()]
+
     def _on_close(self):
+        if self._closing:
+            return
+        dlg = getattr(self, "_quit_dialog", None)
+        if dlg is not None and dlg.winfo_exists():
+            dlg.lift()
+            return
+        busy = self._busy_rows()
+        if busy:
+            running = sum(1 for r in busy if r.status != "queued")
+            waiting = len(busy) - running
+            parts = []
+            if running:
+                parts.append(f"{running} download{'s are' if running > 1 else ' is'} still running")
+            if waiting:
+                parts.append(f"{waiting} {'are' if waiting > 1 else 'is'} waiting" if running else
+                             f"{waiting} download{'s are' if waiting > 1 else ' is'} waiting")
+            body = " and ".join(parts) + ". If you quit now, they stop and their unfinished files are removed."
+            self._quit_dialog = ConfirmDialog(self, "Quit while downloading?", body, "Keep downloading",
+                                              "Quit anyway", on_confirm=self._quit_now)
+            return
+        self._quit_now()
+
+    def _quit_now(self):
+        self._closing = True
+        for r in self.rows.values():
+            r.job.cancel.set()
+        job = self.active
+        if job is not None:
+            job.stop()  # stops ffmpeg too
+            removed = job.cleanup()
+            LOG.info("quit during job: stopped, removed %d unfinished file(s)", len(removed))
         self._kill_probes()
         self._persist()
         self.destroy()
-        os._exit(0)  # don't wait on download threads
+        os._exit(0)  # the worker thread is stopped; don't wait for it
 
     # ------------------------------------------------------------ events --- #
     def _mode_changed(self):
@@ -558,7 +678,11 @@ class App(ctk.CTk):
 
     def _open_dir(self):
         d = self.dir_var.get().strip() or default_download_dir()
-        os.makedirs(d, exist_ok=True)
+        try:
+            os.makedirs(d, exist_ok=True)
+        except OSError as e:
+            self._set_state(f"Can't open that folder: {e.strerror or e}. Choose another with Browse…", RED)
+            return
         reveal(d)
 
     def _set_state(self, text, color=ACCENT):
@@ -644,8 +768,9 @@ class App(ctk.CTk):
                 img = None
                 if info.get("thumbnail"):
                     try:
-                        img = engine.fetch_thumbnail(info["thumbnail"])
-                    except Exception:
+                        img = engine.prepare_thumbnail(engine.fetch_thumbnail(info["thumbnail"]))
+                    except Exception as e:  # noqa: BLE001 - the preview is optional
+                        LOG.info("lookup #%d: no preview picture (%s)", token, e)
                         img = None
                 self.events.put(("info", token, url, info, img))
             except _Superseded:
@@ -661,16 +786,15 @@ class App(ctk.CTk):
         """Run the lookup in its own process so it can never be blocked by a running download, and can be killed."""
         fd, out = tempfile.mkstemp(prefix="ytdl_probe_", suffix=".json")
         os.close(fd)
-        if getattr(sys, "frozen", False):
-            cmd = [sys.executable]
-        else:
-            cmd = [sys.executable, os.path.abspath(__file__)]
-        cmd += ["--probe", url, "1" if playlist else "0", cookies or "None", out]
+        cmd = engine.child_cmd() + ["--probe", url, "1" if playlist else "0", cookies or "None", out]
         try:
-            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL, cwd=APP_DIR,
-                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-            self._probes[token] = proc
+            # Start and register under one lock, so a newer lookup (or quitting) can't miss this one.
+            with self._probe_lock:
+                if token != self.fetch_token or self._closing:
+                    raise _Superseded()
+                proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL, cwd=APP_DIR, creationflags=engine.NO_WINDOW)
+                self._probes[token] = proc
             try:
                 proc.wait(timeout=LOOKUP_TIMEOUT)
             except subprocess.TimeoutExpired:
@@ -698,16 +822,18 @@ class App(ctk.CTk):
         return data["info"]
 
     def _kill_probes(self):
-        for proc in list(self._probes.values()):
+        with self._probe_lock:
+            procs = list(self._probes.values())
+        for proc in procs:
             try:
                 proc.kill()
-            except Exception:
+            except Exception:  # noqa: BLE001
                 pass
 
     def _tk_error(self, exc, val, tb):
         LOG.error("UI error:\n%s", "".join(traceback.format_exception(exc, val, tb)))
 
-    def _show_info(self, url, info, img_bytes):
+    def _show_info(self, url, info, img):
         self.info, self.info_url = info, url
         self.p_title.configure(text=info["title"])
         bits = []
@@ -731,33 +857,42 @@ class App(ctk.CTk):
             self._set_state("⚠ " + info["problem"], AMBER)
         else:
             self._set_state("Ready to download — pick a version below", GREEN)
-        if img_bytes:
+        if img is not None:
             try:
-                im = Image.open(io.BytesIO(img_bytes)).convert("RGB")
-                w, h = im.size
-                target = 16 / 9
-                if w / h > target:  # crop sides
-                    nw = int(h * target)
-                    im = im.crop(((w - nw) // 2, 0, (w - nw) // 2 + nw, h))
-                else:  # crop top/bottom (removes letterbox bars)
-                    nh = int(w / target)
-                    im = im.crop((0, (h - nh) // 2, w, (h - nh) // 2 + nh))
-                self._thumb_ref = ctk.CTkImage(light_image=im, dark_image=im, size=(192, 108))
+                self._thumb_ref = ctk.CTkImage(light_image=img, dark_image=img, size=(192, 108))
                 self.thumb.configure(image=self._thumb_ref, text="")
-            except Exception:
-                pass
+            except Exception:  # noqa: BLE001
+                LOG.error("preview picture failed:\n%s", traceback.format_exc())
 
     def _open_details(self):
         win = ctk.CTkToplevel(self, fg_color=BG)
         win.title("Versions & engine check")
+        brand_window(win)
         win.geometry("900x620")
         tb = ctk.CTkTextbox(win, font=ctk.CTkFont(family="Consolas", size=12), fg_color=CARD, text_color=TEXT,
                             border_width=1, border_color=BORDER, wrap="none")
         tb.pack(fill="both", expand=True, padx=16, pady=16)
+        tb.insert("1.0", "ENGINE CHECK\n\n  Checking yt-dlp, the JavaScript runtime and ffmpeg…")
+        tb.configure(state="disabled")
+        report = self.last_report
+
+        def work():
+            try:
+                checks = engine.diagnose(APP_VERSION)
+            except Exception as e:  # noqa: BLE001
+                checks = [(False, f"The engine check itself failed: {e}")]
+            self.events.put(("diag", win, tb, checks, report))
+
+        threading.Thread(target=work, daemon=True).start()
+        win.after(150, win.lift)
+        win.after(150, win.focus_force)
+
+    def _fill_details(self, win, tb, checks, rep_):
+        if not win.winfo_exists():
+            return
         lines = ["ENGINE CHECK", ""]
-        for ok, text in engine.diagnose():
+        for ok, text in checks:
             lines.append(("  ✔  " if ok else "  ✘  ") + text)
-        rep_ = self.last_report
         if rep_:
             lines += ["", f"VIDEO: {rep_['title']}", ""]
             if rep_.get("problem"):
@@ -770,10 +905,10 @@ class App(ctk.CTk):
                 lines += ["ALL STREAMS YOUTUBE OFFERED", ""] + ["  " + r for r in rep_["table"].splitlines()]
         else:
             lines += ["", "Paste a video link to see every stream YouTube offers for it."]
+        tb.configure(state="normal")
+        tb.delete("1.0", "end")
         tb.insert("1.0", "\n".join(lines))
         tb.configure(state="disabled")
-        win.after(150, win.lift)
-        win.after(150, win.focus_force)
 
     # ----------------------------------------------------------- queueing --- #
     def _download(self):
@@ -787,6 +922,8 @@ class App(ctk.CTk):
         self._persist()
         title = self.info["title"] if known else ""
         self._enqueue(Job(self.next_id, url, opts, title=title, cancel=threading.Event()))
+        self.fetch_token += 1  # a lookup still running must not refill the cleared preview
+        self._kill_probes()
         self._set_url_text("")
         self._last_text = ""
         self._reset_preview()
@@ -809,6 +946,11 @@ class App(ctk.CTk):
         row.job.cancel.set()
         if row.status == "queued":
             row.update_state(status="cancelled", detail="Cancelled")
+            return
+        job = self.active
+        if job is not None and job.job is row.job:
+            row.update_state(detail="Stopping…")
+            threading.Thread(target=job.stop, daemon=True).start()
 
     def _retry_row(self, row: Row):
         old = row.job
@@ -839,7 +981,14 @@ class App(ctk.CTk):
                     LOG.info("job #%d %s: %s", _id, k["status"], k.get("detail"))
                 self.events.put(("job", _id, k))
 
-            engine.run_job(job, emit)
+            proc = engine.JobProcess(job)
+            self.active = proc
+            try:
+                proc.run(emit)
+            finally:
+                self.active = None
+                if proc.cleaned:
+                    LOG.info("job #%d: removed unfinished files", job.id)
 
     def _poll(self):
         try:
@@ -876,6 +1025,9 @@ class App(ctk.CTk):
                         self._reset_preview("Couldn't read that link")
                         self._set_state(msg, RED)
                         self.retry_btn.grid()
+                elif kind == "diag":
+                    _, win, tb, checks, report = ev
+                    self._fill_details(win, tb, checks, report)
                 elif kind == "update":
                     _, ok, msg = ev
                     self.upd_btn.configure(state="normal", text="Update downloader engine")
@@ -885,18 +1037,21 @@ class App(ctk.CTk):
 
     # ------------------------------------------------------------ update --- #
     def _update_engine(self):
+        if self.active is not None or self._busy_rows():
+            self.foot_lbl.configure(text="Wait until the downloads finish, then update the engine.", text_color=AMBER)
+            return
         self.upd_btn.configure(state="disabled", text="Updating…")
         self.foot_lbl.configure(text="Updating yt-dlp…", text_color=MUTED)
 
         def work():
             try:
                 r = subprocess.run(
-                    [sys.executable, "-m", "pip", "install", "-U", "-q", "yt-dlp[default]", "deno", "imageio-ffmpeg"],
+                    [sys.executable, "-m", "pip", "install", "-U", "-q", "yt-dlp[default]", "deno"],
                     capture_output=True, text=True, timeout=300,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
                 if r.returncode == 0:
-                    self.events.put(("update", True, "Engine updated — restart the app to use the new version."))
+                    self.events.put(("update", True, "Engine updated — new lookups and downloads use it straight away."))
                 else:
                     self.events.put(("update", False, "Update failed: " + (r.stderr.strip().splitlines() or ["unknown"])[-1][:120]))
             except Exception as e:  # noqa: BLE001
@@ -905,17 +1060,41 @@ class App(ctk.CTk):
         threading.Thread(target=work, daemon=True).start()
 
 
+def show_crash(log_path: str) -> None:
+    """The app's own crash notice (no Windows message box)."""
+    try:
+        w = ctk.CTk(fg_color=CARD)
+        w.title("YT Downloader")
+        w.resizable(False, False)
+        box = ctk.CTkFrame(w, fg_color="transparent")
+        box.pack(padx=24, pady=(20, 18))
+        ctk.CTkLabel(box, text="YT Downloader had to close", font=font(16, "bold"), text_color=TEXT,
+                     anchor="w").pack(fill="x")
+        ctk.CTkLabel(box, text=f"Something went wrong. The details were saved to:\n{log_path}\n\n"
+                               "Send that file along if you report the problem.", font=font(13), text_color=TEXT,
+                     anchor="w", justify="left", wraplength=420).pack(fill="x", pady=(8, 20))
+        ctk.CTkButton(box, text="Close", width=110, height=34, corner_radius=10, font=font(13, "bold"),
+                      fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color="white",
+                      command=w.destroy).pack(anchor="e")
+        w.bind("<Return>", lambda e: w.destroy())
+        w.bind("<Escape>", lambda e: w.destroy())
+        w.mainloop()
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def main():
     try:
         App().mainloop()
     except Exception:
-        log = os.path.join(APP_DIR, "crash.log")
-        with open(log, "a", encoding="utf-8") as f:
-            f.write(time.strftime("%Y-%m-%d %H:%M:%S") + "\n" + traceback.format_exc() + "\n")
+        log = os.path.join(DATA_DIR, "crash.log")
         try:
-            messagebox.showerror("YT Downloader", f"The app crashed. Details were saved to:\n{log}")
-        except Exception:
-            pass
+            with open(log, "a", encoding="utf-8") as f:
+                f.write(time.strftime("%Y-%m-%d %H:%M:%S") + "\n" + traceback.format_exc() + "\n")
+        except OSError:
+            log = os.path.join(tempfile.gettempdir(), "YT Downloader.log")
+        LOG.error("crash:\n%s", traceback.format_exc())
+        show_crash(log)
         raise
 
 

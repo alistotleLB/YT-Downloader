@@ -12,6 +12,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import yt_dlp  # noqa: E402
@@ -196,6 +197,162 @@ def result_cancelled():
 
 
 # --------------------------------------------------------------------------- #
+# Clean-up of unfinished files
+# --------------------------------------------------------------------------- #
+def touch(*paths):
+    for p in paths:
+        with open(p, "wb") as f:
+            f.write(b"x")
+
+
+@check
+def cleanup_merge():
+    d = tempfile.mkdtemp(dir=TMP)
+    base = os.path.join(d, "Clip [x] - 1080p [abc]")
+    finished = os.path.join(d, "Other video - 720p [zzz].mp4")
+    same_video_done = os.path.join(d, "Clip [x] - 720p [abc].mp4")
+    touch(base + ".f137.mp4", base + ".f140.m4a.part", base + ".f140.m4a.ytdl", base + ".temp.mp4",
+          base + ".f137.mp4.part-Frag3", finished, same_video_done)
+    removed = engine.cleanup_partials([base + ".f137.mp4", base + ".f140.m4a"])
+    assert sorted(os.listdir(d)) == sorted([os.path.basename(finished), os.path.basename(same_video_done)]), \
+        (os.listdir(d), removed)
+
+
+@check
+def cleanup_audio():
+    d = tempfile.mkdtemp(dir=TMP)
+    src = os.path.join(d, "Song [abc].webm")
+    touch(src, os.path.join(d, "Song [abc].mp3"), os.path.join(d, "Song [abc] - 1080p [abc].mp4"))
+    engine.cleanup_partials([src], audio_format="mp3", converting=False)
+    assert len(os.listdir(d)) == 3, "not converting yet: nothing finished-looking may go"
+    engine.cleanup_partials([src], audio_format="mp3", converting=True)
+    assert os.listdir(d) == ["Song [abc] - 1080p [abc].mp4"], os.listdir(d)
+
+
+# --------------------------------------------------------------------------- #
+# The download helper process, against a local web server (no internet)
+# --------------------------------------------------------------------------- #
+_SERVER = {}
+
+
+def local_server():
+    """Serves generated test clips from 127.0.0.1. Paths under /slow/ trickle out slowly."""
+    if _SERVER:
+        return _SERVER
+    import http.server
+    import subprocess
+
+    root = tempfile.mkdtemp(dir=TMP)
+    ff = engine.find_ffmpeg()
+    nw = {"creationflags": engine.NO_WINDOW, "capture_output": True, "check": True}
+    subprocess.run([ff, "-y", "-f", "lavfi", "-i", "testsrc=duration=3:size=320x240:rate=25", "-f", "lavfi",
+                    "-i", "sine=duration=3", "-c:v", "libx264", "-c:a", "aac", "-shortest",
+                    os.path.join(root, "clip.mp4")], **nw)
+    subprocess.run([ff, "-y", "-f", "lavfi", "-i", "color=black:size=64x64:rate=1:duration=1200", "-f", "lavfi",
+                    "-i", "sine=duration=1200", "-c:v", "libx264", "-c:a", "aac", "-b:a", "96k", "-shortest",
+                    os.path.join(root, "long.mp4")], **nw)
+
+    class H(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *a, **k):
+            super().__init__(*a, directory=root, **k)
+
+        def log_message(self, *a):
+            pass
+
+        def copyfile(self, src, dst):
+            if "/slow/" not in self.path:
+                return super().copyfile(src, dst)
+            while chunk := src.read(16384):
+                dst.write(chunk)
+                time.sleep(0.05)
+
+        def translate_path(self, path):
+            return super().translate_path(path.replace("/slow/", "/"))
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    srv.handle_error = lambda *a: None  # a client killed on purpose (Cancel tests) is expected
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    _SERVER.update(url=f"http://127.0.0.1:{srv.server_address[1]}", root=root)
+    return _SERVER
+
+
+def ffmpeg_count() -> int:
+    import subprocess
+
+    out = subprocess.run(["tasklist", "/fo", "csv", "/nh"], capture_output=True, text=True,
+                         creationflags=engine.NO_WINDOW).stdout.lower()
+    return out.count("ffmpeg")
+
+
+def run_helper(url, opts, stop_when=None, pythonw=False):
+    """Run one JobProcess; stop_when(event, proc) -> True stops it. Returns (events, JobProcess)."""
+    events: list[dict] = []
+    job = Job(1, url, opts, cancel=threading.Event())
+    proc = engine.JobProcess(job)
+    real = engine.child_cmd
+    if pythonw:
+        exe = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+        engine.child_cmd = lambda: [exe, os.path.join(engine.app_dir(), "app.py")]
+
+    def emit(**k):
+        events.append(k)
+        if stop_when and stop_when(k, proc):
+            threading.Thread(target=proc.stop, daemon=True).start()
+    try:
+        t = threading.Thread(target=proc.run, args=(emit,))
+        t.start()
+        t.join(180)
+        assert not t.is_alive(), "helper did not finish"
+    finally:
+        engine.child_cmd = real
+    return events, proc
+
+
+@check
+def helper_download():
+    s = local_server()
+    for pyw in (False, True):
+        out = tempfile.mkdtemp(dir=TMP)
+        ev, _ = run_helper(s["url"] + "/clip.mp4", Options(out_dir=out), pythonw=pyw)
+        assert ev[-1]["status"] == "done", (pyw, ev[-1])
+        assert any(e.get("status") == "downloading" for e in ev), "progress should arrive"
+        files = os.listdir(out)
+        assert len(files) == 1 and files[0].endswith(".mp4"), files
+
+
+@check
+def helper_cancel_download():
+    s = local_server()
+    out = tempfile.mkdtemp(dir=TMP)
+    ev, proc = run_helper(s["url"] + "/slow/long.mp4", Options(out_dir=out),
+                          stop_when=lambda e, p: e.get("status") == "downloading")
+    assert ev[-1]["status"] == "cancelled", ev[-1]
+    assert os.listdir(out) == [], f"unfinished files left: {os.listdir(out)}"
+
+
+@check
+def helper_cancel_conversion():
+    s = local_server()
+    out = tempfile.mkdtemp(dir=TMP)
+    before = ffmpeg_count()
+    seen = {}
+
+    def stop_when(e, p):
+        if e.get("detail") == "Converting audio…" and not seen:
+            seen["t"] = time.monotonic()
+            time.sleep(0.5)  # let ffmpeg start writing the mp3
+            return True
+        return False
+    ev, proc = run_helper(s["url"] + "/long.mp4", Options(out_dir=out, mode="audio", audio_format="mp3"),
+                          stop_when=stop_when)
+    assert seen, f"never reached the conversion: {ev[-1]}"
+    assert ev[-1]["status"] == "cancelled", ev[-1]
+    time.sleep(0.5)
+    assert ffmpeg_count() <= before, "ffmpeg kept running after Cancel"
+    assert os.listdir(out) == [], f"files left after cancelling the conversion: {os.listdir(out)}"
+
+
+# --------------------------------------------------------------------------- #
 # Real downloads (opt-in): a 19-second public clip, small qualities
 # --------------------------------------------------------------------------- #
 LIVE_URL = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
@@ -226,8 +383,14 @@ def live():
     assert len([f for f in files if not f.endswith(".srt")]) == 2, "two qualities should give two files"
     again = run(picks[1])
     assert again["detail"].startswith("Already in folder"), again
-    subs = run(picks[0], subtitles=True)
-    assert subs["status"] == "done", subs
+    # The full real path: helper process (--job), YouTube, subtitles, in a fresh folder.
+    out2 = tempfile.mkdtemp(dir=TMP)
+    v = picks[0]
+    o = Options(out_dir=out2, format_id=engine.format_selector(v), merge=v.get("merge"), height=v["height"],
+                family=v["family"], subtitles=True)
+    ev, _ = run_helper(LIVE_URL, o)
+    print("    helper + subtitles ->", ev[-1]["status"], "|", ev[-1]["detail"], "|", sorted(os.listdir(out2)))
+    assert ev[-1]["status"] == "done", ev[-1]
 
 
 def main(argv):

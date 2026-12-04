@@ -1,13 +1,15 @@
-YT DOWNLOADER  v1.3.1  (portable, Windows 10/11)
-================================================
+YT DOWNLOADER  (portable, Windows 10/11)
+========================================
+The version you're running is shown at the bottom of the window.
 
 START
   Double-click  run.bat
   - First launch: installs everything into a private .venv folder inside this folder
     (yt-dlp, ffmpeg, a small JavaScript runtime that YouTube needs). About a minute.
     If Python isn't installed, it offers to install it with winget.
-  - Later launches: opens instantly, and quietly updates yt-dlp once a day
-    (YouTube changes often - updating is what keeps downloads working).
+  - Later launches: once a day it first checks for a newer yt-dlp, which takes a few
+    seconds (YouTube changes often - updating is what keeps downloads working).
+    Without internet it skips the check and starts anyway.
 
 USE
   1. Copy a video link and open the app - it fills the box automatically
@@ -25,6 +27,9 @@ USE
      "Engine check" (bottom right) to see if the JavaScript runtime is working.
   3. Click Download (or press Enter). Add as many links as you like - they queue up.
   4. "Show file" on a finished row opens Explorer on the file.
+     Cancel stops a download straight away (even while merging or converting) and
+     removes its unfinished files. Closing the window while downloads are running
+     asks first.
 
 OPTIONS
   Whole playlist     - downloads every video of a playlist into its own sub-folder.
@@ -36,8 +41,8 @@ OPTIONS
 
 OPTIONAL: single EXE
   Run run.bat once, then build_exe.bat -> dist\YT Downloader\YT Downloader.exe
-  (keep the folder together). The exe can't self-update; run build_exe.bat again
-  to refresh yt-dlp. run.bat is the recommended way to launch.
+  (keep the folder together). The exe can't update itself; run build_exe.bat again
+  to bundle the newest yt-dlp. run.bat is the recommended way to launch.
 
 TROUBLESHOOTING
   Every lookup and download is written to "YT Downloader.log" in this folder.
@@ -46,17 +51,12 @@ TROUBLESHOOTING
   click Download (the Quality menu is used instead of the version list).
 
 FILES
-  app.py / engine.py   source        settings.json   created on first close
+  app.py / engine.py   source        settings.json   your choices, saved as you go
+  CHANGELOG.md         what changed in each version
   Downloads go to      %USERPROFILE%\Downloads\YT Downloader   (change with Browse)
 
 Please only download content you own, that is licensed for reuse, or that you
 otherwise have permission to save. Downloading may be against the platform's terms.
 
 VERSION HISTORY
-  1.3.1  Fixed: a file with the same name was skipped but shown as "Done"; one missing video
-         stopped a whole playlist; playlists now really get their own folder; a subtitle
-         that can't be fetched no longer stops the video; clearer error messages.
-  1.3.0  Fixed: a second link got stuck on "Looking up video..." (thumbnail bug).
-  1.2.0  Lookups run separately with a 60 s timeout + Retry button; log file added.
-  1.1.0  "Version" list shows the real qualities a video offers; Engine check window.
-  1.0.0  First release: paste a link, video/audio download, queue, playlists, subtitles.
+  See CHANGELOG.md.

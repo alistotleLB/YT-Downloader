@@ -29,7 +29,12 @@ set "STAMP="
 if exist "%VENV%\.updated" set /p STAMP=<"%VENV%\.updated"
 if "%STAMP%"=="%date%" goto launch
 echo Checking for yt-dlp updates (YouTube changes often) ...
-"%VENV%\Scripts\python.exe" -m pip install -U -q -r "%~dp0requirements.txt"
+rem Only the download engine updates by itself; the window libraries stay at the versions in requirements.txt.
+"%VENV%\Scripts\python.exe" -m pip install -U -q --timeout 10 --retries 1 "yt-dlp[default]" deno
+if errorlevel 1 (
+  echo Couldn't update right now - no internet? Starting with the current version.
+  goto launch
+)
 >"%VENV%\.updated" echo %date%
 
 :launch
