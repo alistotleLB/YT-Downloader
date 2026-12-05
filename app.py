@@ -626,19 +626,19 @@ TABS = {  # tab -> statuses it shows
 
 
 def fmt_left(sec) -> str:
-    """'14 s remaining', '3 min 20 s remaining', '1 h 5 min remaining'."""
+    """'14 s left', '3 min 20 s left', '1 h 5 min left' (short: it shares a line with the speed)."""
     if sec is None:
         return ""
     sec = max(0, int(sec))
     if sec < 60:
-        return f"{sec} s remaining"
+        return f"{sec} s left"
     m, s = divmod(sec, 60)
     if m < 10:
-        return f"{m} min {s} s remaining" if s else f"{m} min remaining"
+        return f"{m} min {s} s left" if s else f"{m} min left"
     if m < 60:
-        return f"{m} min remaining"
+        return f"{m} min left"
     h, m = divmod(m, 60)
-    return f"{h} h {m} min remaining"
+    return f"{h} h {m} min left"
 
 
 def describe_options(o: Options) -> str:
@@ -2591,10 +2591,9 @@ class App(ctk.CTk):
         self.tour_text = ctk.CTkLabel(card, text="", font=font(14), text_color=TEXT, anchor="w", justify="left",
                                       wraplength=400)
         # The sentence uses the card's real width (minus the number and the buttons).
-        card.bind("<Configure>", lambda e: self.tour_text.configure(
-            wraplength=max(240, int(e.width / ctk.ScalingTracker.get_widget_scaling(self)) - 360)), add="+")
+        card.bind("<Configure>", lambda e: self._tour_wrap(e.width), add="+")
         self.tour_text.grid(row=1, column=2, sticky="nw", padx=16, pady=(0, 12))
-        btns = ctk.CTkFrame(card, fg_color="transparent")
+        btns = self.tour_btns = ctk.CTkFrame(card, fg_color="transparent")
         btns.grid(row=0, column=3, rowspan=2, padx=(8, 16))
         plain = dict(width=76, height=34, corner_radius=10, font=font(13), fg_color="transparent",
                      border_width=1, border_color=BORDER, hover_color=BORDER, text_color=TEXT)
@@ -2608,6 +2607,15 @@ class App(ctk.CTk):
         card.grid_remove()
         # A 2 px ring around the control a step talks about: four thin strips placed around it.
         self._ring = [tk.Frame(self, bg=ACCENT, highlightthickness=0, bd=0) for _ in range(4)]
+
+    def _tour_wrap(self, card_w):
+        """Wrap the sentence to the room left between the number and the buttons, measured rather than
+        guessed (Windows draws the buttons wider, and a guess let the sentence run under them)."""
+        sc = ctk.ScalingTracker.get_widget_scaling(self)
+        used = self.tour_num.winfo_reqwidth() + self.tour_btns.winfo_reqwidth()
+        room = max(200, int((card_w - used) / sc) - (16 + 8 + 1 + 16 + 16 + 8 + 16 + 12))
+        if self.tour_text.cget("wraplength") != room:
+            self.tour_text.configure(wraplength=room)
 
     def start_tour(self):
         if not self.winfo_exists():
