@@ -22,5 +22,5 @@ Ali's portable Windows app: paste a YouTube link, pick a version, download. Pyth
 ## Testing (quiet: nothing ever takes Ali's screen or keyboard)
 - `.venv\Scripts\python.exe tests\check_engine.py` (no internet; `--only <name>`, `--live` adds real YouTube downloads)
 - `.venv\Scripts\python.exe tests\visual.py` runs the app on a hidden Windows desktop and saves `dist\visual\*.png`; fails if our window ever becomes the foreground window. `--only 03` for one screen; `--exe` tests the built exe (run `build_exe.bat` first; it uses and then removes `settings.json` and the log in `dist\YT Downloader`).
-- `.venv\Scripts\python.exe tests\check_installer.py` installs, updates and removes the real installer on the hidden desktop (temporary folder and AppData); YT Downloader must not be installed on the PC.
+- `.venv\Scripts\python.exe tests\check_installer.py` installs, updates and removes the real installer on the hidden desktop (temporary folder and AppData); YT Downloader must not be installed on the PC (it refuses if the Installed apps entry, the install folder or a shortcut exists).
 - Settings and log in tests go to `YTDL_TEST_DATA_DIR`, never the real files.
