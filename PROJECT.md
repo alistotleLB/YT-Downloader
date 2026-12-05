@@ -26,7 +26,7 @@ From 1.7.0, Ali's own mockup (2026-12-05: "I want to uplift the app's UI .. here
 - Self-update for installed copies: downloads the new installer in the background, About shows progress, "Restart to update" and "See what's new" (from the release notes). The portable zip says it doesn't update itself.
 - `tests\check_installer.py`: install, open, update while open, remove, all on the hidden desktop.
 
-## 1.7.0: the mockup redesign (2026-12-05, branch, not released)
+## 1.7.0: the mockup redesign (released 2026-12-05)
 - New look as above; new amber app icon (same arrow shape); installer pictures recoloured.
 - New features from the mockup: tabs with counts, row pictures and durations, Pause/Resume (keeps the `.part` files, continues from them), two downloads at once, editable title (becomes the file name, still with height and ID), subtitle language picker (13 languages, saved as `sub_langs`).
 - After Ali's Windows tests (2026-12-05): menus drawn by the app (not Tk/Windows menus) and opened at their button; "Open in YouTube" in ⋯; rows stay on "Starting…" until bytes arrive; paused rows warn "Paused downloads might not resume properly after an hour"; the list is remembered across restarts (`queue.json`, quit pauses running downloads instead of deleting their files).
@@ -50,3 +50,4 @@ From 1.7.0, Ali's own mockup (2026-12-05: "I want to uplift the app's UI .. here
 ## Notes
 - The project folder moved from `Desktop\My Software\` to `Desktop\My Software - Workspace\`. The `.venv` still works (checked); its `pip.exe` launchers point at the old path, which is harmless because the scripts use `python -m pip`.
 - The log records the links you download; check before sending it to someone.
+- 2026-12-05: `tests\check_installer.py` deleted Ali's real Start menu and desktop shortcuts. His installed copy's Installed apps entry was already missing, so the test's only guard didn't stop it, and the test's installer and uninstaller use the same shortcut names. It now also refuses when the install folder or a shortcut exists. Reinstalling (1.7.0 setup) brings the shortcuts back.

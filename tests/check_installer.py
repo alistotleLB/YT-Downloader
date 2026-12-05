@@ -43,12 +43,28 @@ def outside() -> int:
     if not os.path.isfile(SETUP):
         print("Build first: build_exe.bat")
         return 1
+    # The test's installer makes the real Start menu and desktop shortcuts and its uninstaller deletes them, so
+    # any sign of a real copy stops it: the Installed apps entry, the usual install folder or a shortcut. (On
+    # 2026-12-05 a copy whose Installed apps entry was already gone lost its shortcuts to this test.)
+    found = []
     try:
         winreg.CloseKey(winreg.OpenKey(winreg.HKEY_CURRENT_USER, REGKEY))
-        print("YT Downloader is installed on this PC. Remove it first (this test installs and removes it).")
-        return 1
+        found.append("its Installed apps entry")
     except OSError:
         pass
+    usual = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", APP)
+    if os.path.exists(usual):
+        found.append(usual)
+    for csidl in (0x0002, 0x0010):  # the Start menu's Programs, the desktop
+        buf = ctypes.create_unicode_buffer(260)
+        ctypes.windll.shell32.SHGetFolderPathW(None, csidl, None, 0, buf)
+        lnk = os.path.join(buf.value, f"{APP}.lnk")
+        if os.path.exists(lnk):
+            found.append(lnk)
+    if found:
+        print("YT Downloader is installed on this PC (" + "; ".join(found) + "). This test installs and removes "
+              "it and would delete the real shortcuts, so it won't run. Test on a PC without it installed.")
+        return 1
     os.makedirs(OUT, exist_ok=True)
     u.CreateDesktopW.restype = W.HANDLE
     hdesk = u.CreateDesktopW(DESKTOP, None, None, 0, 0x10000000, None)
