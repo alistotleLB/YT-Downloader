@@ -235,9 +235,16 @@ def inside(argv) -> int:
             saved = json.load(f)
         assert saved.get("tour_seen") is True and saved.get("last_version_seen") == app.APP_VERSION, saved
         assert a.about is None, "What's new must not open on a fresh install"
+        # The tour (tour-2 is a README picture): the engine shows as up to date, not "couldn't check".
+        was = (a.engine_state, a.engine_msg, a.engine_installed, a.engine_latest)
+        a.engine_installed = a.engine_latest = "2026.11.23"
+        a._set_engine("current")
         for i in range(len(app.TOUR)):
+            settle(0.2)
             shot(f"1{i}", f"tour-{i + 1}")
             a._tour_go(1)
+        a.engine_installed, a.engine_latest = was[2], was[3]
+        a._set_engine(was[0], was[1])
         assert a._tour_step is None, "Done on the last step should end the tour"
         shot("01", "empty")
         preview()
@@ -402,9 +409,8 @@ def inside(argv) -> int:
         preview()
         row("Interview tips for documentary producers", picture("#3a2f4d", "#6b4f3a", 120), 845, status="done",
             progress=1.0, size="153.1 MB", filepath=out_dir)
-        row("Location sound basics (full course)", picture("#20364d", "#455a64", 300), None,
-            opts=Options(out_dir=out_dir, playlist=True), status="done", progress=1.0,
-            detail="Done · 48 of 50 videos · 2 unavailable", filepath=out_dir)
+        row("Location sound basics: lavalier placement", picture("#20364d", "#455a64", 300), 1386,
+            status="done", progress=1.0, size="248.6 MB", filepath=out_dir)
         row("Drone shots: settings for golden hour", picture("#d98a4a", "#5a3a44", 260), 412, "~96.0 MB",
             status="queued")
         row("Colour grading a music video from start to finish", picture("#4d2020", "#a65d3a", 500), 2710,
