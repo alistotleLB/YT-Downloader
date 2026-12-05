@@ -651,9 +651,12 @@ def run_job(job: Job, emit: Emit) -> None:
         fname = d.get("filename") or ""
         if fname.lower().endswith(SUB_EXTS):
             return  # subtitle files would otherwise count as the "video" stream in the progress bar
-        if info.get("title") and info["title"] != st["title"]:
-            st["title"] = info["title"]
-            emit(title=info["title"], thumb=info.get("thumbnail") or "", duration=info.get("duration") or 0)
+        # A playlist's row keeps the playlist's name (not each video's) and shows no single video's length.
+        in_list = job.opts.playlist and (info.get("playlist_title") or info.get("playlist"))
+        name = in_list or info.get("title")
+        if name and name != st["title"]:
+            st["title"] = name
+            emit(title=name, thumb=info.get("thumbnail") or "", duration=0 if in_list else info.get("duration") or 0)
         pi = info.get("playlist_index") or 1
         cnt = info.get("n_entries") or info.get("playlist_count") or 1
         if pi != st["pi"]:

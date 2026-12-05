@@ -698,11 +698,10 @@ class Row(ctk.CTkFrame):
             self.thumb_size = thumb
             self.pic.configure(width=thumb[0], height=thumb[1])
             self._draw_pic()
-        # Room for the text = the row minus what the other columns really take (measured, so it holds
-        # with any font and display scale), in the same units customtkinter uses.
-        self.update_idletasks()
-        others = (self.pic.winfo_reqwidth() + self._st.winfo_reqwidth() + self.more.winfo_reqwidth()
-                  + max(self.act.winfo_reqwidth(), round(40 * scale))) / scale
+        # Room for the text = the row minus the other columns (their sizes are fixed in customtkinter's
+        # units, so this holds at any display scale). No update_idletasks() here: fit() runs from the
+        # list's <Configure>, and forcing a layout inside it would call fit() again and again.
+        others = thumb[0] + st_w + 38 + 40
         room = w - others - (10 + 16 + 16 + 8 + 2 + 6) - 10
         self._room = max(80, int(room))
         self.msg.configure(wraplength=0)  # _lines() wraps it, to at most 3 lines
@@ -1267,7 +1266,23 @@ class App(ctk.CTk):
         self._first_run()
 
         self._restored = False
-        self._restore_queue()
+        try:
+            self._restore_queue()
+        except Exception:  # noqa: BLE001 - a saved list must never stop the app from opening
+            LOG.error("the saved download list broke the start; set aside as queue.json.bad:\n%s",
+                      traceback.format_exc())
+            for r in list(self.rows.values()):
+                r.destroy()
+            self.rows.clear()
+            self.paused.clear()
+            while not self.jobq.empty():
+                self.jobq.get_nowait()
+            try:
+                os.replace(QUEUE_PATH, QUEUE_PATH + ".bad")
+            except OSError:
+                pass
+            self._restored = True
+            self._refresh_tabs()
         for _ in range(PARALLEL):  # two downloads at once; the rest wait their turn
             threading.Thread(target=self._worker, daemon=True).start()
         self.after(100, self._poll)
@@ -2105,6 +2120,12 @@ class App(ctk.CTk):
             return
         known = bool(self.info and self.info_url == url)
         opts = self._collect_options(use_versions=known)
+        if known and self.info.get("is_playlist"):
+            opts.playlist = True  # a playlist link (youtube.com/playlist?list=…) is always a playlist
+        same = self._same_in_list(url, opts)
+        if same is not None:
+            self._set_state(f"That download is already in the list ({same}).", AMBER)
+            return
         self._persist()
         title = self.info["title"] if known else ""
         typed = self.title_var.get().strip() if known and not self.info.get("is_playlist") else ""
@@ -2123,6 +2144,17 @@ class App(ctk.CTk):
         self._last_text = ""
         self._reset_preview()
         self._set_state("Added to the queue ✓", GREEN)
+
+    def _same_in_list(self, url, opts):
+        """The status of a row that would write the same file(s), if it is waiting, running or paused: two
+        such downloads at once would write into each other's unfinished files."""
+        def sig(o):
+            return (o.mode, o.format_id or o.quality, o.codec if not o.format_id else "", o.audio_format,
+                    o.audio_bitrate, o.playlist, o.title, os.path.normcase(os.path.abspath(o.out_dir or ".")))
+        for r in self.rows.values():
+            if r.job.url == url and sig(r.job.opts) == sig(opts) and (r.status in BUSY or r.status == "paused"):
+                return {"queued": "waiting", "paused": "paused"}.get(r.status, "downloading")
+        return None
 
     def _enqueue(self, job: Job, thumb=None, duration=None, size="", start=True, key=None):
         self.next_id = max(self.next_id, job.id) + 1
