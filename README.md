@@ -47,7 +47,7 @@ Files go to **Downloads\YT Downloader** unless you choose another folder under *
 - **Get a file that edits easily:** choose **MP4 · H.264** under **Format**. It opens cleanly in Premiere, Resolve or Final Cut (YouTube offers H.264 up to 1080p).
 - **Save only the sound:** switch to **Audio** and choose MP3, M4A or WAV and the bitrate.
 - **Name the file yourself:** change the **Title** before you add the video.
-- **Save a whole playlist:** when a link belongs to a playlist, tick **Download the whole playlist**. Each video lands, numbered, in its own folder. Private or deleted videos are skipped and the row tells you how many ("48 of 50 videos").
+- **One video at a time:** downloading whole playlists is switched off for now. A playlist link shows a short note; a video link that is part of a playlist or Mix downloads just that video.
 - **Add subtitles:** under **Subtitles**, tick the languages you want (English, Arabic, French and more). They're saved as `.srt` files next to the video.
 - **Queue as many as you like:** two downloads run at once and the others wait their turn. The tabs show what's active, queued and finished. **Pause** stops one and keeps what it has so far; resume it later and it carries on. **Cancel** (in the **⋯** menu) stops one straight away and removes its unfinished files. Closing the app keeps the list: running downloads are paused and waiting ones carry on next time.
 - **Open members-only or age-restricted videos:** open **Settings** (the gear), then **Sign in to YouTube from**, and pick the browser where you're signed in.

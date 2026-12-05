@@ -293,6 +293,17 @@ def inside(argv) -> int:
                 assert "Open in YouTube" in labels and "Resume" in labels, labels
             shot(num, name, m)
             m.close()
+        # Playlists are off for now: a playlist link gets a short note and is not added
+        a.title_var.set("")
+        a._set_url_text("https://www.youtube.com/playlist?list=PLvisualtest")
+        a._start_fetch()
+        settle(0.3)
+        assert app.NO_PLAYLISTS in a.p_state.cget("text"), a.p_state.cget("text")
+        assert not a.pl_cb.winfo_ismapped()
+        before = len(a.rows)
+        a._download()
+        assert len(a.rows) == before, "a playlist link was added"
+        shot("35", "playlist-not-supported")
         a._on_close()  # downloads are running: our own dialog, not a Windows box
         settle(0.6)  # past customtkinter's icon swap
         dlg = a._quit_dialog

@@ -6,8 +6,8 @@ What changed for you in each version. Newest first.
 - **New look:** a dark window with amber highlights. New download on the left; every download on the right with its picture, progress, speed and time left.
 - **Two downloads at once:** the others wait their turn. Tabs show what's active, queued and finished.
 - **Pause, resume, and a list that stays:** pause a download and carry on later from where it stopped. Closing the app keeps your list; running downloads are paused and waiting ones start again next time.
-- **Name your file:** change the title before you add a video, and the file gets that name.
-- **Pick subtitle languages:** English, Arabic, French and ten more, saved as .srt files next to the video.
+- **Name your file, pick subtitles:** change the title before you add a video and the file gets that name. Subtitles come in English, Arabic, French and ten more languages.
+- **Playlists are off for now:** a playlist link shows a short note. A video link that is part of a playlist or Mix downloads just that video.
 
 ## 1.6.0 (2026-12-04)
 - **Installer:** install YT Downloader like any other app, with Start menu and desktop shortcuts. No administrator password needed, and you can remove it from Installed apps.

@@ -53,6 +53,10 @@ LOOKUP_TIMEOUT = 60  # seconds before a lookup is abandoned
 SETTINGS_VERSION = 1
 BUSY = ("queued", "fetching", "downloading", "processing")
 PARALLEL = 2  # downloads running at the same time
+# Playlist downloads are switched off for now (Ali, 2026-12-05): a playlist link shows a warning, and a
+# video link with list= downloads that one video. The playlist code stays; set True to bring it back.
+PLAYLISTS = False
+NO_PLAYLISTS = "Downloading playlists is not supported yet."
 
 # --------------------------------------------------------------------------- #
 # Look & feel
@@ -1776,7 +1780,7 @@ class App(ctk.CTk):
             codec=self.c_var.get(),
             audio_format=self.af_var.get(),
             audio_bitrate=self.ab_var.get(),
-            playlist=bool(self.pl_var.get()),
+            playlist=PLAYLISTS and bool(self.pl_var.get()),
             subtitles=bool(self.sub_var.get()) and bool(self._sub_langs()),
             sub_langs=self._sub_langs() or ["en"],
             cookies=self.ck_var.get(),
@@ -1855,7 +1859,7 @@ class App(ctk.CTk):
 
     def _show_playlist_choice(self):
         url = engine.extract_url(self._url_text()) or ""
-        if "list=" in url:
+        if PLAYLISTS and "list=" in url:
             self.pl_cb.pack(fill="x", pady=(10, 0), after=self.url_box.master)
         else:
             self.pl_cb.pack_forget()
@@ -1971,6 +1975,11 @@ class App(ctk.CTk):
             if not self._url_text().strip():
                 self._reset_preview()
             return
+        if not PLAYLISTS and engine.is_playlist_link(url):
+            self.fetch_token += 1
+            self._reset_preview()
+            self._set_state("⚠ " + NO_PLAYLISTS, AMBER)
+            return
         self.fetch_token += 1
         token = self.fetch_token
         try:
@@ -1978,7 +1987,7 @@ class App(ctk.CTk):
             self._set_state("Fetching details…", ACCENT)
         except Exception:  # noqa: BLE001 - always start the lookup, even if the preview misbehaves
             LOG.error("preview reset failed:\n%s", traceback.format_exc())
-        playlist, cookies = bool(self.pl_var.get()), self.ck_var.get()
+        playlist, cookies = PLAYLISTS and bool(self.pl_var.get()), self.ck_var.get()
 
         def work():
             t0 = time.time()
@@ -2134,6 +2143,9 @@ class App(ctk.CTk):
         if not url:
             self._set_state("Paste a valid link first.", RED)
             self.url_entry.focus_set()
+            return
+        if not PLAYLISTS and engine.is_playlist_link(url):
+            self._set_state("⚠ " + NO_PLAYLISTS, AMBER)
             return
         known = bool(self.info and self.info_url == url)
         opts = self._collect_options(use_versions=known)

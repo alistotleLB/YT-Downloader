@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass, field
 from typing import Callable, Optional
@@ -112,6 +113,19 @@ def extract_url(text: str) -> Optional[str]:
 
 def is_youtube(url: str) -> bool:
     return bool(_YT_HOST_RE.match(url or ""))
+
+
+def is_playlist_link(url: str) -> bool:
+    """A link to a whole playlist (youtube.com/playlist?list=…), not to one video that happens to carry
+    a list= or Mix parameter (watch?v=…&list=…, youtu.be/ID?list=…)."""
+    if not is_youtube(url):
+        return False
+    u = urllib.parse.urlsplit(url if "://" in url else "https://" + url)
+    q = urllib.parse.parse_qs(u.query)
+    if not q.get("list") or q.get("v"):
+        return False
+    path = u.path.rstrip("/").lower()
+    return path in ("/playlist", "/watch", "")
 
 
 # --------------------------------------------------------------------------- #

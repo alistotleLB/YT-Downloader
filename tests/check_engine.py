@@ -87,6 +87,17 @@ def table():
 
 
 @check
+def playlist_links():
+    # Playlists are switched off for now: only a link to a whole playlist is turned away.
+    for u in ("https://www.youtube.com/playlist?list=PL1", "https://m.youtube.com/playlist?list=PL1",
+              "https://www.youtube.com/watch?list=PL1"):
+        assert engine.is_playlist_link(u), u
+    for u in ("https://www.youtube.com/watch?v=abc&list=RDabc", "https://youtu.be/abc?list=PL1",
+              "https://www.youtube.com/watch?v=abc", "https://www.youtube.com/shorts/abc", "https://example.com/playlist?list=1"):
+        assert not engine.is_playlist_link(u), u
+
+
+@check
 def errors():
     hint = "Sign in to YouTube from"  # the Settings menu entry the message points to
     region = engine.friendly_error(Exception("ERROR: This content is restricted in your country (message)"))
