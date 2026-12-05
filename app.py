@@ -458,6 +458,7 @@ class Row(ctk.CTkFrame):
         self._on_pause, self._on_remove = on_pause, on_remove
         self.thumb_img, self.duration, self.size = thumb, duration, size
         self.thumb_url_seen = thumb is not None
+        self.thumb_size = self.THUMB
         self.grid_columnconfigure(1, weight=1)
 
         self.pic = ctk.CTkLabel(self, text="", width=self.THUMB[0], height=self.THUMB[1])
@@ -510,7 +511,8 @@ class Row(ctk.CTkFrame):
         return s if len(s) <= n else s[: n - 1] + "…"
 
     def _draw_pic(self):
-        self._pic_ref = card_picture(self.thumb_img, self.THUMB, 6, BG, self.duration, badge=11)
+        size = self.thumb_size
+        self._pic_ref = card_picture(self.thumb_img, size, 6, BG, self.duration, badge=11 if size[0] > 100 else 10)
         self.pic.configure(image=self._pic_ref)
 
     def set_picture(self, img, duration=None):
@@ -530,15 +532,29 @@ class Row(ctk.CTkFrame):
             width = self.master.winfo_width()
         scale = ctk.ScalingTracker.get_widget_scaling(self)
         w = int(width / scale)
-        st_w = 250 if w >= 820 else 170  # a narrow window gets a narrower progress column
+        narrow = w < 820  # a narrow window gets a smaller picture and a narrower progress column
+        st_w = 160 if narrow else 250
         if self._st.cget("width") != st_w:
             self._st.configure(width=st_w)
             self.bar.configure(width=st_w - 20)
-        room = w - self.THUMB[0] - 26 - 24 - st_w - 2 * 40 - 12
-        self._room = max(90, room)
-        self.msg.configure(wraplength=self._room - 16)
+            if self.status == "paused":
+                self.update_state()
+        thumb = (96, 54) if narrow else (120, 68)
+        if thumb != self.thumb_size:
+            self.thumb_size = thumb
+            self.pic.configure(width=thumb[0], height=thumb[1])
+            self._draw_pic()
+        # Room for the text = the row minus what the other columns really take (measured, so it holds
+        # with any font and display scale), in the same units customtkinter uses.
+        self.update_idletasks()
+        others = (self.pic.winfo_reqwidth() + self._st.winfo_reqwidth() + self.more.winfo_reqwidth()
+                  + max(self.act.winfo_reqwidth(), round(40 * scale))) / scale
+        room = w - others - (10 + 16 + 16 + 8 + 2 + 6) - 10
+        self._room = max(80, int(room))
+        self.msg.configure(wraplength=0)  # _lines() wraps it, to at most 3 lines
         self._set_title(self.job.title or self.job.url)
         self._refresh_meta()
+        self._show_msg()
 
     def _elide(self, text, size, weight="normal"):
         scale = ctk.ScalingTracker.get_widget_scaling(self)
@@ -571,28 +587,57 @@ class Row(ctk.CTkFrame):
         # The one action next to "more": pause a download, resume a paused one, open a finished one's
         # folder, retry a failed one. Everything else is in the "more" menu.
         act = {"downloading": ("pause", self._on_pause is not None),
-               "paused": ("download", True),
+               "paused": ("play", True),
                "done": ("folder", bool(self.filepath)),
                "error": ("rotate-ccw", True),
                "cancelled": ("rotate-ccw", True),
                "fetching": ("x", True),
                "processing": ("x", True)}.get(s)
         if act and act[1]:
-            self.act.configure(image=icon(act[0], 22 if act[0] != "pause" else 20, TEXT), state="normal")
+            self.act.configure(image=icon(act[0], 20 if act[0] in ("pause", "play") else 22, TEXT), state="normal")
             self.act.grid()
         else:
             self.act.grid_remove()
+        self._show_msg()
+
+    def _show_msg(self):
+        """A failure says why (at most 3 lines; the whole message is in the ⋯ menu), and a finished
+        playlist or skipped file says so."""
+        s = self.status
+        text, color = "", SUB
         if s in ("error", "cancelled") and self.detail_text and self.detail_text != "Cancelled":
-            self.msg.configure(text=self.detail_text, text_color=RED if s == "error" else MUTED)
-            self.msg.grid()
+            text, color = self.detail_text, RED if s == "error" else MUTED
         elif s == "done" and any(w in self.detail_text for w in ("Already", "unavailable", " videos")):
-            # Worth knowing: a playlist's count, skipped videos, a file that was already there.
             keep = [p for p in self.detail_text.split(" · ")
                     if any(w in p for w in ("Already", "already", "unavailable", " videos"))]
-            self.msg.configure(text=" · ".join(keep), text_color=SUB)
+            text = " · ".join(keep)
+        if text:
+            self.msg.configure(text=self._lines(text, 12, 3), text_color=color)
             self.msg.grid()
         else:
             self.msg.grid_remove()
+
+    def _lines(self, text, size, most):
+        """Word-wrap `text` to the text room and keep at most `most` lines, ending with '…' when cut."""
+        scale = ctk.ScalingTracker.get_widget_scaling(self)
+        f = tkfont.Font(family=FONT, size=-round(size * scale))
+        room = getattr(self, "_room", 420) * scale
+        lines, cur = [], ""
+        for word in text.split():
+            trial = f"{cur} {word}".strip()
+            if f.measure(trial) <= room or not cur:
+                cur = trial
+            else:
+                lines.append(cur)
+                cur = word
+        if cur:
+            lines.append(cur)
+        if len(lines) <= most:
+            return "\n".join(lines)
+        last = lines[most - 1]
+        while last and f.measure(last + " …") > room:
+            last = last[:-1]
+        return "\n".join(lines[:most - 1] + [last.rstrip() + "…"])
 
     # ---- actions
     def _act(self):
@@ -629,6 +674,8 @@ class Row(ctk.CTkFrame):
         if s in ("error", "cancelled"):
             items.append(("Try again", lambda: self._on_retry(self)))
         items.append(("Copy link", self._copy_link))
+        if s == "error" and self.detail_text:
+            items.append(("Copy error message", lambda: (self.clipboard_clear(), self.clipboard_append(self.detail_text))))
         if s not in BUSY and s != "paused" and self._on_remove:
             items += [("-",), ("Remove from list", lambda: self._on_remove(self))]
         popup(menu(self, items), self.more)
@@ -677,7 +724,7 @@ class Row(ctk.CTkFrame):
             self.bar.configure(progress_color=ACCENT)
         elif s == "paused":
             self.pct.configure(text=f"Paused  ·  {self.bar.get() * 100:.0f}%", text_color=SUB)
-            self.speed.configure(text="Resume picks up from here")
+            self.speed.configure(text="Resume picks up from here" if self._st.cget("width") > 200 else "")
             self.bar.configure(progress_color="#8A6A2A")
         self._show_status()
 
@@ -1291,8 +1338,10 @@ class App(ctk.CTk):
         Room for the picture = the panel's height minus what everything else in it asks for."""
         scale = ctk.ScalingTracker.get_widget_scaling(self)
         inner = self.preview_box.master
-        others = (inner.winfo_reqheight() - self.preview_box.winfo_reqheight()) / scale
-        room = self.left.winfo_height() / scale - 36 - others - 16  # panel padding, a little air
+        shown = self.preview_box.winfo_manager() == "pack"
+        others = (inner.winfo_reqheight() - (self.preview_box.winfo_reqheight() + round(14 * scale)
+                                              if shown else 0)) / scale
+        room = self.left.winfo_height() / scale - 36 - others - 16 - 14  # panel padding, air, picture gap
         # The picture keeps the panel's full width and gets shorter (cropped, like the mockup) when space is
         # tight; only below a 2.6:1 strip does it get narrower too.
         compact = room < 120 if not self._compact else room < 120 + COMPACT_SAVES
@@ -1302,7 +1351,16 @@ class App(ctk.CTk):
                 w.pack_configure(pady=tight if compact else normal)
             self.after_idle(self._fit_left)
             return
-        ph = int(max(96, min(round(PREVIEW_W * 9 / 16), room)))
+        # Very short (small window plus a long message under the link): no picture rather than a cut-off
+        # Add to queue button. It comes back as soon as there is room.
+        if room < (56 if shown else 66):
+            if shown:
+                self.preview_box.pack_forget()
+            return
+        if not shown:
+            self.preview_box.pack(fill="x", pady=(14, 0),
+                                  after=self.pl_cb if self.pl_cb.winfo_manager() else self.url_box.master)
+        ph = int(min(round(PREVIEW_W * 9 / 16), room))
         size = (min(PREVIEW_W, round(ph * 2.6)), ph)
         if size != self._preview_size:
             self._preview_size = size
@@ -1586,7 +1644,7 @@ class App(ctk.CTk):
     def _show_playlist_choice(self):
         url = engine.extract_url(self._url_text()) or ""
         if "list=" in url:
-            self.pl_cb.pack(fill="x", pady=(10, 0), before=self.preview_box)
+            self.pl_cb.pack(fill="x", pady=(10, 0), after=self.url_box.master)
         else:
             self.pl_cb.pack_forget()
 
@@ -2097,6 +2155,9 @@ class App(ctk.CTk):
         self.tour_count.grid(row=0, column=2, sticky="sw", padx=16, pady=(12, 0))
         self.tour_text = ctk.CTkLabel(card, text="", font=font(14), text_color=TEXT, anchor="w", justify="left",
                                       wraplength=400)
+        # The sentence uses the card's real width (minus the number and the buttons).
+        card.bind("<Configure>", lambda e: self.tour_text.configure(
+            wraplength=max(240, int(e.width / ctk.ScalingTracker.get_widget_scaling(self)) - 360)), add="+")
         self.tour_text.grid(row=1, column=2, sticky="nw", padx=16, pady=(0, 12))
         btns = ctk.CTkFrame(card, fg_color="transparent")
         btns.grid(row=0, column=3, rowspan=2, padx=(8, 16))
