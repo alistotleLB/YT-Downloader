@@ -703,6 +703,8 @@ def run_job(job: Job, emit: Emit) -> None:
         pp = d.get("postprocessor", "")
         info = d.get("info_dict") or {}
         if d["status"] == "started":
+            if st["idx"] < 0:
+                return  # steps that run before the download (e.g. preparing subtitles): the row stays on "Starting"
             label = {
                 "Merger": "Merging video + audio…",
                 "ExtractAudio": "Converting audio…",

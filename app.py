@@ -262,34 +262,166 @@ def card_picture(img, size: tuple, radius: int, behind: str, duration=None, badg
     return ctk.CTkImage(light_image=out, dark_image=out, size=size)
 
 
-def menu(widget, items) -> tk.Menu:
-    """A pop-up menu in the app's colours. items: (label, command) | ("-",) | (label, var, command) for a
-    tick box | (label, var, value, command) for a radio choice | (label, [items]) for a sub-menu | (label, None) for a greyed-out line."""
-    m = tk.Menu(widget, tearoff=0, bg=CARD2, fg=TEXT, activebackground=BORDER, activeforeground=TEXT,
-                disabledforeground=MUTED, selectcolor=ACCENT, bd=0, relief="flat", activeborderwidth=0,
-                font=_px_font(widget, 13))
-    for it in items:
-        if it[0] == "-":
-            m.add_separator()
-        elif len(it) == 4:
-            m.add_radiobutton(label=it[0], variable=it[1], value=it[2], command=it[3])
-        elif len(it) == 3:
-            m.add_checkbutton(label=it[0], variable=it[1], command=it[2])
-        elif isinstance(it[1], list):
-            m.add_cascade(label=it[0], menu=menu(m, it[1]))
-        elif it[1] is None:
-            m.add_command(label=it[0], state="disabled")
+def menu(widget, items) -> list:
+    """A menu's items (shown by popup()): (label, command) | ("-",) separator | ("#", text) section heading |
+    (label, var, command) tick box (the menu stays open, so several can be ticked) | (label, var, value,
+    command) one choice of several | (label, None) greyed-out line | (label, command, "selected") the
+    current choice, ticked."""
+    return items
+
+
+class PopupMenu(tk.Toplevel):
+    """A menu drawn in the app's own look (Windows' menus can't take its colours, corners or icons):
+    a rounded dark panel, amber ticks, a hover fill. Closes on a choice, Esc, a click elsewhere or when the
+    window moves. Up/Down and Enter work too."""
+    current = None  # the one open menu
+
+    def __init__(self, owner, items, under, align="left", width=None):
+        super().__init__(owner)
+        PopupMenu.current = self
+        self.owner = owner
+        self.overrideredirect(True)
+        self.transient(owner.winfo_toplevel())
+        key = "#010203"  # painted see-through on Windows, so the panel's rounded corners show
+        self.configure(bg=key if sys.platform == "win32" else CARD2)
+        if sys.platform == "win32":
+            try:
+                self.wm_attributes("-transparentcolor", key)
+            except tk.TclError:
+                pass
+        panel = ctk.CTkFrame(self, fg_color=CARD2, corner_radius=10, border_width=1, border_color=FIELD_BORDER,
+                             bg_color=key if sys.platform == "win32" else CARD2)
+        panel.pack(fill="both", expand=True)
+        self.rows: list = []  # (button, action) for keyboard use
+        self._items = items
+        self._build(panel, width)
+        self.bind("<Escape>", lambda e: self.close())
+        self.bind("<Up>", lambda e: self._move(-1))
+        self.bind("<Down>", lambda e: self._move(1))
+        self.bind("<Return>", lambda e: self._enter())
+        self._hot = -1
+        self.update_idletasks()
+        self._place(under, align)
+        self.lift()
+        self.focus_set()
+
+    def _build(self, panel, width):
+        tick, blank = icon("check", 18, ACCENT), self._blank()
+        any_tick = any(len(it) >= 3 for it in self._items)  # then every line keeps a column for the tick
+        pad = dict(padx=6)
+        top = ctk.CTkFrame(panel, fg_color="transparent", height=6)
+        top.pack()
+        for it in self._items:
+            if it[0] == "-":
+                tk.Frame(panel, height=1, bg=SEP, bd=0, highlightthickness=0).pack(fill="x", padx=10, pady=5)
+                continue
+            if it[0] == "#":
+                ctk.CTkLabel(panel, text=it[1], font=font(12), text_color=MUTED, anchor="w", height=24).pack(
+                    fill="x", padx=16, pady=(2, 0))
+                continue
+            label = it[0]
+            if len(it) == 4:  # one choice of several
+                var, value, cmd = it[1], it[2], it[3]
+                on = var.get() == value
+                action = (lambda var=var, value=value, cmd=cmd: (var.set(value), cmd and cmd()), True)
+            elif len(it) == 3 and it[2] == "selected":
+                on, action = True, (it[1], True)
+            elif len(it) == 3:  # tick box: stays open
+                var, cmd = it[1], it[2]
+                on = bool(var.get())
+                action = (lambda var=var, cmd=cmd: (var.set(not var.get()), cmd and cmd()), False)
+            else:
+                on, action = None, (it[1], True) if it[1] is not None else None
+            state = "normal" if action else "disabled"
+            b = ctk.CTkButton(panel, text=label, anchor="w", height=34, corner_radius=6, font=font(14),
+                              fg_color="transparent", hover_color=BORDER, text_color=TEXT,
+                              text_color_disabled=MUTED, state=state, width=width or 200,
+                              image=(tick if on else blank) if any_tick else None, compound="left")
+            b.pack(fill="x", **pad)
+            if action:
+                b.configure(command=lambda b=b, a=action: self._choose(b, a))
+                self.rows.append((b, action))
+        ctk.CTkFrame(panel, fg_color="transparent", height=6).pack()
+
+    def _choose(self, button, action):
+        fn, closes = action
+        if closes:
+            self.close()
+            if fn:
+                fn()
         else:
-            m.add_command(label=it[0], command=it[1])
-    return m
+            fn()
+            self._refresh_ticks()
+
+    def _refresh_ticks(self):
+        """After a tick box changes, redraw the ticks without closing."""
+        tick = icon("check", 18, ACCENT)
+        i = 0
+        for it in self._items:
+            if it[0] in ("-", "#") or (len(it) == 2 and it[1] is None):
+                continue
+            b = self.rows[i][0]
+            i += 1
+            if len(it) == 3 and it[2] != "selected":
+                b.configure(image=tick if it[1].get() else self._blank())
+            elif len(it) == 4:
+                b.configure(image=tick if it[1].get() == it[2] else self._blank())
+
+    def _blank(self):
+        if not hasattr(self, "_blank_img"):
+            im = Image.new("RGBA", (4, 4))
+            self._blank_img = ctk.CTkImage(light_image=im, dark_image=im, size=(18, 18))
+        return self._blank_img
+
+    def _place(self, under, align):
+        w, h = self.winfo_reqwidth(), self.winfo_reqheight()
+        x = under.winfo_rootx() if align == "left" else under.winfo_rootx() + under.winfo_width() - w
+        y = under.winfo_rooty() + under.winfo_height() + 4
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        if y + h > sh - 8:  # no room below: open upwards
+            y = under.winfo_rooty() - h - 4
+        x = max(8, min(x, sw - w - 8))
+        self.geometry(f"+{x}+{max(8, y)}")
+
+    def _move(self, step):
+        if not self.rows:
+            return
+        if 0 <= self._hot < len(self.rows):
+            self.rows[self._hot][0].configure(fg_color="transparent")
+        self._hot = (self._hot + step) % len(self.rows)
+        self.rows[self._hot][0].configure(fg_color=BORDER)
+
+    def _enter(self):
+        if 0 <= self._hot < len(self.rows):
+            b, a = self.rows[self._hot]
+            self._choose(b, a)
+
+    def close(self):
+        if PopupMenu.current is self:
+            PopupMenu.current = None
+        try:
+            self.destroy()
+        except tk.TclError:
+            pass
 
 
-def popup(m: tk.Menu, under) -> None:
-    """Open a menu just below a widget, lined up with its left edge."""
-    try:
-        m.tk_popup(under.winfo_rootx(), under.winfo_rooty() + under.winfo_height() + 2)
-    finally:
-        m.grab_release()
+def popup(items, under, align="left", width=None) -> None:
+    """Open a menu just below a widget (lined up with its left edge, or its right edge for align='right').
+    It opens a moment later, after the click that asked for it has finished: that same click would
+    otherwise count as a click elsewhere and close it straight away. PopupMenu.current is the open one."""
+    close_popup()
+
+    def show():
+        try:
+            PopupMenu(under, items, under, align, width)
+        except tk.TclError:  # the widget went away meanwhile
+            pass
+    under.after(1, show)
+
+
+def close_popup(_event=None) -> None:
+    if PopupMenu.current is not None:
+        PopupMenu.current.close()
 
 
 def icon_button(master, name, command, size=20, color=TEXT, width=38, words=""):
@@ -480,7 +612,7 @@ class Row(ctk.CTkFrame):
         self.msg.grid_remove()
         self._refresh_meta()
 
-        st = ctk.CTkFrame(self, fg_color="transparent", width=250, height=72)
+        st = ctk.CTkFrame(self, fg_color="transparent", width=250, height=82)
         st.grid(row=0, column=2, padx=(16, 8), sticky="w")
         st.grid_propagate(False)
         st.grid_columnconfigure(0, weight=1)
@@ -492,7 +624,9 @@ class Row(ctk.CTkFrame):
                                       width=230)
         self.bar.set(0)
         self.bar.pack(fill="x", pady=(4, 6))
-        self.speed = ctk.CTkLabel(self.prog, text="", font=font(13), text_color=SUB, anchor="w", height=18)
+        self._f13, self._f12 = font(13), font(12)
+        self.speed = ctk.CTkLabel(self.prog, text="", font=self._f13, text_color=SUB, anchor="w", height=18,
+                                  justify="left")
         self.speed.pack(fill="x")
         self.badge = ctk.CTkLabel(st, text="", font=font(15), text_color=TEXT, anchor="w", compound="left")
         self._st = st
@@ -673,12 +807,13 @@ class Row(ctk.CTkFrame):
             items.append(("Show in folder", lambda: reveal(self.filepath)))
         if s in ("error", "cancelled"):
             items.append(("Try again", lambda: self._on_retry(self)))
+        items.append(("Open in YouTube", lambda: webbrowser.open(self.job.url)))
         items.append(("Copy link", self._copy_link))
         if s == "error" and self.detail_text:
             items.append(("Copy error message", lambda: (self.clipboard_clear(), self.clipboard_append(self.detail_text))))
         if s not in BUSY and s != "paused" and self._on_remove:
             items += [("-",), ("Remove from list", lambda: self._on_remove(self))]
-        popup(menu(self, items), self.more)
+        popup(menu(self, items), self.more, align="right")
 
     def update_state(self, **f):
         if "title" in f and f["title"] and not self.job.opts.title:
@@ -705,6 +840,7 @@ class Row(ctk.CTkFrame):
         if s == "downloading":
             pct = f"{self.bar.get() * 100:.0f}%"
             self.pct.configure(text=pct, text_color=TEXT)
+            self.speed.configure(text_color=SUB, font=self._f13)
             if "speed" in f or "eta" in f:
                 bits = []
                 if f.get("item"):
@@ -716,15 +852,19 @@ class Row(ctk.CTkFrame):
             self.bar.configure(progress_color=ACCENT)
         elif s == "fetching":
             self.pct.configure(text="Starting…", text_color=TEXT)
+            self.speed.configure(text_color=SUB, font=self._f13)
             self.speed.configure(text=self.detail_text if "detail" in f else "")
             self.bar.configure(progress_color=ACCENT)
         elif s == "processing":
-            self.pct.configure(text="100%", text_color=TEXT)
+            self.pct.configure(text="Finishing…", text_color=TEXT)
+            self.speed.configure(text_color=SUB, font=self._f13)
             self.speed.configure(text=self.detail_text)
             self.bar.configure(progress_color=ACCENT)
         elif s == "paused":
             self.pct.configure(text=f"Paused  ·  {self.bar.get() * 100:.0f}%", text_color=SUB)
-            self.speed.configure(text="Resume picks up from here" if self._st.cget("width") > 200 else "")
+            # YouTube's download links expire after a few hours, so a long pause may have to start over.
+            self.speed.configure(text="Paused downloads might not resume properly after an hour", font=self._f12,
+                                 text_color=AMBER, wraplength=self._st.cget("width") - 8)
             self.bar.configure(progress_color="#8A6A2A")
         self._show_status()
 
@@ -1113,6 +1253,10 @@ class App(ctk.CTk):
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(300, lambda: tint_titlebar(self))
         self.after(400, self._fit_left)  # once the window has its real size
+        # An open menu closes on a click anywhere in the window, or when the window moves or is minimised.
+        self.bind("<Button-1>", close_popup, add="+")
+        self.bind("<Unmap>", lambda e: e.widget is self and close_popup(), add="+")
+        self.bind("<Configure>", lambda e: e.widget is self and close_popup(), add="+")
 
     # ---------------------------------------------------------------- UI --- #
     def _card(self, parent, **kw):
@@ -1378,16 +1522,18 @@ class App(ctk.CTk):
 
     # ------------------------------------------------------ menus & tabs --- #
     def _gear_menu(self):
-        signin = [(name if name != "None" else "Not signed in", self.ck_var, name, self._signin_changed)
+        signin = [(name.title() if name != "None" else "Not signed in", self.ck_var, name, self._signin_changed)
                   for name in engine.COOKIE_BROWSERS]
         popup(menu(self, [
             ("Open download folder", self._open_dir),
-            ("Sign in to YouTube from", signin),
             ("Versions and engine check…", self._open_details),
+            ("-",),
+            ("#", "Sign in to YouTube from"),
+            *signin,
             ("-",),
             ("Take the tour again", self.start_tour),
             ("About and updates…", self.open_about),
-        ]), self.gear)
+        ]), self.gear, align="right", width=240)
 
     def _signin_changed(self):
         # A different sign-in can unlock more versions, so look the video up again.
@@ -1408,29 +1554,41 @@ class App(ctk.CTk):
 
     def _res_menu(self):
         if self.mode_var.get() == "Audio":
-            items = [(f.upper(), lambda f=f: self._set_var(self.af_var, f)) for f in engine.AUDIO_FORMATS]
+            items = [(f.upper(), self.af_var, f, lambda: self._set_var(self.af_var, self.af_var.get()))
+                     for f in engine.AUDIO_FORMATS]
         elif self.versions:
-            items = [(k, lambda k=k: self._pick_res(k)) for k in self.versions]
+            cur = self.pick and res_key(self.pick)
+            items = [(k, lambda k=k: self._pick_res(k), "selected") if k == cur else (k, lambda k=k: self._pick_res(k))
+                     for k in self.versions]
         else:
-            items = [(q, lambda q=q: self._set_var(self.q_var, q)) for q in engine.QUALITIES]
-        popup(menu(self, items), self.res_field)
+            items = [(q, self.q_var, q, lambda: self._set_var(self.q_var, self.q_var.get())) for q in engine.QUALITIES]
+        popup(menu(self, items), self.res_field, width=self._field_w(self.res_field))
 
     def _fmt_menu(self):
         if self.mode_var.get() == "Audio":
-            items = [(f"{b} kbps", lambda b=b: self._set_var(self.ab_var, b)) for b in engine.AUDIO_BITRATES]
+            items = [(f"{b} kbps", self.ab_var, b, lambda: self._set_var(self.ab_var, self.ab_var.get()))
+                     for b in engine.AUDIO_BITRATES]
         elif self.versions:
             res = self.pick and res_key(self.pick)
-            items = [(fmt_name(v) + (f"  ·  ~{engine.fmt_size(v['size'])}" if v.get("size") else ""),
-                      lambda v=v: self._pick_version(v)) for v in self.versions.get(res, [])]
+            items = []
+            for v in self.versions.get(res, []):
+                text = fmt_name(v) + (f"  ·  ~{engine.fmt_size(v['size'])}" if v.get("size") else "")
+                items.append((text, lambda v=v: self._pick_version(v)) + (("selected",) if v is self.pick else ()))
         else:
-            items = [(CODEC_NAMES.get(c, c), lambda c=c: self._set_var(self.c_var, c)) for c in engine.CODECS]
-        popup(menu(self, items), self.fmt_field)
+            items = [(CODEC_NAMES.get(c, c), self.c_var, c, lambda: self._set_var(self.c_var, self.c_var.get()))
+                     for c in engine.CODECS]
+        popup(menu(self, items), self.fmt_field, width=self._field_w(self.fmt_field))
 
     def _sub_menu(self):
-        items = [("No subtitles", lambda: self._set_subs(False))] + [("-",)]
+        off = ("No subtitles", lambda: self._set_subs(False))
+        items = [off + (("selected",) if not self.sub_var.get() else ()), ("-",), ("#", "Languages (tick several)")]
         items += [(name, self.sub_lang_vars[code], lambda: self._set_subs(True))
                   for code, name in engine.SUB_LANGS.items()]
-        popup(menu(self, items), self.sub_field)
+        popup(menu(self, items), self.sub_field, width=self._field_w(self.sub_field))
+
+    def _field_w(self, field) -> int:
+        """A dropdown is as wide as the box it opens from (in customtkinter's units)."""
+        return int(field.winfo_width() / ctk.ScalingTracker.get_widget_scaling(self)) - 12
 
     def _set_subs(self, on):
         if on and not any(v.get() for v in self.sub_lang_vars.values()):

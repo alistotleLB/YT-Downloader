@@ -273,6 +273,18 @@ def inside(argv) -> int:
         a._paint_options()
         assert a.sub_field.get() == "English + 2 more", a.sub_field.get()
         shot("30", "title-and-subtitles")
+        # Menus are drawn in the app's own look (not Windows' menus)
+        for num, name, opener in (("31", "menu-settings", a._gear_menu), ("32", "menu-row", paused._menu),
+                                  ("33", "menu-subtitles", a._sub_menu), ("34", "menu-resolution", a._res_menu)):
+            opener()
+            settle(0.3)
+            m = app.PopupMenu.current
+            assert m is not None and m.winfo_exists(), f"{name}: no menu opened"
+            if num == "32":
+                labels = [b.cget("text") for b, _ in m.rows]
+                assert "Open in YouTube" in labels and "Resume" in labels, labels
+            shot(num, name, m)
+            m.close()
         a._on_close()  # downloads are running: our own dialog, not a Windows box
         settle(0.6)  # past customtkinter's icon swap
         dlg = a._quit_dialog
