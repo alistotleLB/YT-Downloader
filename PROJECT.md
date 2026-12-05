@@ -36,6 +36,8 @@ From 1.7.0, Ali's own mockup (2026-12-05: "I want to uplift the app's UI .. here
 - Playlist audit (2026-12-05): fixed playlist rows showing the first video's title, `playlist?list=` links saved without a folder, and the same link added twice.
 - "let's disable the playlist download feature for now. If someone plastes a link to a playlist, a small warning appears: Downloading playlists is not supported yet." - Ali, 2026-12-05. Done with `PLAYLISTS = False` in `app.py` (the playlist code stays; set True to bring it back). A video link carrying list= or a Mix downloads just that video. A future playlist picker (select, ranges, size warning, grouped rows) was discussed, not built.
 
+- Menus drew slowly on Windows (Ali, 2026-12-05): each menu is now one canvas with a prepared background picture, painted in one go instead of a stack of customtkinter buttons. Not yet confirmed on Ali's PC.
+
 ## Not done yet
 - The exe isn't code-signed (SmartScreen warning on first start, explained in the README).
 

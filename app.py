@@ -278,11 +278,25 @@ def menu(widget, items) -> list:
     return items
 
 
+class _MenuRow:
+    """One choosable line of a PopupMenu (cget("text") as on a button, for tests)."""
+
+    def __init__(self, text, top, bottom, item):
+        self.text, self.top, self.bottom, self.item = text, top, bottom, item
+
+    def cget(self, what):
+        return self.text if what == "text" else None
+
+
 class PopupMenu(tk.Toplevel):
     """A menu drawn in the app's own look (Windows' menus can't take its colours, corners or icons):
     a rounded dark panel, amber ticks, a hover fill. Closes on a choice, Esc, a click elsewhere or when the
-    window moves. Up/Down and Enter work too."""
+    window moves. Up/Down and Enter work too.
+
+    The whole menu is one canvas with one prepared background picture, so it appears in a single paint;
+    a menu made of customtkinter buttons visibly drew itself line by line on Windows."""
     current = None  # the one open menu
+    _cache: dict = {}  # prepared pictures: (kind, size, scale) -> PhotoImage
 
     def __init__(self, owner, items, under, align="left", width=None):
         super().__init__(owner)
@@ -291,26 +305,32 @@ class PopupMenu(tk.Toplevel):
         self.owner = owner
         self.overrideredirect(True)
         self.under = under
+        self._items = items
         key = "#010203"  # painted see-through on Windows, so the panel's rounded corners show
-        self.configure(bg=key if sys.platform == "win32" else CARD2)
-        if sys.platform == "win32":
+        win = sys.platform == "win32"
+        self.configure(bg=key if win else CARD2)
+        if win:
             try:
                 self.wm_attributes("-transparentcolor", key)
             except tk.TclError:
                 pass
-        panel = ctk.CTkFrame(self, fg_color=CARD2, corner_radius=10, border_width=1, border_color=FIELD_BORDER,
-                             bg_color=key if sys.platform == "win32" else CARD2)
-        panel.pack(fill="both", expand=True)
-        self.rows: list = []  # (button, action) for keyboard use
-        self._items = items
-        self._build(panel, width)
+        self._sc = sc = ctk.ScalingTracker.get_widget_scaling(owner)
+        self._font = (FONT, -round(14 * sc))
+        self._head_font = (FONT, -round(12 * sc))
+        self.rows: list = []  # (_MenuRow, action) for mouse and keyboard
+        self._hot = -1
+        w, h = self._layout(width)
+        self.canvas = tk.Canvas(self, width=w, height=h, bg=key if win else CARD2, highlightthickness=0, bd=0)
+        self.canvas.pack()
+        self._draw(w, h, key if win else CARD2)
+        self.canvas.bind("<Motion>", lambda e: self._hover(self._row_at(e.y)))
+        self.canvas.bind("<Leave>", lambda e: self._hover(-1))
+        self.canvas.bind("<ButtonRelease-1>", self._click)
         self.bind("<Escape>", lambda e: self.close())
         self.bind("<Up>", lambda e: self._move(-1))
         self.bind("<Down>", lambda e: self._move(1))
         self.bind("<Return>", lambda e: self._enter())
-        self._hot = -1
-        self.update_idletasks()
-        self._pos = self._place(under, align)
+        self._pos = self._place(under, align, w, h)
         self.deiconify()
         # Windows can put a borderless window at the screen's corner when it first appears: place it again
         # once it is on screen.
@@ -325,45 +345,130 @@ class PopupMenu(tk.Toplevel):
         except tk.TclError:
             pass
 
-    def _build(self, panel, width):
-        tick, blank = icon("check", 18, ACCENT), self._blank()
-        any_tick = any(len(it) >= 3 for it in self._items)  # then every line keeps a column for the tick
-        pad = dict(padx=6)
-        top = ctk.CTkFrame(panel, fg_color="transparent", height=6)
-        top.pack()
+    # -- layout and drawing --
+    def _px(self, v):
+        return round(v * self._sc)
+
+    def _layout(self, width):
+        """Work out each line's place; returns the menu's size in pixels."""
+        f, hf = tkfont.Font(font=self._font), tkfont.Font(font=self._head_font)
+        self._any_tick = any(len(it) >= 3 for it in self._items)
+        self._text_x = self._px(6 + 12) + (self._px(18 + 8) if self._any_tick else 0)
+        widest = self._px(width or 200)
+        y = self._px(6)
+        self._lines = []  # (kind, top, bottom, item)
         for it in self._items:
             if it[0] == "-":
-                tk.Frame(panel, height=1, bg=SEP, bd=0, highlightthickness=0).pack(fill="x", padx=10, pady=5)
-                continue
-            if it[0] == "#":
-                ctk.CTkLabel(panel, text=it[1], font=font(12), text_color=MUTED, anchor="w", height=24).pack(
-                    fill="x", padx=16, pady=(2, 0))
-                continue
-            label = it[0]
-            if len(it) == 4:  # one choice of several
-                var, value, cmd = it[1], it[2], it[3]
-                on = var.get() == value
-                action = (lambda var=var, value=value, cmd=cmd: (var.set(value), cmd and cmd()), True)
-            elif len(it) == 3 and it[2] == "selected":
-                on, action = True, (it[1], True)
-            elif len(it) == 3:  # tick box: stays open
-                var, cmd = it[1], it[2]
-                on = bool(var.get())
-                action = (lambda var=var, cmd=cmd: (var.set(not var.get()), cmd and cmd()), False)
+                self._lines.append(("sep", y, y + self._px(11), it))
+                y += self._px(11)
+            elif it[0] == "#":
+                self._lines.append(("head", y, y + self._px(26), it))
+                widest = max(widest, hf.measure(it[1]) + self._px(32))
+                y += self._px(26)
             else:
-                on, action = None, (it[1], True) if it[1] is not None else None
-            state = "normal" if action else "disabled"
-            b = ctk.CTkButton(panel, text=label, anchor="w", height=34, corner_radius=6, font=font(14),
-                              fg_color="transparent", hover_color=BORDER, text_color=TEXT,
-                              text_color_disabled=MUTED, state=state, width=width or 200,
-                              image=(tick if on else blank) if any_tick else None, compound="left")
-            b.pack(fill="x", **pad)
-            if action:
-                b.configure(command=lambda b=b, a=action: self._choose(b, a))
-                self.rows.append((b, action))
-        ctk.CTkFrame(panel, fg_color="transparent", height=6).pack()
+                self._lines.append(("row", y, y + self._px(34), it))
+                widest = max(widest, self._text_x + f.measure(it[0]) + self._px(22))
+                y += self._px(34)
+        return widest, y + self._px(6)
 
-    def _choose(self, button, action):
+    def _picture(self, kind, w, h, back):
+        """The panel (rounded, with its border) or the hover fill, drawn smooth at 3x and cached."""
+        k = (kind, w, h, back, self._sc)
+        if k not in PopupMenu._cache:
+            from PIL import ImageDraw, ImageTk
+            m = 3
+            im = Image.new("RGB", (w * m, h * m), _hex(back))
+            d = ImageDraw.Draw(im)
+            if kind == "panel":
+                d.rounded_rectangle((0, 0, w * m - 1, h * m - 1), radius=self._px(10) * m, fill=_hex(CARD2),
+                                    outline=_hex(FIELD_BORDER), width=max(1, self._px(1)) * m)
+            else:
+                d.rounded_rectangle((0, 0, w * m - 1, h * m - 1), radius=self._px(6) * m, fill=_hex(BORDER))
+            PopupMenu._cache[k] = ImageTk.PhotoImage(im.resize((w, h), Image.LANCZOS))
+        return PopupMenu._cache[k]
+
+    def _tick(self):
+        size = self._px(18)
+        k = ("tick", size, self._sc)
+        if k not in PopupMenu._cache:
+            from PIL import ImageTk
+            try:
+                src = Image.open(os.path.join(ICON_DIR, "check.png")).convert("RGBA").resize((size, size),
+                                                                                            Image.LANCZOS)
+                im = Image.new("RGBA", src.size, ACCENT)
+                im.putalpha(src.getchannel("A"))
+                PopupMenu._cache[k] = ImageTk.PhotoImage(im)
+            except Exception:  # noqa: BLE001 - a missing icon file: no tick picture
+                PopupMenu._cache[k] = None
+        return PopupMenu._cache[k]
+
+    def _draw(self, w, h, back):
+        c = self.canvas
+        c.create_image(0, 0, image=self._picture("panel", w, h, back), anchor="nw")
+        pad = self._px(6)
+        self._hover_item = None
+        self._hover_size = (w - 2 * pad, self._px(34))
+        self._ticks = {}
+        for kind, top, bottom, it in self._lines:
+            mid = (top + bottom) // 2
+            if kind == "sep":
+                c.create_line(self._px(10), mid, w - self._px(10), mid, fill=SEP)
+            elif kind == "head":
+                c.create_text(self._px(16), mid + self._px(1), text=it[1], anchor="w", font=self._head_font,
+                              fill=MUTED)
+            else:
+                label = it[0]
+                if len(it) == 4:  # one choice of several
+                    var, value, cmd = it[1], it[2], it[3]
+                    action = (lambda var=var, value=value, cmd=cmd: (var.set(value), cmd and cmd()), True)
+                elif len(it) == 3 and it[2] == "selected":
+                    action = (it[1], True)
+                elif len(it) == 3:  # tick box: stays open
+                    var, cmd = it[1], it[2]
+                    action = (lambda var=var, cmd=cmd: (var.set(not var.get()), cmd and cmd()), False)
+                else:
+                    action = (it[1], True) if it[1] is not None else None
+                c.create_text(self._text_x, mid, text=label, anchor="w", font=self._font,
+                              fill=TEXT if action else MUTED, tags=("label",))
+                if action:
+                    row = _MenuRow(label, top, bottom, it)
+                    self.rows.append((row, action))
+                    if self._any_tick:
+                        self._ticks[id(row)] = c.create_image(self._px(6 + 10), mid, anchor="w")
+        self._refresh_ticks()
+
+    def _row_at(self, y):
+        for i, (r, _a) in enumerate(self.rows):
+            if r.top <= y < r.bottom:
+                return i
+        return -1
+
+    def _hover(self, i):
+        if i == self._hot:
+            return
+        self._hot = i
+        c = self.canvas
+        if i < 0:
+            if self._hover_item is not None:
+                c.itemconfigure(self._hover_item, state="hidden")
+            return
+        r = self.rows[i][0]
+        if self._hover_item is None:
+            w, h = self._hover_size
+            self._hover_item = c.create_image(self._px(6), r.top, anchor="nw",
+                                              image=self._picture("hover", w, h, CARD2))
+            c.tag_lower(self._hover_item, "label")
+            for t in self._ticks.values():
+                c.tag_raise(t)
+        c.coords(self._hover_item, self._px(6), r.top)
+        c.itemconfigure(self._hover_item, state="normal")
+
+    def _click(self, e):
+        i = self._row_at(e.y)
+        if 0 <= i < len(self.rows) and 0 <= e.x < self.canvas.winfo_width():
+            self._choose(*self.rows[i])
+
+    def _choose(self, row, action):
         fn, closes = action
         if closes:
             self.close()
@@ -374,27 +479,21 @@ class PopupMenu(tk.Toplevel):
             self._refresh_ticks()
 
     def _refresh_ticks(self):
-        """After a tick box changes, redraw the ticks without closing."""
-        tick = icon("check", 18, ACCENT)
-        i = 0
-        for it in self._items:
-            if it[0] in ("-", "#") or (len(it) == 2 and it[1] is None):
-                continue
-            b = self.rows[i][0]
-            i += 1
-            if len(it) == 3 and it[2] != "selected":
-                b.configure(image=tick if it[1].get() else self._blank())
-            elif len(it) == 4:
-                b.configure(image=tick if it[1].get() == it[2] else self._blank())
+        """Show the ticks as the choices stand now (also after a tick box changes, without closing)."""
+        tick = self._tick()
+        for row, _a in self.rows:
+            it = row.item
+            if len(it) == 4:
+                on = it[1].get() == it[2]
+            elif len(it) == 3:
+                on = it[2] == "selected" or bool(it[1].get())
+            else:
+                on = False
+            t = self._ticks.get(id(row))
+            if t is not None:
+                self.canvas.itemconfigure(t, image=tick if on and tick else "")
 
-    def _blank(self):
-        if not hasattr(self, "_blank_img"):
-            im = Image.new("RGBA", (4, 4))
-            self._blank_img = ctk.CTkImage(light_image=im, dark_image=im, size=(18, 18))
-        return self._blank_img
-
-    def _place(self, under, align):
-        w, h = self.winfo_reqwidth(), self.winfo_reqheight()
+    def _place(self, under, align, w, h):
         x = under.winfo_rootx() if align == "left" else under.winfo_rootx() + under.winfo_width() - w
         y = under.winfo_rooty() + under.winfo_height() + 4
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
@@ -406,17 +505,12 @@ class PopupMenu(tk.Toplevel):
         return pos
 
     def _move(self, step):
-        if not self.rows:
-            return
-        if 0 <= self._hot < len(self.rows):
-            self.rows[self._hot][0].configure(fg_color="transparent")
-        self._hot = (self._hot + step) % len(self.rows)
-        self.rows[self._hot][0].configure(fg_color=BORDER)
+        if self.rows:
+            self._hover((self._hot + step) % len(self.rows) if self._hot >= 0 or step > 0 else len(self.rows) - 1)
 
     def _enter(self):
         if 0 <= self._hot < len(self.rows):
-            b, a = self.rows[self._hot]
-            self._choose(b, a)
+            self._choose(*self.rows[self._hot])
 
     def close(self):
         if PopupMenu.current is self:
