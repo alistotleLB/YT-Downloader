@@ -171,7 +171,7 @@ def inside(argv) -> int:
                     thumb=pic, duration=duration, size=size)
         r.grid(row=a._next_grid_row(), column=0, sticky="ew", padx=(0, 8))
         a.rows[job.id] = r
-        r.fit(a.list.winfo_width())
+        r.fit(a.list._parent_canvas.winfo_width())
         r.update_state(**state)
         a._refresh_tabs()
         return r

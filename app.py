@@ -678,7 +678,9 @@ class Row(ctk.CTkFrame):
 
     def _refresh_meta(self):
         base = describe_options(self.job.opts)
-        self.meta.configure(text=self._elide(" · ".join(x for x in (base, self.size) if x), 13))
+        t = self._elide(" · ".join(x for x in (base, self.size) if x), 13)
+        if t != self.meta.cget("text"):
+            self.meta.configure(text=t)
 
     def fit(self, width=None):
         """Fit the title (cut with '…') and the error text to the row's real width."""
@@ -686,13 +688,20 @@ class Row(ctk.CTkFrame):
             width = self.master.winfo_width()
         scale = ctk.ScalingTracker.get_widget_scaling(self)
         w = int(width / scale)
-        narrow = w < 820  # a narrow window gets a smaller picture and a narrower progress column
+        if w == getattr(self, "_fit_w", None) or w < 50:
+            return  # nothing changed (or not laid out yet): doing it again could start a resize loop
+        self._fit_w = w
+        # a narrow window gets a smaller picture and a narrower progress column (with a margin, so a
+        # scrollbar appearing can't flip it back and forth)
+        was = getattr(self, "_narrow", False)
+        narrow = w < 840 if was else w < 800
+        self._narrow = narrow
         st_w = 160 if narrow else 250
         if self._st.cget("width") != st_w:
             self._st.configure(width=st_w)
             self.bar.configure(width=st_w - 20)
             if self.status == "paused":
-                self.update_state()
+                self.speed.configure(wraplength=st_w - 8)
         thumb = (96, 54) if narrow else (120, 68)
         if thumb != self.thumb_size:
             self.thumb_size = thumb
@@ -704,7 +713,8 @@ class Row(ctk.CTkFrame):
         others = thumb[0] + st_w + 38 + 40
         room = w - others - (10 + 16 + 16 + 8 + 2 + 6) - 10
         self._room = max(80, int(room))
-        self.msg.configure(wraplength=0)  # _lines() wraps it, to at most 3 lines
+        if self.msg.cget("wraplength") != 0:
+            self.msg.configure(wraplength=0)  # _lines() wraps it, to at most 3 lines
         self._set_title(self.job.title or self.job.url)
         self._refresh_meta()
         self._show_msg()
@@ -720,7 +730,9 @@ class Row(ctk.CTkFrame):
         return text
 
     def _set_title(self, text):
-        self.title_lbl.configure(text=self._elide(text, 15, "bold"))
+        t = self._elide(text, 15, "bold")
+        if t != self.title_lbl.cget("text"):
+            self.title_lbl.configure(text=t)
 
     def _show_status(self):
         s = self.status
@@ -765,7 +777,10 @@ class Row(ctk.CTkFrame):
                     if any(w in p for w in ("Already", "already", "unavailable", " videos"))]
             text = " · ".join(keep)
         if text:
-            self.msg.configure(text=self._lines(text, 12, 3), text_color=color)
+            want = (self._lines(text, 12, 3), color)
+            if want != getattr(self, "_msg_now", None):
+                self._msg_now = want
+                self.msg.configure(text=want[0], text_color=color)
             self.msg.grid()
         else:
             self.msg.grid_remove()
@@ -1485,7 +1500,9 @@ class App(ctk.CTk):
                                            scrollbar_button_hover_color=BORDER)
         self.list.grid(row=3, column=0, sticky="nsew", pady=(8, 0))
         self.list.grid_columnconfigure(0, weight=1)
-        self.list.bind("<Configure>", lambda e: [r.fit(e.width) for r in self.rows.values()])
+        # Rows fit the list's visible width (the canvas's, which doesn't depend on the rows themselves).
+        self.list._parent_canvas.bind("<Configure>", lambda e: [r.fit(e.width) for r in list(self.rows.values())],
+                                      add="+")
         self.empty = ctk.CTkLabel(self.list, text="Nothing yet — downloads you add show up here.",
                                   font=font(14), text_color=MUTED)
         self.empty.grid(row=0, column=0, pady=48)
@@ -2168,7 +2185,7 @@ class App(ctk.CTk):
         row.order = self._next_grid_row()
         row.grid(row=row.order, column=0, sticky="ew", padx=(0, 8))
         self.rows[job.id] = row
-        row.fit(self.list.winfo_width())
+        row.fit(self.list._parent_canvas.winfo_width())
         self._refresh_tabs()
         if start:
             self.jobq.put(job)
