@@ -7,12 +7,12 @@ app.py (window)  ──Popen──▶  app.py --probe URL …     one lookup; wr
                                  └── ffmpeg, deno       killed with it (taskkill /T) on Cancel or Quit
 ```
 - The same `app.py` (or the frozen exe) is started again with a flag; `engine.child_cmd()` builds the command.
-- Only one download runs at a time: a worker thread in the window takes jobs from `jobq` and runs `engine.JobProcess`.
+- Two downloads run at a time (`PARALLEL` in `app.py`): two worker threads in the window take jobs from `jobq`, each running its own `engine.JobProcess`. `App.active` maps job id -> running JobProcess.
 - Helpers write their updates to the real Windows stdout handle (`_event_stream`), because `pythonw.exe` and the windowed exe hide `sys.stdout`.
 - Everything the window shows arrives through `App.events` and is applied by `_poll` on the Tk thread every 100 ms. Worker threads never touch widgets.
 
 ## A download
-1. `_download` builds `Options` (from the version list when the preview is current, otherwise the Quality menu) and queues a `Job`. A lookup still running is cancelled (token + kill).
+1. `_download` builds `Options` (from the picked version when the preview is current, otherwise the Resolution/Format menus) and queues a `Job`. A lookup still running is cancelled (token + kill). A changed Title becomes `Options.title` (made safe by `engine.safe_title`); subtitle languages are `Options.sub_langs`.
 2. `JobProcess.run` writes the options to a temp JSON file and starts `--job`.
 3. In the helper, `run_job` runs yt-dlp with `ignoreerrors=True`:
    - progress is throttled to 5 updates a second; the title is sent only when it changes;
@@ -20,16 +20,20 @@ app.py (window)  ──Popen──▶  app.py --probe URL …     one lookup; wr
    - post-processing steps are reported (`stage`), so a stopped audio conversion can be cleaned up;
    - at the end, captured errors decide the result: Error for a single video, "N of M videos · K unavailable" for playlists, "Already in folder" when yt-dlp found the file already there, "subtitles unavailable" when only subtitles failed.
 4. Cancel: queued jobs are just marked; the running one is stopped by `JobProcess.stop()` (kills the tree), then `cleanup_partials` removes `.part`, `.ytdl`, `.part-Frag*`, `.temp.*`, single-stream `.fNNN.ext` files and, for a stopped audio conversion, the half-written audio file and its source.
-5. Quit with downloads running asks first (`ConfirmDialog`), then stops and cleans the running job the same way.
+5. Pause: `JobProcess.stop(pause=True)` kills the tree like Cancel but skips the clean-up and reports `paused`; the stopped JobProcess waits in `App.paused` (its file list is what Cancel or Quit later cleans up). Resume queues a new `Job` with the same options plus `resumed=True` in the same row; yt-dlp continues the `.part` files, and `resumed` stops finished pieces being reported as "Already in folder". Pause is offered only while bytes are downloading, never during a merge or conversion.
+6. Quit with downloads running asks first (they will be paused, see "The remembered list"); the old behaviour below applies to Cancel (`ConfirmDialog`), then stops and cleans the running job the same way.
 
 ## File names
-`Title - 1080p [videoID].ext` for video, `Title [videoID].ext` for audio, inside `Playlist title/007 - …` for playlists (folder name max 80 bytes). The ID and height stop two downloads from sharing a name. The playlist folder must be its own path part: a `/` produced inside a field is turned into a look-alike `⧸`.
+`Title - 1080p [videoID].ext` for video (Title is the user's own when they changed it; it still gets the height and ID), `Title [videoID].ext` for audio, inside `Playlist title/007 - …` for playlists (folder name max 80 bytes). The ID and height stop two downloads from sharing a name. The playlist folder must be its own path part: a `/` produced inside a field is turned into a look-alike `⧸`.
 
 ## Version picks
-`analyze_formats` groups YouTube's streams by height / fps / codec family / HDR. A pick downloads `vid+aid` exactly; if those streams have gone (e.g. a retry next day) the fallback is sorted to the same height and, for H.264, the same codec.
+The Resolution menu lists `res_key`s (`2160p`, `1080p60`, `2160p HDR`) of the video's versions, the Format menu the versions at that resolution (`MP4 · H.264`, `VP9`, `AV1`). `analyze_formats` groups YouTube's streams by height / fps / codec family / HDR. A pick downloads `vid+aid` exactly; if those streams have gone (e.g. a retry next day) the fallback is sorted to the same height and, for H.264, the same codec.
 
 ## Settings
-`settings.json` next to the app, written to a temp file and swapped in (`os.replace`). It has `"version": 1`; every value is checked against the menus when loaded, so damaged or older files fall back to defaults. 1.5.0 added `tour_seen` and `last_version_seen` (older builds ignore them; `_persist` keeps them).
+`settings.json` next to the app, written to a temp file and swapped in (`os.replace`). It has `"version": 1`; every value is checked against the menus when loaded, so damaged or older files fall back to defaults. 1.5.0 added `tour_seen` and `last_version_seen` (older builds ignore them; `_persist` keeps them); 1.7.0 added `sub_langs`.
+
+## The remembered list
+`queue.json` next to `settings.json` (same folder rules) holds the Downloads list, oldest first, at most `QUEUE_MAX` rows: URL, options, title, status, progress, size, message, file path, length, and for paused rows the unfinished files yt-dlp reported (so Cancel can still clean them up). Pictures are saved as `thumbs/<row key>.jpg`; unused ones are deleted on save. It's saved (temporary file, then swapped in) shortly after any change and on quit. Quit pauses running downloads instead of removing their files (a download that was merging or converting is cleaned up and queued again); at the next start queued rows start by themselves, paused rows wait for Resume.
 
 ## Engine status, About, What's new, tour
 - Engine status: `App.engine_state` is one of `ENGINE_STATES` (colour plus words). At start (not in tests) `check_engine` asks PyPI for the newest yt-dlp in a thread (`appinfo.latest_engine_version`); the answer comes back as an `engine_latest` event. `_render_engine` repaints the footer dot and, if it's open, the About window.
@@ -44,6 +48,9 @@ app.py (window)  ──Popen──▶  app.py --probe URL …     one lookup; wr
 - `run.bat`: once a day, `pip install -U "yt-dlp[default]" deno` (10 s timeout, 1 retry); the day is marked done only if it worked. The window libraries are pinned in `requirements.txt`.
 - About → "Update engine": same packages, refused while downloads run, disabled in the exe. Afterwards a fresh Python reports the installed version (the window process still has the old yt-dlp loaded). Helpers start fresh, so new lookups and downloads use the new version without a restart.
 - `build_exe.bat` updates the engine before bundling and checks the copied `deno.exe` starts.
+
+## Look
+`app.py` "Look & feel": dark neutral surfaces, one amber accent (`ACCENT`) for actions, selection and progress, orange `AMBER` for "needs you", green/red for finished/failed, always with words. Icons are Lucide (ISC licence) PNGs in `assets/icons/`, white, tinted at runtime by `icon()`. Pictures (preview, row thumbnails) get rounded corners and the duration badge in `card_picture`. Menus are Tk menus in the app's colours (`menu()`/`popup()`). The window keeps Windows' own title bar, tinted to match on Windows 11 (`tint_titlebar`). The New download panel shrinks its picture, then its spacing, when the window is short (`_fit_left`); rows narrow their progress column in a narrow window (`Row.fit`).
 
 ## Tests
 - `tests/check_engine.py`: names, options, error wording, `run_job` results with a stand-in yt-dlp, clean-up rules, and the helper process against a local web server (normal download, Cancel during download, Cancel during conversion, run under `pythonw`). `--live` downloads a 19-second public clip from YouTube at two qualities.

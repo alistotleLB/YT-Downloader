@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass, field
 from typing import Callable, Optional
@@ -79,6 +80,12 @@ CODECS = {
 AUDIO_FORMATS = ["mp3", "m4a", "wav"]
 AUDIO_BITRATES = ["320", "256", "192", "128"]
 COOKIE_BROWSERS = ["None", "firefox", "edge", "chrome", "brave"]
+# Subtitle languages offered in the picker: yt-dlp code -> name shown.
+SUB_LANGS = {
+    "en": "English", "ar": "Arabic", "fr": "French", "es": "Spanish", "de": "German", "it": "Italian",
+    "pt": "Portuguese", "tr": "Turkish", "ru": "Russian", "hi": "Hindi", "ja": "Japanese", "ko": "Korean",
+    "zh-Hans": "Chinese",
+}
 
 # --------------------------------------------------------------------------- #
 # URL helpers
@@ -108,6 +115,19 @@ def is_youtube(url: str) -> bool:
     return bool(_YT_HOST_RE.match(url or ""))
 
 
+def is_playlist_link(url: str) -> bool:
+    """A link to a whole playlist (youtube.com/playlist?list=…), not to one video that happens to carry
+    a list= or Mix parameter (watch?v=…&list=…, youtu.be/ID?list=…)."""
+    if not is_youtube(url):
+        return False
+    u = urllib.parse.urlsplit(url if "://" in url else "https://" + url)
+    q = urllib.parse.parse_qs(u.query)
+    if not q.get("list") or q.get("v"):
+        return False
+    path = u.path.rstrip("/").lower()
+    return path in ("/playlist", "/watch", "")
+
+
 # --------------------------------------------------------------------------- #
 # Options / jobs
 # --------------------------------------------------------------------------- #
@@ -129,7 +149,10 @@ class Options:
     audio_bitrate: str = "320"
     playlist: bool = False
     subtitles: bool = False
+    sub_langs: list = field(default_factory=lambda: ["en", "ar"])  # yt-dlp language codes
     cookies: str = "None"
+    title: str = ""  # the user's own file name; empty = the video's title. Ignored for playlists.
+    resumed: bool = False  # continuing a paused download: finished pieces already on disk are expected
 
 
 @dataclass
@@ -189,12 +212,26 @@ def base_opts(logger: Optional[CaptureLogger] = None) -> dict:
     return o
 
 
+_BAD_NAME = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+
+
+def safe_title(text: str, limit: int = 150) -> str:
+    """A title the user typed, made safe as a Windows file name: no path or reserved characters,
+    no trailing dots or spaces, at most `limit` bytes (like %(title).150B)."""
+    t = _BAD_NAME.sub(" ", text or "")
+    t = re.sub(r"\s+", " ", t).strip().rstrip(". ")
+    b = t.encode("utf-8")[:limit]
+    return b.decode("utf-8", "ignore").rstrip(". ")
+
+
 def output_name(opts: Options) -> str:
     """File name template. The resolution and video ID keep two different downloads from sharing a
     name: otherwise yt-dlp sees the file already there, skips the download and we'd report the old file.
     e.g. "My video - 1080p [VRMmBZUNBWw].mp4", "My video [VRMmBZUNBWw].mp3".
     (yt-dlp can't parse brackets "()" inside the &-replacement, hence the dash.)"""
-    name = "%(title).150B"
+    custom = safe_title(opts.title) if opts.title and not opts.playlist else ""
+    # A literal title: '%' is doubled so yt-dlp doesn't read it as a field.
+    name = custom.replace("%", "%%") if custom else "%(title).150B"
     if opts.mode != "audio":
         name += "%(height& - {}p|)s"
     name += " [%(id)s].%(ext)s"
@@ -258,7 +295,7 @@ def build_ydl_opts(opts: Options) -> dict:
     if opts.mode != "audio" and opts.subtitles:
         o["writesubtitles"] = True
         o["writeautomaticsub"] = True
-        o["subtitleslangs"] = ["en", "ar"]
+        o["subtitleslangs"] = [x for x in (opts.sub_langs or []) if x in SUB_LANGS] or ["en"]
         pps.append({"key": "FFmpegSubtitlesConvertor", "format": "srt", "when": "before_dl"})
 
     pps.append({"key": "FFmpegMetadata", "add_chapters": True, "add_metadata": True})
@@ -304,10 +341,10 @@ def fetch_info(url: str, playlist: bool = False, cookies: str = "None") -> dict:
         top = analysis["max_height"]
         if js_missing:
             problem = ("No JavaScript runtime could be started, so YouTube only returned low-quality streams. "
-                       "Open Details for the fix.")
+                       "Open Settings → Versions and engine check for the fix.")
         elif top <= 360 and "youtu" in (info.get("webpage_url") or url):
-            problem = (f"YouTube only offered up to {top}p for this video. If it should have more, try “Sign-in from” "
-                       "your browser, update the engine, or open Details.")
+            problem = (f"YouTube only offered up to {top}p for this video. If it should have more, sign in from "
+                       "your browser (Settings → Sign in to YouTube from) or update the engine.")
     return {
         "title": info.get("title") or "Untitled",
         "uploader": info.get("uploader") or info.get("channel") or (entries[0].get("uploader") if entries else "") or "",
@@ -582,11 +619,11 @@ def friendly_error(exc: BaseException) -> str:
     low = msg.lower()
     age = ("age-restricted", "age restricted", "confirm your age", "inappropriate for some users")
     if "sign in to confirm" in low or "not a bot" in low or any(a in low for a in age):
-        return msg.split("\n")[0] + "  → Pick your browser in “Sign-in from” below the options and try again."
+        return msg.split("\n")[0] + "  → Open Settings (the gear), pick your browser under “Sign in to YouTube from” and try again."
     if "requested format is not available" in low:
         return "That quality/codec isn't available for this video.  → Try “Best available” or the other codec."
     if "private video" in low or "members-only" in low or "join this channel" in low:
-        return msg.split("\n")[0] + "  → Pick your browser in “Sign-in from” below the options and try again."
+        return msg.split("\n")[0] + "  → Open Settings (the gear), pick your browser under “Sign in to YouTube from” and try again."
     if "unsupported url" in low:
         return "That doesn't look like a link yt-dlp can download."
     if "urlopen error" in low or "getaddrinfo" in low or "timed out" in low:
@@ -628,9 +665,12 @@ def run_job(job: Job, emit: Emit) -> None:
         fname = d.get("filename") or ""
         if fname.lower().endswith(SUB_EXTS):
             return  # subtitle files would otherwise count as the "video" stream in the progress bar
-        if info.get("title") and info["title"] != st["title"]:
-            st["title"] = info["title"]
-            emit(title=info["title"])
+        # A playlist's row keeps the playlist's name (not each video's) and shows no single video's length.
+        in_list = job.opts.playlist and (info.get("playlist_title") or info.get("playlist"))
+        name = in_list or info.get("title")
+        if name and name != st["title"]:
+            st["title"] = name
+            emit(title=name, thumb=info.get("thumbnail") or "", duration=0 if in_list else info.get("duration") or 0)
         pi = info.get("playlist_index") or 1
         cnt = info.get("n_entries") or info.get("playlist_count") or 1
         if pi != st["pi"]:
@@ -667,7 +707,8 @@ def run_job(job: Job, emit: Emit) -> None:
                 bits.append(f"ETA {fmt_duration(d['eta']) or '0:00'}")
             if total:
                 bits.append(fmt_size(total))
-            emit(status="downloading", progress=overall, detail=" · ".join(bits))
+            emit(status="downloading", progress=overall, detail=" · ".join(bits), speed=fmt_speed(d.get("speed")),
+                 eta=d.get("eta"), item=[pi, cnt] if cnt > 1 else None)
         elif d["status"] == "finished":
             fn = d.get("filename") or info.get("filepath")
             if fn:
@@ -679,6 +720,8 @@ def run_job(job: Job, emit: Emit) -> None:
         pp = d.get("postprocessor", "")
         info = d.get("info_dict") or {}
         if d["status"] == "started":
+            if st["idx"] < 0:
+                return  # steps that run before the download (e.g. preparing subtitles): the row stays on "Starting"
             label = {
                 "Merger": "Merging video + audio…",
                 "ExtractAudio": "Converting audio…",
@@ -717,11 +760,11 @@ def run_job(job: Job, emit: Emit) -> None:
             parts = ["Done", f"{len(entries) - failed} of {len(entries)} videos"]
             if failed:
                 parts.append(f"{failed} unavailable")
-            if log.already:
+            if log.already and not job.opts.resumed:
                 parts.append(f"{log.already} already in folder")
         else:
             rd = (info.get("requested_downloads") or [info])[0]
-            parts = ["Already in folder" if log.already else "Done",
+            parts = ["Already in folder" if log.already and not job.opts.resumed else "Done",
                      describe_streams(rd.get("requested_formats") or [rd])]
             try:
                 if st["last"] and os.path.isfile(st["last"]):
@@ -731,8 +774,14 @@ def run_job(job: Job, emit: Emit) -> None:
         if job.opts.subtitles and job.opts.mode != "audio" and any(
                 "unable to download video subtitles" in m.lower() for m in log.messages):
             parts.append("subtitles unavailable")
+        size = ""
+        try:
+            if entries is None and st["last"] and os.path.isfile(st["last"]):
+                size = fmt_size(os.path.getsize(st["last"]))
+        except OSError:
+            pass
         emit(status="done", progress=1.0, detail=" · ".join(x for x in parts if x),
-             filepath=st["last"] or job.opts.out_dir, problems=list(log.messages))
+             filepath=st["last"] or job.opts.out_dir, size=size, problems=list(log.messages))
     except DownloadCancelled:
         emit(status="cancelled", detail="Cancelled")
     except DownloadError as e:
@@ -837,6 +886,7 @@ class JobProcess:
         self.files: list[str] = []
         self.stage: Optional[str] = None
         self.stopped = False
+        self.paused = False  # stopped by Pause: keep the unfinished files so Resume can continue them
         self.cleaned = False
         self._lock = threading.Lock()
 
@@ -874,7 +924,12 @@ class JobProcess:
                 os.remove(spec)
             except OSError:
                 pass
-        if self.stopped or (self.job.cancel is not None and self.job.cancel.is_set()):
+        cancelled = self.job.cancel is not None and self.job.cancel.is_set()
+        if final and final.get("status") == "done":
+            emit(**final)  # it finished just before Pause or Cancel arrived: the file is complete
+        elif self.paused and not cancelled:
+            emit(status="paused", detail="Paused")
+        elif self.stopped or cancelled:
             self.cleanup()
             emit(status="cancelled", detail="Cancelled")
         elif final:
@@ -883,10 +938,12 @@ class JobProcess:
             code = self.proc.returncode if self.proc else "?"
             emit(status="error", detail=f"The download stopped unexpectedly (code {code}). Press Retry.")
 
-    def stop(self) -> None:
-        """Stop the download, including a merge or conversion in progress."""
+    def stop(self, pause: bool = False) -> None:
+        """Stop the download, including a merge or conversion in progress. pause=True keeps its
+        unfinished files (yt-dlp continues them when the same job runs again)."""
         with self._lock:
             self.stopped = True
+            self.paused = pause
             proc = self.proc
         if proc is not None:
             kill_tree(proc)

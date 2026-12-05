@@ -55,6 +55,13 @@ def names():
     assert file_name(pl) == "Same title - 1080p [abc123].mp4", "a single video with Whole playlist ticked"
     long = file_name(pl, playlist_title="L" * 200, playlist_index=1)
     assert len(long.split(os.sep)[0]) == 80, long
+    # Your own title (the Title box): still keeps the height and the video ID, never makes a folder.
+    own = Options(out_dir="X:/out", title='My cut: "take 2" 100% / final.')
+    assert file_name(own) == "My cut take 2 100% final - 1080p [abc123].mp4", file_name(own)
+    assert file_name(Options(out_dir="X:/out", mode="audio", title="Song"), ext="mp3") == "Song [abc123].mp3"
+    p = file_name(Options(out_dir="X:/out", playlist=True, title="Ignored"), playlist_title="L", playlist_index=1)
+    assert p == os.path.join("L", "001 - Same title - 1080p [abc123].mp4"), p
+    assert engine.safe_title("  ..  ") == "" and len(engine.safe_title("é" * 200).encode()) <= 150
 
 
 @check
@@ -67,6 +74,10 @@ def options():
     assert o["format_sort"] == ["vcodec:h264", "res:1080", "acodec:aac"], o["format_sort"]
     o = engine.build_ydl_opts(Options(out_dir="X:/out", format_id="313+251", height=2160, family="VP9"))
     assert o["format_sort"] == ["res:2160"]
+    o = engine.build_ydl_opts(Options(out_dir="X:/out", subtitles=True, sub_langs=["fr", "de", "xx"]))
+    assert o["subtitleslangs"] == ["fr", "de"], o["subtitleslangs"]
+    o = engine.build_ydl_opts(Options(out_dir="X:/out", subtitles=True, sub_langs=[]))
+    assert o["subtitleslangs"] == ["en"]
 
 
 @check
@@ -76,13 +87,25 @@ def table():
 
 
 @check
+def playlist_links():
+    # Playlists are switched off for now: only a link to a whole playlist is turned away.
+    for u in ("https://www.youtube.com/playlist?list=PL1", "https://m.youtube.com/playlist?list=PL1",
+              "https://www.youtube.com/watch?list=PL1"):
+        assert engine.is_playlist_link(u), u
+    for u in ("https://www.youtube.com/watch?v=abc&list=RDabc", "https://youtu.be/abc?list=PL1",
+              "https://www.youtube.com/watch?v=abc", "https://www.youtube.com/shorts/abc", "https://example.com/playlist?list=1"):
+        assert not engine.is_playlist_link(u), u
+
+
+@check
 def errors():
+    hint = "Sign in to YouTube from"  # the Settings menu entry the message points to
     region = engine.friendly_error(Exception("ERROR: This content is restricted in your country (message)"))
-    assert "Sign-in" not in region, region
+    assert hint not in region, region
     age = engine.friendly_error(Exception("ERROR: [youtube] x: Sign in to confirm your age. This video may be..."))
-    assert "Sign-in" in age
+    assert hint in age
     age2 = engine.friendly_error(Exception("ERROR: This video is age-restricted"))
-    assert "Sign-in" in age2
+    assert hint in age2
 
 
 # --------------------------------------------------------------------------- #
@@ -269,6 +292,27 @@ def local_server():
         def translate_path(self, path):
             return super().translate_path(path.replace("/slow/", "/"))
 
+        def do_GET(self):  # with "Range: bytes=N-", so a paused download can continue (Resume)
+            rng = self.headers.get("Range", "")
+            if not rng.startswith("bytes="):
+                return super().do_GET()
+            start = int(rng[6:].split("-")[0] or 0)
+            _SERVER.setdefault("ranges", []).append(start)
+            path = self.translate_path(self.path)
+            size = os.path.getsize(path)
+            self.send_response(206)
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Content-Range", f"bytes {start}-{size - 1}/{size}")
+            self.send_header("Content-Length", str(size - start))
+            self.send_header("Accept-Ranges", "bytes")
+            self.end_headers()
+            with open(path, "rb") as f:
+                f.seek(start)
+                try:
+                    self.copyfile(f, self.wfile)
+                except OSError:
+                    pass
+
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
     srv.handle_error = lambda *a: None  # a client killed on purpose (Cancel tests) is expected
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -284,7 +328,7 @@ def ffmpeg_count() -> int:
     return out.count("ffmpeg")
 
 
-def run_helper(url, opts, stop_when=None, pythonw=False):
+def run_helper(url, opts, stop_when=None, pythonw=False, pause=False):
     """Run one JobProcess; stop_when(event, proc) -> True stops it. Returns (events, JobProcess)."""
     events: list[dict] = []
     job = Job(1, url, opts, cancel=threading.Event())
@@ -297,7 +341,7 @@ def run_helper(url, opts, stop_when=None, pythonw=False):
     def emit(**k):
         events.append(k)
         if stop_when and stop_when(k, proc):
-            threading.Thread(target=proc.stop, daemon=True).start()
+            threading.Thread(target=lambda: proc.stop(pause=pause), daemon=True).start()
     try:
         t = threading.Thread(target=proc.run, args=(emit,))
         t.start()
@@ -328,6 +372,24 @@ def helper_cancel_download():
                           stop_when=lambda e, p: e.get("status") == "downloading")
     assert ev[-1]["status"] == "cancelled", ev[-1]
     assert os.listdir(out) == [], f"unfinished files left: {os.listdir(out)}"
+
+
+@check
+def helper_pause_resume():
+    """Pause keeps the unfinished file; Resume asks the server for the rest and finishes as Done."""
+    s = local_server()
+    out = tempfile.mkdtemp(dir=TMP)
+    ev, proc = run_helper(s["url"] + "/slow/long.mp4", Options(out_dir=out), pause=True,
+                          stop_when=lambda e, p: e.get("status") == "downloading" and e.get("progress", 0) > 0.05)
+    assert ev[-1]["status"] == "paused", ev[-1]
+    left = os.listdir(out)
+    assert any(f.endswith(".part") for f in left), f"Pause should keep the .part file: {left}"
+    s.pop("ranges", None)
+    ev, proc = run_helper(s["url"] + "/long.mp4", Options(out_dir=out, resumed=True))
+    assert ev[-1]["status"] == "done" and ev[-1]["detail"].startswith("Done"), ev[-1]
+    assert s.get("ranges") and s["ranges"][0] > 0, f"Resume started from the beginning: {s.get('ranges')}"
+    files = os.listdir(out)
+    assert len(files) == 1 and files[0].endswith(".mp4"), files
 
 
 @check

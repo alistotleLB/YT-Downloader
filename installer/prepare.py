@@ -15,7 +15,7 @@ import sys
 from PIL import Image, ImageDraw, ImageFont
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BG, CARD, BORDER, ACCENT, TEXT, MUTED = "#0E1016", "#161A24", "#262C3C", "#5B8CFF", "#E8EBF4", "#8A93A8"
+BG, CARD, BORDER, ACCENT, TEXT, MUTED = "#141619", "#1C1F21", "#2B2E31", "#FFB020", "#F2F3F5", "#8E939B"
 FONTS = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
 
 

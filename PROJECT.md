@@ -1,9 +1,9 @@
 # YT Downloader: where things stand
 
-**Version 1.6.0** (2026-12-04). Public repo github.com/alistotleLB/YT-Downloader.
+**Version 1.6.0** released (2026-12-04). **1.7.0** (the redesign) is on branch `claude/project-thread-rcmw1e`, not released. Public repo github.com/alistotleLB/YT-Downloader.
 
 ## Design direction
-Inherited dark tool look (from `app.py` tokens): near-black navy surfaces (#0E1016 / #161A24 / #1C2130, borders #262C3C), one blue accent #5B8CFF for actions and selection, green / amber / red only for status; Segoe UI; rounded 10–16 px cards; one column in task order (link → preview → options → Download → queue); signature element: the preview card with the video's real version list.
+From 1.7.0, Ali's own mockup (2026-12-05: "I want to uplift the app's UI .. here is what I want you to work on: Remain as faithful to the design as possible." Then "Ok, execute B" = build everything the mockup shows). Dark neutral (#141619 window, #1C1F21 panel, fields #17191B with #3E4144 borders), one amber accent #FFB020 (dark text on it) for actions, selection and progress; orange #FF8F4F means "needs you", green/red finished/failed, always with words. Segoe UI. Lucide line icons (ISC, `assets/icons/`). Layout: "New download" panel on the left (link + Paste, picture with duration, Title, Video/Audio, Resolution/Format, Subtitles, Destination, Add to queue); "Downloads" on the right with All/Active/Queued/Finished tabs and rows (picture, title, format line, progress with speed and time left, one action button, ⋯ menu). The window keeps Windows' own title bar (tinted on Windows 11); the gear sits at the top right of Downloads. Earlier navy/blue direction C (1.5.0) is replaced.
 
 ## Done
 - Technical audit (2026-12-04, second opinion from Codex Astra). Every finding is fixed:
@@ -25,6 +25,18 @@ Inherited dark tool look (from `app.py` tokens): near-black navy surfaces (#0E10
 - Installed copies keep settings and log in `%APPDATA%\YT Downloader`.
 - Self-update for installed copies: downloads the new installer in the background, About shows progress, "Restart to update" and "See what's new" (from the release notes). The portable zip says it doesn't update itself.
 - `tests\check_installer.py`: install, open, update while open, remove, all on the hidden desktop.
+
+## 1.7.0: the mockup redesign (2026-12-05, branch, not released)
+- New look as above; new amber app icon (same arrow shape); installer pictures recoloured.
+- New features from the mockup: tabs with counts, row pictures and durations, Pause/Resume (keeps the `.part` files, continues from them), two downloads at once, editable title (becomes the file name, still with height and ID), subtitle language picker (13 languages, saved as `sub_langs`).
+- After Ali's Windows tests (2026-12-05): menus drawn by the app (not Tk/Windows menus) and opened at their button; "Open in YouTube" in ⋯; rows stay on "Starting…" until bytes arrive; paused rows warn "Paused downloads might not resume properly after an hour"; the list is remembered across restarts (`queue.json`, quit pauses running downloads instead of deleting their files).
+- Moved: "Sign-in from", "Engine check" (Versions and engine check), "Open folder", About and the tour now sit in the gear menu; "Whole playlist" appears only for playlist links; Download is "Add to queue".
+- Checked in the cloud (Linux, not Windows): engine checks 18 pass (the 3 that need Windows can't run there), new `helper_pause_resume` passes, visual.py's 34 screens render with no errors; a two-at-once / pause / resume / cancel run against a local server worked. Not yet run on Ali's PC: `tests\visual.py`, `--exe`, `check_installer.py`, a real YouTube download.
+- App froze on start after Ali quit during a playlist download (2026-12-05): rows re-laid themselves out in a loop while the saved list was restored. Fixed (row width cached, no layout call inside `<Configure>`); an unreadable `queue.json` is now moved aside to `queue.json.bad`. Not yet confirmed on Ali's PC.
+- Playlist audit (2026-12-05): fixed playlist rows showing the first video's title, `playlist?list=` links saved without a folder, and the same link added twice.
+- "let's disable the playlist download feature for now. If someone plastes a link to a playlist, a small warning appears: Downloading playlists is not supported yet." - Ali, 2026-12-05. Done with `PLAYLISTS = False` in `app.py` (the playlist code stays; set True to bring it back). A video link carrying list= or a Mix downloads just that video. A future playlist picker (select, ranges, size warning, grouped rows) was discussed, not built.
+
+- Menus drew slowly on Windows (Ali, 2026-12-05): each menu is now one canvas with a prepared background picture, painted in one go instead of a stack of customtkinter buttons. Not yet confirmed on Ali's PC.
 
 ## Not done yet
 - The exe isn't code-signed (SmartScreen warning on first start, explained in the README).
