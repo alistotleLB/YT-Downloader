@@ -5,7 +5,7 @@ What changed for you in each version. Newest first.
 ## 1.7.0 (2026-12-05)
 - **New look:** a dark window with amber highlights. New download on the left; every download on the right with its picture, progress, speed and time left.
 - **Two downloads at once:** the others wait their turn. Tabs show what's active, queued and finished.
-- **Pause and resume:** pause a download and carry on later from where it stopped.
+- **Pause, resume, and a list that stays:** pause a download and carry on later from where it stopped. Closing the app keeps your list; running downloads are paused and waiting ones start again next time.
 - **Name your file:** change the title before you add a video, and the file gets that name.
 - **Pick subtitle languages:** English, Arabic, French and ten more, saved as .srt files next to the video.
 

@@ -21,7 +21,7 @@ app.py (window)  ──Popen──▶  app.py --probe URL …     one lookup; wr
    - at the end, captured errors decide the result: Error for a single video, "N of M videos · K unavailable" for playlists, "Already in folder" when yt-dlp found the file already there, "subtitles unavailable" when only subtitles failed.
 4. Cancel: queued jobs are just marked; the running one is stopped by `JobProcess.stop()` (kills the tree), then `cleanup_partials` removes `.part`, `.ytdl`, `.part-Frag*`, `.temp.*`, single-stream `.fNNN.ext` files and, for a stopped audio conversion, the half-written audio file and its source.
 5. Pause: `JobProcess.stop(pause=True)` kills the tree like Cancel but skips the clean-up and reports `paused`; the stopped JobProcess waits in `App.paused` (its file list is what Cancel or Quit later cleans up). Resume queues a new `Job` with the same options plus `resumed=True` in the same row; yt-dlp continues the `.part` files, and `resumed` stops finished pieces being reported as "Already in folder". Pause is offered only while bytes are downloading, never during a merge or conversion.
-6. Quit with downloads running or paused asks first (`ConfirmDialog`), then stops and cleans the running job the same way.
+6. Quit with downloads running asks first (they will be paused, see "The remembered list"); the old behaviour below applies to Cancel (`ConfirmDialog`), then stops and cleans the running job the same way.
 
 ## File names
 `Title - 1080p [videoID].ext` for video (Title is the user's own when they changed it; it still gets the height and ID), `Title [videoID].ext` for audio, inside `Playlist title/007 - …` for playlists (folder name max 80 bytes). The ID and height stop two downloads from sharing a name. The playlist folder must be its own path part: a `/` produced inside a field is turned into a look-alike `⧸`.
@@ -31,6 +31,9 @@ The Resolution menu lists `res_key`s (`2160p`, `1080p60`, `2160p HDR`) of the vi
 
 ## Settings
 `settings.json` next to the app, written to a temp file and swapped in (`os.replace`). It has `"version": 1`; every value is checked against the menus when loaded, so damaged or older files fall back to defaults. 1.5.0 added `tour_seen` and `last_version_seen` (older builds ignore them; `_persist` keeps them); 1.7.0 added `sub_langs`.
+
+## The remembered list
+`queue.json` next to `settings.json` (same folder rules) holds the Downloads list, oldest first, at most `QUEUE_MAX` rows: URL, options, title, status, progress, size, message, file path, length, and for paused rows the unfinished files yt-dlp reported (so Cancel can still clean them up). Pictures are saved as `thumbs/<row key>.jpg`; unused ones are deleted on save. It's saved (temporary file, then swapped in) shortly after any change and on quit. Quit pauses running downloads instead of removing their files (a download that was merging or converting is cleaned up and queued again); at the next start queued rows start by themselves, paused rows wait for Resume.
 
 ## Engine status, About, What's new, tour
 - Engine status: `App.engine_state` is one of `ENGINE_STATES` (colour plus words). At start (not in tests) `check_engine` asks PyPI for the newest yt-dlp in a thread (`appinfo.latest_engine_version`); the answer comes back as an `engine_latest` event. `_render_engine` repaints the footer dot and, if it's open, the About window.

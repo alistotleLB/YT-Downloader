@@ -6,6 +6,7 @@ GITHUB_REPO = "alistotleLB/YT-Downloader"
 GITHUB_URL = f"https://github.com/{GITHUB_REPO}"
 
 import dataclasses
+import uuid
 import json
 import os
 import queue
@@ -127,6 +128,9 @@ def _data_dir() -> str:
 
 DATA_DIR = _data_dir()
 SETTINGS_PATH = os.path.join(DATA_DIR, "settings.json")
+QUEUE_PATH = os.path.join(DATA_DIR, "queue.json")  # the Downloads list, so it survives a restart
+THUMB_DIR = os.path.join(DATA_DIR, "thumbs")  # the list's pictures (small JPEGs)
+QUEUE_MAX = 300  # rows kept between starts (newest)
 ICON_PATH = os.path.join(getattr(sys, "_MEIPASS", APP_DIR), "assets", "icon.ico")
 
 
@@ -278,10 +282,11 @@ class PopupMenu(tk.Toplevel):
 
     def __init__(self, owner, items, under, align="left", width=None):
         super().__init__(owner)
+        self.withdraw()  # built and placed out of sight, then shown where it belongs
         PopupMenu.current = self
         self.owner = owner
         self.overrideredirect(True)
-        self.transient(owner.winfo_toplevel())
+        self.under = under
         key = "#010203"  # painted see-through on Windows, so the panel's rounded corners show
         self.configure(bg=key if sys.platform == "win32" else CARD2)
         if sys.platform == "win32":
@@ -301,9 +306,20 @@ class PopupMenu(tk.Toplevel):
         self.bind("<Return>", lambda e: self._enter())
         self._hot = -1
         self.update_idletasks()
-        self._place(under, align)
+        self._pos = self._place(under, align)
+        self.deiconify()
+        # Windows can put a borderless window at the screen's corner when it first appears: place it again
+        # once it is on screen.
+        self.after(0, self._replace)
+        self.after(30, self._replace)
         self.lift()
         self.focus_set()
+
+    def _replace(self):
+        try:
+            self.geometry(self._pos)
+        except tk.TclError:
+            pass
 
     def _build(self, panel, width):
         tick, blank = icon("check", 18, ACCENT), self._blank()
@@ -381,7 +397,9 @@ class PopupMenu(tk.Toplevel):
         if y + h > sh - 8:  # no room below: open upwards
             y = under.winfo_rooty() - h - 4
         x = max(8, min(x, sw - w - 8))
-        self.geometry(f"+{x}+{max(8, y)}")
+        pos = f"{w}x{h}+{x}+{max(8, y)}"
+        self.geometry(pos)
+        return pos
 
     def _move(self, step):
         if not self.rows:
@@ -591,6 +609,8 @@ class Row(ctk.CTkFrame):
         self.thumb_img, self.duration, self.size = thumb, duration, size
         self.thumb_url_seen = thumb is not None
         self.thumb_size = self.THUMB
+        self.key = uuid.uuid4().hex  # names its saved picture
+        self.order = 0
         self.grid_columnconfigure(1, weight=1)
 
         self.pic = ctk.CTkLabel(self, text="", width=self.THUMB[0], height=self.THUMB[1])
@@ -1246,6 +1266,8 @@ class App(ctk.CTk):
             self.check_engine()
         self._first_run()
 
+        self._restored = False
+        self._restore_queue()
         for _ in range(PARALLEL):  # two downloads at once; the rest wait their turn
             threading.Thread(target=self._worker, daemon=True).start()
         self.after(100, self._poll)
@@ -1658,7 +1680,8 @@ class App(ctk.CTk):
         self._refresh_tabs()
 
     def _refresh_tabs(self):
-        """Counts on the tabs, and only the rows the chosen tab is about."""
+        """Counts on the tabs, and only the rows the chosen tab is about. Also saves the list soon."""
+        self._queue_changed()
         counts = {n: sum(1 for r in self.rows.values() if s is None or r.status in s) for n, s in TABS.items()}
         for n, b in self.tab_btns.items():
             b.configure(text=f"{n} {counts[n]}" if counts[n] else n)
@@ -1749,38 +1772,37 @@ class App(ctk.CTk):
         if dlg is not None and dlg.winfo_exists():
             dlg.lift()
             return
-        busy, paused = self._busy_rows(), len(self._paused_rows())
-        if busy or paused:
-            running = sum(1 for r in busy if r.status != "queued")
-            waiting = len(busy) - running
-            parts = []
-            if running:
-                parts.append(f"{running} download{'s are' if running > 1 else ' is'} still running")
-            if waiting:
-                parts.append(f"{waiting} {'are' if waiting > 1 else 'is'} waiting" if parts else
-                             f"{waiting} download{'s are' if waiting > 1 else ' is'} waiting")
-            if paused:
-                parts.append(f"{paused} {'are' if paused > 1 else 'is'} paused" if parts else
-                             f"{paused} download{'s are' if paused > 1 else ' is'} paused")
-            body = (", ".join(parts[:-1]) + " and " + parts[-1] if len(parts) > 1 else parts[0]) + \
-                ". If you quit now, they stop and their unfinished files are removed."
+        running = sum(1 for r in self._busy_rows() if r.status != "queued")
+        if running:
+            body = (f"{running} download{'s are' if running > 1 else ' is'} still running. If you quit now, "
+                    f"{'they are' if running > 1 else 'it is'} paused, and you can resume when you open "
+                    "YT Downloader again. Your list and the downloads waiting in it are kept.")
             self._quit_dialog = ConfirmDialog(self, "Quit while downloading?", body, "Keep downloading",
-                                              "Quit anyway", on_confirm=self._quit_now)
+                                              "Quit", on_confirm=self._quit_now)
             return
         self._quit_now()
 
     def _quit_now(self):
+        """Running downloads are paused (their unfinished files kept for next time); one that was merging
+        or converting is stopped, cleaned up and waits in the queue to start again. Then the list is saved."""
         self._closing = True
-        for r in self.rows.values():
-            r.job.cancel.set()
-        for proc in list(self.active.values()):
-            proc.stop()  # stops ffmpeg too
-            removed = proc.cleanup()
-            LOG.info("quit during job: stopped, removed %d unfinished file(s)", len(removed))
-        for proc in list(self.paused.values()):
-            removed = proc.cleanup()
-            LOG.info("quit with a paused job: removed %d unfinished file(s)", len(removed))
+        for jid, proc in list(self.active.items()):
+            row = self.rows.get(jid)
+            if row is not None and row.status == "processing":
+                proc.stop()
+                removed = proc.cleanup()
+                row.status = "queued"
+                LOG.info("quit while job #%d was finishing: stopped, removed %d file(s), queued again", jid,
+                         len(removed))
+            else:
+                proc.cleaned = True  # the worker thread must not remove its files while we quit
+                proc.stop(pause=True)
+                self.paused[jid] = proc
+                if row is not None:
+                    row.status = "queued" if row.status == "fetching" else "paused"
+                LOG.info("quit during job #%d: paused, unfinished files kept", jid)
         self._kill_probes()
+        self._save_queue()
         self._persist()
         self.destroy()
         os._exit(0)  # the worker threads are stopped; don't wait for them
@@ -2102,17 +2124,22 @@ class App(ctk.CTk):
         self._reset_preview()
         self._set_state("Added to the queue ✓", GREEN)
 
-    def _enqueue(self, job: Job, thumb=None, duration=None, size=""):
+    def _enqueue(self, job: Job, thumb=None, duration=None, size="", start=True, key=None):
         self.next_id = max(self.next_id, job.id) + 1
         self.empty.grid_remove()
-        self.list.grid()  # hidden during the tour while empty
+        if self._tour_step is None:
+            self.list.grid()  # hidden during the tour while empty
         row = Row(self.list, job, self._cancel_row, self._retry_row, on_pause=self._pause_row,
                   on_remove=self._remove_row, thumb=thumb, duration=duration, size=size)
-        row.grid(row=self._next_grid_row(), column=0, sticky="ew", padx=(0, 8))
+        if key and all(c in "0123456789abcdef" for c in key):
+            row.key = key
+        row.order = self._next_grid_row()
+        row.grid(row=row.order, column=0, sticky="ew", padx=(0, 8))
         self.rows[job.id] = row
         row.fit(self.list.winfo_width())
         self._refresh_tabs()
-        self.jobq.put(job)
+        if start:
+            self.jobq.put(job)
         return row
 
     def _next_grid_row(self) -> int:
@@ -2174,6 +2201,100 @@ class App(ctk.CTk):
     def _clear_finished(self):
         for jid in [i for i, r in self.rows.items() if r.status in ("done", "error", "cancelled")]:
             self.rows.pop(jid).destroy()
+        self._refresh_tabs()
+
+    # ------------------------------------------------ remembered list --- #
+    def _queue_changed(self):
+        if getattr(self, "_queue_save", None) is None and not self._closing and getattr(self, "_restored", False):
+            self._queue_save = self.after(800, self._save_queue)
+
+    def _save_queue(self):
+        """Write the Downloads list to queue.json (temporary file, then swapped in), oldest first."""
+        self._queue_save = None
+        rows = sorted(self.rows.values(), key=lambda r: -r.order)[-QUEUE_MAX:]
+        keep, out = set(), []
+        for r in rows:
+            status = r.status
+            if status in ("fetching", "downloading", "processing"):
+                status = "queued"  # only while quitting can a running one get here; _quit_now sets the rest
+            proc = self.paused.get(r.job.id)
+            entry = {"key": r.key, "url": r.job.url, "title": r.job.title, "opts": dataclasses.asdict(r.job.opts),
+                     "status": status, "progress": round(r.bar.get(), 4), "size": r.size, "detail": r.detail_text,
+                     "filepath": r.filepath, "duration": r.duration,
+                     "files": list(proc.files) if (status == "paused" and proc) else [],
+                     "stage": proc.stage if (status == "paused" and proc) else None}
+            if r.thumb_img is not None:
+                name = r.key + ".jpg"
+                path = os.path.join(THUMB_DIR, name)
+                if not os.path.exists(path):
+                    try:
+                        os.makedirs(THUMB_DIR, exist_ok=True)
+                        r.thumb_img.convert("RGB").save(path, "JPEG", quality=85)
+                    except OSError:
+                        name = None
+                if name:
+                    entry["thumb"] = name
+                    keep.add(name)
+            out.append(entry)
+        tmp = QUEUE_PATH + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"version": 1, "rows": out}, f, indent=1)
+            os.replace(tmp, QUEUE_PATH)
+        except Exception:  # noqa: BLE001
+            LOG.warning("download list could not be saved:\n%s", traceback.format_exc())
+        try:  # pictures of rows no longer in the list
+            for name in os.listdir(THUMB_DIR):
+                if name.endswith(".jpg") and name not in keep:
+                    os.remove(os.path.join(THUMB_DIR, name))
+        except OSError:
+            pass
+
+    def _restore_queue(self):
+        """Bring back the list from the last time: finished, failed and paused rows as they were, waiting
+        ones back in the queue (they start by themselves)."""
+        try:
+            with open(QUEUE_PATH, encoding="utf-8") as f:
+                data = json.load(f)
+            entries = data.get("rows") or []
+        except FileNotFoundError:
+            entries = []
+        except Exception:  # noqa: BLE001 - a damaged file: start with an empty list
+            LOG.warning("download list could not be read:\n%s", traceback.format_exc())
+            entries = []
+        fields = set(Options.__dataclass_fields__)
+        for e in entries[-QUEUE_MAX:]:
+            try:
+                opts = Options(**{k: v for k, v in (e.get("opts") or {}).items() if k in fields})
+                if not e.get("url"):
+                    continue
+                status = e.get("status") if e.get("status") in ("queued", "paused", "done", "error",
+                                                                "cancelled") else "queued"
+                img = None
+                if e.get("thumb"):
+                    try:
+                        img = Image.open(os.path.join(THUMB_DIR, os.path.basename(e["thumb"])))
+                        img.load()
+                    except Exception:  # noqa: BLE001 - picture gone: the row shows a dark box
+                        img = None
+                job = Job(self.next_id, e["url"], opts, title=e.get("title") or "", cancel=threading.Event())
+                row = self._enqueue(job, thumb=img, duration=e.get("duration"), size=e.get("size") or "",
+                                    start=status == "queued", key=e.get("key"))
+                if status == "queued":
+                    continue
+                row.update_state(status=status, detail=e.get("detail") or "", filepath=e.get("filepath"),
+                                 progress=float(e.get("progress") or 0))
+                if status == "paused":
+                    proc = engine.JobProcess(job)
+                    proc.files = [f for f in e.get("files") or [] if isinstance(f, str)]
+                    proc.stage = e.get("stage")
+                    proc.paused = True
+                    self.paused[job.id] = proc
+            except Exception:  # noqa: BLE001 - one bad entry never loses the rest
+                LOG.warning("a saved download could not be restored:\n%s", traceback.format_exc())
+        self._restored = True
+        if entries:
+            LOG.info("restored %d download(s) from the last time", len(entries))
         self._refresh_tabs()
 
     def _row_picture(self, jid, url):
@@ -2254,6 +2375,7 @@ class App(ctk.CTk):
                     row = self.rows.get(jid)
                     if row is not None and row.winfo_exists():
                         row.set_picture(img)
+                        self._queue_changed()
                 elif kind == "info":
                     _, token, url, info, img = ev
                     if token == self.fetch_token:

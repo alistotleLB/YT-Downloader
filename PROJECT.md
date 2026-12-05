@@ -29,6 +29,7 @@ From 1.7.0, Ali's own mockup (2026-12-05: "I want to uplift the app's UI .. here
 ## 1.7.0: the mockup redesign (2026-12-05, branch, not released)
 - New look as above; new amber app icon (same arrow shape); installer pictures recoloured.
 - New features from the mockup: tabs with counts, row pictures and durations, Pause/Resume (keeps the `.part` files, continues from them), two downloads at once, editable title (becomes the file name, still with height and ID), subtitle language picker (13 languages, saved as `sub_langs`).
+- After Ali's Windows tests (2026-12-05): menus drawn by the app (not Tk/Windows menus) and opened at their button; "Open in YouTube" in ⋯; rows stay on "Starting…" until bytes arrive; paused rows warn "Paused downloads might not resume properly after an hour"; the list is remembered across restarts (`queue.json`, quit pauses running downloads instead of deleting their files).
 - Moved: "Sign-in from", "Engine check" (Versions and engine check), "Open folder", About and the tour now sit in the gear menu; "Whole playlist" appears only for playlist links; Download is "Add to queue".
 - Checked in the cloud (Linux, not Windows): engine checks 18 pass (the 3 that need Windows can't run there), new `helper_pause_resume` passes, visual.py's 34 screens render with no errors; a two-at-once / pause / resume / cancel run against a local server worked. Not yet run on Ali's PC: `tests\visual.py`, `--exe`, `check_installer.py`, a real YouTube download.
 

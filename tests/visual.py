@@ -280,6 +280,14 @@ def inside(argv) -> int:
             settle(0.3)
             m = app.PopupMenu.current
             assert m is not None and m.winfo_exists(), f"{name}: no menu opened"
+            # It opens at the control that opened it (not in a corner of the screen).
+            u_ = m.under
+            near_y = min(abs(m.winfo_rooty() - (u_.winfo_rooty() + u_.winfo_height())),
+                         abs(m.winfo_rooty() + m.winfo_height() - u_.winfo_rooty()))
+            near_x = min(abs(m.winfo_rootx() - u_.winfo_rootx()),
+                         abs(m.winfo_rootx() + m.winfo_width() - (u_.winfo_rootx() + u_.winfo_width())))
+            assert near_y < 20 and near_x < 20, (name, m.winfo_rootx(), m.winfo_rooty(), u_.winfo_rootx(),
+                                                 u_.winfo_rooty())
             if num == "32":
                 labels = [b.cget("text") for b, _ in m.rows]
                 assert "Open in YouTube" in labels and "Resume" in labels, labels
