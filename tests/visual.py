@@ -145,7 +145,7 @@ def inside(argv) -> int:
     a = app.App()
     a.unbind("<FocusIn>")  # don't pick up whatever link is on the real clipboard
     a.report_callback_exception = lambda *e: errors.append("".join(traceback.format_exception(*e)))
-    a.geometry("940x800+20+20")
+    a.geometry("1320x840+20+20")
     out_dir = os.path.join(os.environ.get("YTDL_TEST_DATA_DIR") or tempfile.gettempdir(), "downloads")
 
     def settle(sec=0.4):
@@ -154,22 +154,30 @@ def inside(argv) -> int:
             a.update()
             time.sleep(0.02)
 
-    def row(title, **state):
-        job = Job(a.next_id, "https://www.youtube.com/watch?v=dQw4w9WgXcQ", Options(out_dir=out_dir),
-                  title=title, cancel=threading.Event())
+    def picture(sky, ground, sun):
+        im = Image.new("RGB", (640, 360), sky)
+        d = ImageDraw.Draw(im)
+        d.rectangle((0, 230, 640, 360), fill=ground)
+        d.ellipse((sun, 50, sun + 100, 150), fill="#e8c35a")
+        return im
+
+    def row(title, pic=None, duration=None, size="", opts=None, **state):
+        opts = opts or Options(out_dir=out_dir, format_id="137+140", merge="mp4", height=1080, family="H.264")
+        job = Job(a.next_id, "https://www.youtube.com/watch?v=dQw4w9WgXcQ", opts, title=title,
+                  cancel=threading.Event())
         a.next_id += 1
         a.empty.grid_remove()
-        r = app.Row(a.list, job, a._cancel_row, a._retry_row)
-        r.grid(row=a._next_grid_row(), column=0, sticky="ew", padx=6, pady=(0, 8))
+        r = app.Row(a.list, job, a._cancel_row, a._retry_row, on_pause=a._pause_row, on_remove=a._remove_row,
+                    thumb=pic, duration=duration, size=size)
+        r.grid(row=a._next_grid_row(), column=0, sticky="ew", padx=(0, 8))
         a.rows[job.id] = r
+        r.fit(a.list.winfo_width())
         r.update_state(**state)
+        a._refresh_tabs()
         return r
 
     def preview():
-        im = Image.new("RGB", (640, 360), "#1d3b2a")
-        d = ImageDraw.Draw(im)
-        d.rectangle((0, 250, 640, 360), fill="#2f5d3a")
-        d.ellipse((440, 40, 540, 140), fill="#e8c35a")
+        im = picture("#1d3b2a", "#2f5d3a", 440)
         info = {"title": "Night exterior lighting: three setups compared", "uploader": "Grip & Gaffer Notes",
                 "duration": 1124, "is_playlist": False, "count": 1, "problem": None, "warnings": [],
                 "table": "", "analysis": {
@@ -185,20 +193,26 @@ def inside(argv) -> int:
         a._show_info(url, info, im)
 
     def fill_queue():
-        row("Night exterior lighting: three setups compared", status="downloading", progress=0.42,
-            detail="1080p H.264 · video · 42% · 6.8 MB/s · ETA 0:21 · 201.3 MB")
-        row("Interview tips for documentary producers", status="done", progress=1.0,
-            detail="Done · 1080p H.264 · 153.1 MB", filepath=out_dir)
-        row("Location sound basics (full course)", status="done", progress=1.0,
+        row("Night exterior lighting: three setups compared", picture("#1d3b2a", "#2f5d3a", 440), 1124,
+            "~201.3 MB", status="downloading", progress=0.42, speed="6.8 MB/s", eta=21)
+        row("Interview tips for documentary producers", picture("#3a2f4d", "#6b4f3a", 120), 845, status="done",
+            progress=1.0, detail="Done · 1080p H.264 · 153.1 MB", size="153.1 MB", filepath=out_dir)
+        row("Location sound basics (full course)", picture("#20364d", "#455a64", 300), None,
+            opts=Options(out_dir=out_dir, playlist=True), status="done", progress=1.0,
             detail="Done · 48 of 50 videos · 2 unavailable", filepath=out_dir)
-        row("Colour grading a music video from start to finish", status="done", progress=1.0,
-            detail="Already in folder · 2160p VP9 · 1.4 GB", filepath=out_dir)
+        row("Colour grading a music video from start to finish", picture("#4d2020", "#a65d3a", 500), 2710,
+            opts=Options(out_dir=out_dir, format_id="313+251", height=2160, family="VP9"), status="done",
+            progress=1.0, detail="Already in folder · 2160p VP9 · 1.4 GB", size="1.4 GB", filepath=out_dir)
         row("Members-only behind the scenes", status="error",
-            detail="Join this channel to get access to members-only content  → Pick your browser in "
-                   "“Sign-in from” below the options and try again.")
+            detail="Join this channel to get access to members-only content  → Open Settings (the gear), pick your "
+                   "browser under “Sign in to YouTube from” and try again.")
         row("A very long title that keeps going to check how the queue row copes when a channel writes "
             "an entire sentence as the name of its video", status="cancelled", detail="Cancelled")
-        row("Drone shots: settings for golden hour", status="queued", detail="Waiting in queue…")
+        row("Drone shots: settings for golden hour", picture("#d98a4a", "#5a3a44", 260), 412, "~96.0 MB",
+            status="queued", detail="Waiting in queue…")
+        row("Rain sounds for editing (field recording)", picture("#2a3d4d", "#1d2a33", 80), 3600,
+            opts=Options(out_dir=out_dir, mode="audio", audio_format="mp3"), status="downloading", progress=0.81,
+            speed="2.4 MB/s", eta=7)
 
     def shot(num, name, win=None):
         if only and only != num:
@@ -235,6 +249,30 @@ def inside(argv) -> int:
         a.list._parent_canvas.yview_moveto(1.0)
         shot("03c", "queue-end")
         a.list._parent_canvas.yview_moveto(0.0)
+        # Tabs: only the rows the tab is about, with counts
+        a._set_tab("Active")
+        assert a.tab_btns["Active"].cget("text") == "Active 2", a.tab_btns["Active"].cget("text")
+        shot("27", "tab-active")
+        a._set_tab("Finished")
+        shot("27b", "tab-finished")
+        a._set_tab("Queued")
+        a._set_tab("All")
+        # A paused download, and audio mode with its own choices
+        paused = row("Paused: city timelapse at night", picture("#101830", "#303850", 380), 305, "~88.4 MB",
+                     status="downloading", progress=0.37, speed="5.1 MB/s", eta=40)
+        paused.update_state(status="paused", detail="Paused")
+        assert paused.status == "paused" and a.tab_btns["Active"].cget("text") == "Active 3"
+        shot("28", "paused")
+        a._set_mode("Audio")
+        assert a.q_lbl.cget("text") == "Format" and a.res_field.get() == "MP3"
+        shot("29", "audio-mode")
+        a._set_mode("Video")
+        a.title_var.set("My own name for this file")
+        a.sub_var.set(True)
+        a.sub_lang_vars["fr"].set(True)
+        a._paint_options()
+        assert a.sub_field.get() == "English + 2 more", a.sub_field.get()
+        shot("30", "title-and-subtitles")
         a._on_close()  # downloads are running: our own dialog, not a Windows box
         settle(0.6)  # past customtkinter's icon swap
         dlg = a._quit_dialog
@@ -321,27 +359,32 @@ def inside(argv) -> int:
         a.dir_var.set("Q:\\Nowhere\\Downloads")
         a._open_dir()
         shot("08", "folder-error")
-        a.geometry("820x700")
+        a.geometry("1040x680")
         settle(0.3)
         a.list._parent_canvas.yview_moveto(0.35)
         shot("09", "small-window")
         # README pictures: a typical moment, and About with everything up to date
-        a.geometry("940x800")
+        a.geometry("1320x840")
         for jid in list(a.rows):
             a.rows.pop(jid).destroy()
         a.dir_var.set(out_dir)
         preview()
-        row("Interview tips for documentary producers", status="done", progress=1.0,
-            detail="Done · 1080p H.264 · 153.1 MB", filepath=out_dir)
-        row("Location sound basics (full course)", status="done", progress=1.0,
+        row("Interview tips for documentary producers", picture("#3a2f4d", "#6b4f3a", 120), 845, status="done",
+            progress=1.0, size="153.1 MB", filepath=out_dir)
+        row("Location sound basics (full course)", picture("#20364d", "#455a64", 300), None,
+            opts=Options(out_dir=out_dir, playlist=True), status="done", progress=1.0,
             detail="Done · 48 of 50 videos · 2 unavailable", filepath=out_dir)
-        row("Night exterior lighting: three setups compared", status="downloading", progress=0.42,
-            detail="2160p VP9 · video · 42% · 6.8 MB/s · ETA 1:12 · 1.4 GB")
+        row("Drone shots: settings for golden hour", picture("#d98a4a", "#5a3a44", 260), 412, "~96.0 MB",
+            status="queued")
+        row("Colour grading a music video from start to finish", picture("#4d2020", "#a65d3a", 500), 2710,
+            "~1.4 GB", opts=Options(out_dir=out_dir, format_id="313+251", height=2160, family="VP9"),
+            status="downloading", progress=0.42, speed="6.8 MB/s", eta=72)
+        row("Night exterior lighting: three setups compared", picture("#1d3b2a", "#2f5d3a", 440), 1124,
+            "~201.3 MB", status="downloading", progress=0.68, speed="9.4 MB/s", eta=14)
         a.engine_installed = a.engine_latest = "2026.11.23"
         a.foot_lbl.configure(text=f"YT Downloader v{app.APP_VERSION}  ·  yt-dlp 2026.11.23")
         a._app_checked(app.APP_VERSION, "https://github.com/x/y", None)
         a._set_engine("current")
-        a._set_state("Ready to download — pick a version below", app.GREEN)
         a.dir_var.set(app.default_download_dir())  # shown only; nothing is saved there
         settle(0.2)
         a.list._parent_canvas.yview_moveto(0.0)

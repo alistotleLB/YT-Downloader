@@ -121,11 +121,11 @@ def top_windows() -> list:
     return out
 
 
-def wait_window(title_start: str, timeout=40.0, not_pid=None) -> tuple:
+def wait_window(title_start: str, timeout=40.0, not_pid=None, exact=False) -> tuple:
     end = time.time() + timeout
     while time.time() < end:
         for h, t, p in top_windows():
-            if t.startswith(title_start) and p != not_pid:
+            if (t == title_start if exact else t.startswith(title_start)) and p != not_pid:
                 return h, p
         time.sleep(0.2)
     raise AssertionError(f"no window titled {title_start!r}; open: {[t for _, t, _ in top_windows() if t]}")
@@ -190,7 +190,7 @@ def inside(report_path: str, tmp: str) -> int:
 
     def close_app():
         for h, t, p in top_windows():
-            if t.startswith(APP + " ") and p in processes_of(exe):
+            if (t == APP or t.startswith(APP + " ")) and p in processes_of(exe):
                 u.PostMessageW(h, WM_CLOSE, 0, 0)
         end = time.time() + 30
         while processes_of(exe) and time.time() < end:
@@ -223,7 +223,7 @@ def inside(report_path: str, tmp: str) -> int:
             lines.append(f"      installed {winreg.QueryValueEx(key, 'DisplayVersion')[0]}, {size // 1024} MB")
 
     def opened():
-        h, pid = wait_window(f"{APP} ", 40)
+        h, pid = wait_window(APP, 40, exact=True)
         time.sleep(4)  # tour settles
         grab(h, os.path.join(OUT, "installer-4-app-opened.png"))
         settings = os.path.join(data, "settings.json")
@@ -234,7 +234,7 @@ def inside(report_path: str, tmp: str) -> int:
 
     def update():
         subprocess.Popen([exe], cwd=target)
-        h, old_pid = wait_window(f"{APP} ", 40)
+        h, old_pid = wait_window(APP, 40, exact=True)
         time.sleep(2)
         proc = subprocess.Popen(f'"{SETUP}" /UPDATE /D={target}')
         dlg, _ = wait_window(f"Install {APP}", 20)
@@ -244,7 +244,7 @@ def inside(report_path: str, tmp: str) -> int:
         close_app()  # what "Restart to update" does right after starting the installer
         proc.wait(120)
         assert proc.returncode == 0, f"update exit code {proc.returncode}"
-        h, new_pid = wait_window(f"{APP} ", 40, not_pid=old_pid)
+        h, new_pid = wait_window(APP, 40, not_pid=old_pid, exact=True)
         lines.append("      update installed and the app opened again")
         time.sleep(2)
         close_app()
