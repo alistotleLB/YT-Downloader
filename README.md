@@ -30,7 +30,7 @@ No administrator password is needed. The app opens with a short tour that points
 
 Prefer nothing installed? Get [`YT-Downloader-Windows.zip`](https://github.com/alistotleLB/YT-Downloader/releases/latest/download/YT-Downloader-Windows.zip) instead, extract it and double-click **YT Downloader.exe**. That portable copy doesn't update itself.
 
-![YT Downloader with a video looked up, one download in progress and two finished](docs/images/main-window.png)
+![YT Downloader with a video looked up, two downloads in progress, one queued and two finished](docs/images/main-window.png)
 
 ## Your first download
 
