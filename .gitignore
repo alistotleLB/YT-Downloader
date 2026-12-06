@@ -13,3 +13,6 @@ settings.json
 *.log
 *.log.*
 crash.log
+queue.json
+queue.json.bad
+thumbs/

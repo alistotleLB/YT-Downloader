@@ -469,15 +469,18 @@ def inside_exe(argv) -> int:
     lines, errors = [], []
     with open(os.path.join(ROOT, "app.py"), encoding="utf-8") as f:
         version = re.search(r'^APP_VERSION = "(.+?)"', f.read(), re.M).group(1)
-    made = [os.path.join(exe_dir, n) for n in ("settings.json", "YT Downloader.log", "crash.log")]
+    made = [os.path.join(exe_dir, n)
+            for n in ("settings.json", "YT Downloader.log", "crash.log", "queue.json", "queue.json.bad")]
     pids = []
 
     def clean():
+        import shutil
         for f in made:
             try:
                 os.remove(f)
             except OSError:
                 pass
+        shutil.rmtree(os.path.join(exe_dir, "thumbs"), ignore_errors=True)
 
     def run(name, title_start, wait=4.0):
         proc = subprocess.Popen([exe], cwd=exe_dir)
