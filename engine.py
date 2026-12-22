@@ -17,6 +17,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Callable, Optional
 
 import yt_dlp
+from yt_dlp.postprocessor.common import PostProcessor
 from yt_dlp.utils import DownloadCancelled, DownloadError
 
 # --------------------------------------------------------------------------- #
@@ -92,10 +93,10 @@ SUB_LANGS = {
 # --------------------------------------------------------------------------- #
 
 _HTTP_RE = re.compile(r"https?://[^\s<>\"']+", re.I)
-_BARE_YT_RE = re.compile(
-    r"(?:[\w-]+\.)*(?:youtube\.com|youtu\.be|youtube-nocookie\.com)/[^\s<>\"']+", re.I
-)
+_SITES = r"(?:youtube\.com|youtu\.be|youtube-nocookie\.com|tiktok\.com)"
+_BARE_RE = re.compile(r"(?:[\w-]+\.)*" + _SITES + r"/[^\s<>\"']+", re.I)
 _YT_HOST_RE = re.compile(r"^https?://(?:[\w-]+\.)*(?:youtube\.com|youtu\.be|youtube-nocookie\.com)/", re.I)
+_TT_HOST_RE = re.compile(r"^https?://(?:[\w-]+\.)*tiktok\.com/", re.I)
 
 
 def extract_url(text: str) -> Optional[str]:
@@ -105,7 +106,7 @@ def extract_url(text: str) -> Optional[str]:
     m = _HTTP_RE.search(text)
     if m:
         return m.group(0).rstrip(".,;)")
-    m = _BARE_YT_RE.search(text)
+    m = _BARE_RE.search(text)
     if m:
         return "https://" + m.group(0).rstrip(".,;)")
     return None
@@ -113,6 +114,42 @@ def extract_url(text: str) -> Optional[str]:
 
 def is_youtube(url: str) -> bool:
     return bool(_YT_HOST_RE.match(url or ""))
+
+
+def is_tiktok(url: str) -> bool:
+    return bool(_TT_HOST_RE.match(url or ""))
+
+
+def is_supported(url: str) -> bool:
+    """A site the app is made for (the clipboard is only picked up for these)."""
+    return is_youtube(url) or is_tiktok(url)
+
+
+def site_name(url: str) -> str:
+    return "TikTok" if is_tiktok(url) else "YouTube"
+
+
+MANY_VIDEOS = "This link shows many videos. Paste the link to one video."
+TIKTOK_PHOTO = "TikTok photo posts can't be downloaded. Paste the link to a video."
+
+
+def tiktok_link_problem(url: str) -> Optional[str]:
+    """Why a TikTok link is turned away before the lookup: a profile, hashtag, sound or collection would
+    fetch hundreds of videos, and a photo post has no video. None for a video link (or any other site)."""
+    if not is_tiktok(url):
+        return None
+    u = urllib.parse.urlsplit(url)
+    host = (u.hostname or "").lower()
+    if host.startswith(("vm.", "vt.")):
+        return None  # a short share link: always one video
+    path = u.path.rstrip("/").lower()
+    if "/photo/" in path + "/":
+        return TIKTOK_PHOTO
+    if "/video/" in path or path.startswith(("/t/", "/embed")):
+        return None
+    if path.startswith(("/@", "/tag/", "/music/", "/sticker/", "/discover/")):
+        return MANY_VIDEOS
+    return None
 
 
 def is_playlist_link(url: str) -> bool:
@@ -152,6 +189,7 @@ class Options:
     sub_langs: list = field(default_factory=lambda: ["en", "ar"])  # yt-dlp language codes
     cookies: str = "None"
     title: str = ""  # the user's own file name; empty = the video's title. Ignored for playlists.
+    date_in_name: bool = False  # start the file name with the day the video was published: "2026-12-03 - "
     resumed: bool = False  # continuing a paused download: finished pieces already on disk are expected
 
 
@@ -162,6 +200,7 @@ class Job:
     opts: Options
     title: str = ""
     cancel: "object" = field(default=None, repr=False)  # threading.Event, set by the caller
+    files: list = field(default_factory=list)  # a resumed download: the unfinished files its paused run left
 
 
 class CaptureLogger:
@@ -224,14 +263,20 @@ def safe_title(text: str, limit: int = 150) -> str:
     return b.decode("utf-8", "ignore").rstrip(". ")
 
 
+DATE_FIELD = "%(upload_date>%Y-%m-%d&{} - |)s"  # "2026-12-03 - ", or nothing when the site gives no date
+
+
 def output_name(opts: Options) -> str:
-    """File name template. The resolution and video ID keep two different downloads from sharing a
-    name: otherwise yt-dlp sees the file already there, skips the download and we'd report the old file.
-    e.g. "My video - 1080p [VRMmBZUNBWw].mp4", "My video [VRMmBZUNBWw].mp3".
+    """File name template while downloading. The resolution and video ID keep two different downloads from
+    sharing a name: otherwise yt-dlp sees the file already there, skips the download and we'd report the old
+    file. e.g. "My video - 1080p [VRMmBZUNBWw].mp4", "My video [VRMmBZUNBWw].mp3". Once the file is finished,
+    TidyNamePP removes the " [ID]" (the name people see has no ID).
     (yt-dlp can't parse brackets "()" inside the &-replacement, hence the dash.)"""
     custom = safe_title(opts.title) if opts.title and not opts.playlist else ""
     # A literal title: '%' is doubled so yt-dlp doesn't read it as a field.
     name = custom.replace("%", "%%") if custom else "%(title).150B"
+    if opts.date_in_name:
+        name = DATE_FIELD + name
     if opts.mode != "audio":
         name += "%(height& - {}p|)s"
     name += " [%(id)s].%(ext)s"
@@ -250,6 +295,8 @@ def build_ydl_opts(opts: Options) -> dict:
         o["ffmpeg_location"] = ff
 
     o["noplaylist"] = not opts.playlist
+    if not opts.playlist:
+        o["extract_flat"] = "in_playlist"  # a list that ignores noplaylist (a TikTok profile) is only listed
     # Keep going when one item fails: a deleted playlist video is skipped and a subtitle that can't be
     # fetched becomes a warning. run_job reads the captured errors to decide between Done and Error.
     o["ignoreerrors"] = True
@@ -280,14 +327,13 @@ def build_ydl_opts(opts: Options) -> dict:
     else:
         cap = QUALITIES.get(opts.quality)
         kind = CODECS.get(opts.codec, "h264")
-        o["format"] = "bv*+ba/b"
-        sort = []
+        # Not HDR, unless there is nothing else (it looks washed out on a normal screen).
+        o["format"] = "bv*[dynamic_range=SDR]+ba/b[dynamic_range=SDR]/bv*+ba/b"
+        # The same rule as a pick after the lookup (App._apply_versions): the resolution comes first, then
+        # H.264 if that resolution has it. The other way round, "Best available" stopped at 1080p.
+        sort = [f"res:{cap}"] if cap else []
         if kind == "h264":
-            sort += ["vcodec:h264"]
-        if cap:
-            sort += [f"res:{cap}"]
-        if kind == "h264":
-            sort += ["acodec:aac"]
+            sort = (sort or ["res"]) + ["vcodec:h264", "acodec:aac"]
             o["merge_output_format"] = "mp4"
         if sort:
             o["format_sort"] = sort
@@ -343,8 +389,8 @@ def fetch_info(url: str, playlist: bool = False, cookies: str = "None") -> dict:
             problem = ("No JavaScript runtime could be started, so YouTube only returned low-quality streams. "
                        "Open Settings → Versions and engine check for the fix.")
         elif top <= 360 and "youtu" in (info.get("webpage_url") or url):
-            problem = (f"YouTube only offered up to {top}p for this video. If it should have more, sign in from "
-                       "your browser (Settings → Sign in to YouTube from) or update the engine.")
+            problem = (f"YouTube only offered up to {top}p for this video. If it should have more, sign in "
+                       "through your browser (in Settings) or update the engine.")
     return {
         "title": info.get("title") or "Untitled",
         "uploader": info.get("uploader") or info.get("channel") or (entries[0].get("uploader") if entries else "") or "",
@@ -369,13 +415,13 @@ FAMILY_ORDER = ["VP9", "AV1", "H.265", "H.264"]  # preference for the "best qual
 
 def codec_family(vcodec: Optional[str]) -> str:
     v = (vcodec or "").lower()
-    if v.startswith("avc"):
+    if v.startswith(("avc", "h264")):
         return "H.264"
     if v.startswith(("vp09", "vp9")):
         return "VP9"
     if v.startswith("av01"):
         return "AV1"
-    if v.startswith(("hev", "hvc")):
+    if v.startswith(("hev", "hvc", "h265", "bytevc1")):
         return "H.265"
     return (v.split(".")[0] or "?").upper()
 
@@ -392,13 +438,17 @@ def _fsize(f: dict, duration) -> Optional[float]:
 
 
 def analyze_formats(info: dict) -> dict:
-    """Group the streams YouTube offers into one entry per resolution / codec family."""
+    """Group the streams the site offers into one entry per resolution / codec family. "height" is the short
+    side, so an upright TikTok of 1080x1920 is listed as 1080p."""
     duration = info.get("duration")
     fmts = [f for f in (info.get("formats") or []) if f.get("ext") != "mhtml" and not f.get("has_drm")]
 
     def usable(f):
-        note = (f.get("format_note") or "") + " " + (f.get("format") or "")
-        return "premium" not in note.lower()
+        note = ((f.get("format_note") or "") + " " + (f.get("format") or "")).lower()
+        # YouTube Premium streams need a paid account; TikTok's watermarked copy has its logo burnt in, and
+        # its "bytevc2" streams don't play anywhere yet.
+        return not any(x in note for x in ("premium", "watermark", "unplayable")) \
+            and "bytevc2" not in (f.get("vcodec") or "").lower()
 
     video = [f for f in fmts if _has(f.get("vcodec")) and f.get("height") and usable(f)]
     audio = [f for f in fmts if _has(f.get("acodec")) and not _has(f.get("vcodec")) and usable(f)
@@ -422,7 +472,7 @@ def analyze_formats(info: dict) -> dict:
         hdr = (f.get("dynamic_range") or "SDR")
         hdr = "" if hdr == "SDR" else hdr
         fps = int(round(f.get("fps") or 30))
-        key = (f["height"], fps > 30, fam, hdr)
+        key = (short_side(f), fps > 30, fam, hdr)
         cur = groups.get(key)
         rank = (https_first(f), f.get("tbr") or 0)
         if cur is None or rank > cur[0]:
@@ -555,10 +605,12 @@ def fetch_thumbnail(url: str, timeout: int = 15) -> bytes:
 
 
 def prepare_thumbnail(data: bytes, size=(192, 108)):
-    """Decode and crop to 16:9 off the UI thread (removes letterbox bars). Returns a small PIL image."""
+    """Decode and crop to 16:9 off the UI thread (removes letterbox bars). Returns a small PIL image.
+    An upright picture (a TikTok, a Short) is shown whole in the middle, over a dimmed, blurred copy of
+    itself, instead of being cropped to a strip."""
     import io
 
-    from PIL import Image
+    from PIL import Image, ImageEnhance, ImageFilter
 
     im = Image.open(io.BytesIO(data))
     if im.width * im.height > 40_000_000:
@@ -566,6 +618,16 @@ def prepare_thumbnail(data: bytes, size=(192, 108)):
     im = im.convert("RGB")
     w, h = im.size
     target = 16 / 9
+    if h > w:
+        out_w, out_h = size[0] * 2, size[1] * 2
+        cover = max(out_w / w, out_h / h)
+        back = im.resize((max(1, round(w * cover)), max(1, round(h * cover))))
+        left, top = (back.width - out_w) // 2, (back.height - out_h) // 2
+        back = back.crop((left, top, left + out_w, top + out_h)).filter(ImageFilter.GaussianBlur(out_w / 40))
+        back = ImageEnhance.Brightness(back).enhance(0.45)
+        front = im.resize((max(1, round(w * out_h / h)), out_h))
+        back.paste(front, ((out_w - front.width) // 2, 0))
+        return back
     if w / h > target:  # crop sides
         nw = int(h * target)
         im = im.crop(((w - nw) // 2, 0, (w - nw) // 2 + nw, h))
@@ -613,19 +675,28 @@ def fmt_size(n) -> str:
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 
+SIGN_IN_HINT = "  → Open Settings (the gear), pick your browser under “Sign in through your browser” and try again."
+
+
 def friendly_error(exc: BaseException) -> str:
     msg = _ANSI.sub("", str(exc))
     msg = re.sub(r"^ERROR:\s*", "", msg).strip()
     low = msg.lower()
-    age = ("age-restricted", "age restricted", "confirm your age", "inappropriate for some users")
-    if "sign in to confirm" in low or "not a bot" in low or any(a in low for a in age):
-        return msg.split("\n")[0] + "  → Open Settings (the gear), pick your browser under “Sign in to YouTube from” and try again."
+    age = ("age-restricted", "age restricted", "confirm your age", "inappropriate for some users",
+           "comfortable for some audiences")
+    if "sign in to confirm" in low or "not a bot" in low or "log in" in low or any(a in low for a in age):
+        return msg.split("\n")[0] + SIGN_IN_HINT
+    if "ip address is blocked" in low:
+        return ("TikTok is refusing downloads from your internet connection right now.  → Try again later, or "
+                "sign in through your browser (in Settings).")
+    if "video not available, status code" in low:
+        return "TikTok says this video isn't available. It may be private, deleted or blocked in your country."
     if "requested format is not available" in low:
         return "That quality/codec isn't available for this video.  → Try “Best available” or the other codec."
     if "private video" in low or "members-only" in low or "join this channel" in low:
-        return msg.split("\n")[0] + "  → Open Settings (the gear), pick your browser under “Sign in to YouTube from” and try again."
+        return msg.split("\n")[0] + SIGN_IN_HINT
     if "unsupported url" in low:
-        return "That doesn't look like a link yt-dlp can download."
+        return "That doesn't look like a link the app can download. Paste a YouTube or TikTok video link."
     if "urlopen error" in low or "getaddrinfo" in low or "timed out" in low:
         return "Network problem — check your connection and try again."
     return msg.split("\n")[0][:300]
@@ -641,11 +712,77 @@ def describe_streams(fmts) -> str:
     for f in fmts or []:
         if _has(f.get("vcodec")) and f.get("height"):
             fps = int(round(f.get("fps") or 30))
-            return f"{f['height']}p{fps if fps > 30 else ''} {codec_family(f.get('vcodec'))}"
+            return f"{short_side(f)}p{fps if fps > 30 else ''} {codec_family(f.get('vcodec'))}"
     for f in fmts or []:
         if _has(f.get("acodec")):
             return f"audio {int(f.get('abr') or 0) or ''}k".strip()
     return ""
+
+def short_side(f: dict) -> Optional[int]:
+    """The resolution people name a video by: 1080 for 1920x1080 and for an upright 1080x1920 TikTok
+    (yt-dlp's own "res" sort uses the same rule)."""
+    h, w = f.get("height"), f.get("width")
+    return min(h, w) if h and w else h
+
+
+class TidyNamePP(PostProcessor):
+    """The last step of every download: drop the " [video ID]" that kept the file apart while it was being
+    made, and name an upright video by its short side ("- 1080p", not "- 1920p"). Subtitle files next to it
+    are renamed with it. A file already there is never replaced: the new one becomes "Name (2).mp4".
+    A file yt-dlp found already in the folder (the same video and version: an older version's download, or
+    one finished just before a Pause or Cancel) gets the tidy name too."""
+
+    def __init__(self, downloader=None, audio: bool = False):
+        super().__init__(downloader)
+        self.audio = audio
+        self.final: list[str] = []  # the finished files' paths after renaming
+
+    def run(self, info):
+        path, vid = info.get("filepath"), info.get("id")
+        if not path or not vid or not os.path.isfile(path):
+            return [], info
+        folder, base = os.path.split(path)
+        stem, ext = os.path.splitext(base)
+        tag = f" [{vid}]"
+        if not stem.endswith(tag):
+            self.final.append(path)
+            return [], info  # a name we didn't make (e.g. the ID was changed by Windows' name rules)
+        new = stem[: -len(tag)]
+        h, w = info.get("height"), info.get("width")
+        if not self.audio and h and w and w < h and new.endswith(f" - {h}p"):
+            new = new[: -len(f" - {h}p")] + f" - {w}p"
+        subs = []
+        for s in (info.get("requested_subtitles") or {}).values():
+            sp = (s or {}).get("filepath")
+            if sp and os.path.isfile(sp) and os.path.dirname(sp) == folder \
+                    and os.path.basename(sp).startswith(stem + "."):
+                subs.append((s, sp))
+
+        def targets(name):
+            return [os.path.join(folder, name + ext)] + [
+                os.path.join(folder, name + os.path.basename(sp)[len(stem):]) for _, sp in subs]
+
+        name, n = new, 2
+        while any(os.path.exists(t) for t in targets(name)):
+            name = f"{new} ({n})"
+            n += 1
+        dest = targets(name)
+        try:
+            os.rename(path, dest[0])
+        except OSError as e:
+            self.report_warning(f"Could not tidy the file name ({e}); it keeps the video ID.")
+            self.final.append(path)
+            return [], info
+        info["filepath"] = dest[0]
+        for (s, sp), d in zip(subs, dest[1:]):
+            try:
+                os.rename(sp, d)
+                s["filepath"] = d
+            except OSError:
+                pass
+        self.final.append(dest[0])
+        return [], info
+
 
 Emit = Callable[..., None]
 SUB_EXTS = (".vtt", ".srt", ".ass", ".ttml", ".srv1", ".srv2", ".srv3", ".json3", ".lrc")
@@ -720,12 +857,14 @@ def run_job(job: Job, emit: Emit) -> None:
         pp = d.get("postprocessor", "")
         info = d.get("info_dict") or {}
         if d["status"] == "started":
-            if st["idx"] < 0:
+            # (A conversion counts even when its source was already here: Cancel must know about it.)
+            if st["idx"] < 0 and pp != "ExtractAudio":
                 return  # steps that run before the download (e.g. preparing subtitles): the row stays on "Starting"
             label = {
                 "Merger": "Merging video + audio…",
                 "ExtractAudio": "Converting audio…",
                 "MoveFiles": "Finishing…",
+                "TidyName": "Finishing…",
             }.get(pp, "Processing…")
             emit(status="processing", detail=label, stage=pp)
         elif d["status"] == "finished" and info.get("filepath"):
@@ -738,10 +877,16 @@ def run_job(job: Job, emit: Emit) -> None:
         ydl_opts["postprocessor_hooks"] = [pp_hook]
         ydl_opts["logger"] = log
         emit(status="fetching", detail="Reading video info…")
+        tidy = TidyNamePP(audio=job.opts.mode == "audio")
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            ydl.add_post_processor(tidy, when="after_move")
             info = ydl.extract_info(job.url, download=True)
         if cancel is not None and cancel.is_set():
             raise DownloadCancelled("Cancelled")
+        if info and info.get("_type") == "playlist" and not job.opts.playlist:
+            # A link that turned out to be a list (a TikTok profile behind a short link, a channel): with
+            # extract_flat nothing was downloaded. Added before its lookup finished, so nobody was told.
+            raise DownloadError(MANY_VIDEOS)
         # ignoreerrors is on, so failures arrive as captured errors instead of exceptions.
         entries = info.get("entries") if info and info.get("_type") == "playlist" else None
         if entries is not None:
@@ -756,6 +901,8 @@ def run_job(job: Job, emit: Emit) -> None:
             path = rd.get("filepath") or info.get("filepath")
             if path:
                 st["last"] = path
+            if tidy.final:
+                st["last"] = tidy.final[-1]  # the name without the video ID
         if entries is not None:
             parts = ["Done", f"{len(entries) - failed} of {len(entries)} videos"]
             if failed:
@@ -846,18 +993,24 @@ def kill_tree(proc: subprocess.Popen) -> None:
 _STREAM_RE = re.compile(r"\.f[\w-]+\.\w+$")  # "Title [id].f137.mp4": one stream, before merging
 
 
+CLEANUP_WAIT = 3.0  # seconds to keep trying to remove files that are still open
+
+
 def cleanup_partials(files, audio_format: Optional[str] = None, converting: bool = False) -> list[str]:
     """Remove the unfinished pieces a stopped download leaves behind. Only names derived from the files
     this job itself was downloading are touched; finished downloads are never removed."""
     removed: list[str] = []
+    give_up = time.monotonic() + CLEANUP_WAIT
 
     def rm(path: str) -> None:
-        try:
-            if os.path.isfile(path):
+        while os.path.isfile(path):
+            try:
                 os.remove(path)
                 removed.append(path)
-        except OSError:
-            pass
+            except OSError:  # a stopped ffmpeg can hold its files open for a moment longer
+                if time.monotonic() > give_up:
+                    return
+                time.sleep(0.05)
 
     for f in dict.fromkeys(files or []):
         e = glob.escape(f)
@@ -883,7 +1036,7 @@ class JobProcess:
     def __init__(self, job: Job) -> None:
         self.job = job
         self.proc: Optional[subprocess.Popen] = None
-        self.files: list[str] = []
+        self.files: list[str] = list(job.files)
         self.stage: Optional[str] = None
         self.stopped = False
         self.paused = False  # stopped by Pause: keep the unfinished files so Resume can continue them
@@ -891,37 +1044,43 @@ class JobProcess:
         self._lock = threading.Lock()
 
     def run(self, emit: Emit) -> None:
-        fd, spec = tempfile.mkstemp(prefix="ytdl_job_", suffix=".json")
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump({"url": self.job.url, "opts": asdict(self.job.opts)}, f)
-        final = None
-        try:
+        spec = final = None
+        try:  # everything, the job file too: on a full disk the row must say so, not wait for ever
+            fd, spec = tempfile.mkstemp(prefix="ytdl_job_", suffix=".json")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump({"url": self.job.url, "opts": asdict(self.job.opts)}, f)
             with self._lock:
-                if self.stopped or (self.job.cancel is not None and self.job.cancel.is_set()):
-                    emit(status="cancelled", detail="Cancelled")
-                    return
-                self.proc = subprocess.Popen(child_cmd() + ["--job", spec], stdin=subprocess.DEVNULL,
-                                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                             cwd=app_dir(), creationflags=NO_WINDOW)
-            for raw in self.proc.stdout:
+                # Stopped before it began: no helper; the end of this method reports it and cleans up.
+                if not (self.stopped or (self.job.cancel is not None and self.job.cancel.is_set())):
+                    self.proc = subprocess.Popen(child_cmd() + ["--job", spec], stdin=subprocess.DEVNULL,
+                                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                                 cwd=app_dir(), creationflags=NO_WINDOW)
+            for raw in self.proc.stdout if self.proc else ():
                 try:
                     k = json.loads(raw)
                 except ValueError:
                     continue
                 if "file" in k:
                     self.files.append(k.pop("file"))
+                    self.stage = None  # a playlist's next item
                 if "stage" in k:
-                    self.stage = k.pop("stage")
+                    # Once converting, always converting: Cancel ends ffmpeg first, and in its last moments the
+                    # helper can still report its next step, which made the clean-up leave the song behind.
+                    stage = k.pop("stage")
+                    if self.stage != "ExtractAudio":
+                        self.stage = stage
                 if k.get("status") in TERMINAL:
                     final = k
                 elif k:
                     emit(**k)
-            self.proc.wait()
+            if self.proc:
+                self.proc.wait()
         except Exception as e:  # noqa: BLE001
             final = final or {"status": "error", "detail": f"The download couldn't start ({e})."}
         finally:
             try:
-                os.remove(spec)
+                if spec:
+                    os.remove(spec)
             except OSError:
                 pass
         cancelled = self.job.cancel is not None and self.job.cancel.is_set()

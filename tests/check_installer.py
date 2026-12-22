@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes as W
+import json
 import os
 import shutil
 import subprocess
@@ -249,6 +250,14 @@ def inside(report_path: str, tmp: str) -> int:
         close_app()
 
     def update():
+        # A leftover of the old version must go; the user's choices must stay.
+        stale = os.path.join(target, "_internal", "from the old version.dll")
+        open(stale, "w").close()
+        settings = os.path.join(data, "settings.json")
+        with open(settings, encoding="utf-8") as f:
+            mine = dict(json.load(f), audio_bitrate="192", date_in_name=True)
+        with open(settings, "w", encoding="utf-8") as f:
+            json.dump(mine, f)
         subprocess.Popen([exe], cwd=target)
         h, old_pid = wait_window(APP, 40, exact=True)
         time.sleep(2)
@@ -264,6 +273,10 @@ def inside(report_path: str, tmp: str) -> int:
         lines.append("      update installed and the app opened again")
         time.sleep(2)
         close_app()
+        assert not os.path.exists(stale), "the update left the old version's files behind"
+        with open(settings, encoding="utf-8") as f:
+            now = json.load(f)
+        assert (now.get("audio_bitrate"), now.get("date_in_name")) == ("192", True), f"settings lost: {now}"
 
     def uninstall():
         subprocess.Popen([uninst])

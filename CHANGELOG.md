@@ -2,6 +2,13 @@
 
 What changed for you in each version. Newest first.
 
+## 1.8.0 (2026-12-22)
+- **TikTok videos:** paste a link to a TikTok video and download it like a YouTube one. Upright videos show their whole picture.
+- **Tidier file names:** files no longer end with the video's code in brackets, just "My video - 1080p.mp4". If that name is taken, the new file becomes "My video - 1080p (2).mp4".
+- **Always the highest quality:** a new setting (the gear) picks the best version each video has, instead of stopping at 1080p.
+- **Publish date in file names:** another new setting starts each file name with the day the video came out, like "2026-12-03 - My video - 1080p.mp4".
+- General performance and stability improvements.
+
 ## 1.7.0 (2026-12-05)
 - **New look:** a dark window with amber highlights. New download on the left; every download on the right with its picture, progress, speed and time left.
 - **Two downloads at once:** the others wait their turn. Tabs show what's active, queued and finished.

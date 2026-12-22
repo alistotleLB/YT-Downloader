@@ -1,7 +1,7 @@
 """YT Downloader — paste a link, pick a quality, download. Powered by yt-dlp."""
 from __future__ import annotations
 
-APP_VERSION = "1.7.0"  # the one place the version is written
+APP_VERSION = "1.8.0"  # the one place the version is written
 GITHUB_REPO = "alistotleLB/YT-Downloader"
 GITHUB_URL = f"https://github.com/{GITHUB_REPO}"
 
@@ -98,7 +98,7 @@ ENGINE_STATES = {
 
 # First-run tour: (widget attribute on App, one plain sentence)
 TOUR = [
-    ("url_box", "Paste a YouTube link here. The app looks the video up straight away."),
+    ("url_box", "Paste a YouTube or TikTok link here. The app looks the video up straight away."),
     ("res_field", "Pick the resolution and format. Once a link is in, these lists show what that video really offers."),
     ("dl_btn", "Press Add to queue. Two downloads run at once; the others wait their turn."),
     ("qwrap", "Your downloads show up here. Pause or cancel one at any time; the folder button opens a finished one."),
@@ -112,6 +112,50 @@ def font(size=13, weight="normal"):
 APP_DIR = engine.app_dir()
 # Test-only switch (ignored in the built .exe): keep settings and log in a test folder, not the real ones.
 _TEST_DATA = os.environ.get("YTDL_TEST_DATA_DIR") if not getattr(sys, "frozen", False) else None
+# Test-only switch (tests\visual.py sets it, also for the built .exe): every window of ours opens behind
+# the user's windows without taking the keyboard, and never raises itself, so tests run while someone works.
+TEST_BEHIND = os.environ.get("YTDL_TEST_BEHIND") == "1"
+
+
+def open_behind(win) -> None:
+    """Test runs: each time the window appears it is see-through, goes to the bottom of the window stack
+    without being activated, then shows. Screenshots of covered windows are taken with PrintWindow."""
+    def mapped(e):
+        if e.widget is not win:
+            return
+        try:
+            win.attributes("-alpha", 0.0)
+            import ctypes
+            hwnd = int(win.wm_frame(), 16)
+            ctypes.windll.user32.SetWindowPos(hwnd, 1, 0, 0, 0, 0, 0x13)  # HWND_BOTTOM; NOSIZE|NOMOVE|NOACTIVATE
+            win.after(30, lambda: win.winfo_exists() and win.attributes("-alpha", 1.0))
+        except Exception:  # noqa: BLE001 - a test aid must never break the window
+            pass
+    try:
+        win.attributes("-alpha", 0.0)
+    except Exception:  # noqa: BLE001
+        return
+    win.bind("<Map>", mapped, add="+")
+
+
+if TEST_BEHIND:
+    _toplevel_init = tk.Toplevel.__init__
+
+    def _toplevel_init_behind(self, *a, **k):
+        _toplevel_init(self, *a, **k)
+        open_behind(self)
+    tk.Toplevel.__init__ = _toplevel_init_behind
+
+
+def raise_window(win, focus: bool = False) -> None:
+    """Bring one of our windows to the front (and give it the keyboard). Never in test runs."""
+    if TEST_BEHIND:
+        return
+    win.lift()
+    if focus:
+        win.focus_force()
+
+
 # Installed copies (Program files can't hold per-user files safely) keep settings and log in AppData;
 # the portable zip keeps them next to the exe.
 INSTALLED = getattr(sys, "frozen", False) and appinfo.is_installed(APP_DIR)
@@ -336,7 +380,7 @@ class PopupMenu(tk.Toplevel):
         # once it is on screen.
         self.after(0, self._replace)
         self.after(30, self._replace)
-        self.lift()
+        raise_window(self)
         self.focus_set()
 
     def _replace(self):
@@ -651,7 +695,9 @@ def describe_options(o: Options) -> str:
         parts = (["MP4", fam] if o.merge == "mp4" else [fam]) + [f"{o.height}p"]
     else:
         cap = engine.QUALITIES.get(o.quality)
-        parts = ["MP4 · H.264" if engine.CODECS.get(o.codec) == "h264" else "Best format",
+        # Above 1080p a site rarely has H.264, so the row doesn't promise it before the download starts.
+        mp4 = "MP4 · H.264" if cap and cap <= 1080 else "MP4"
+        parts = [mp4 if engine.CODECS.get(o.codec) == "h264" else "Best format",
                  f"up to {cap}p" if cap else "best quality"]
     if o.playlist:
         parts.append("playlist")
@@ -939,7 +985,7 @@ class Row(ctk.CTkFrame):
             items.append(("Show in folder", lambda: reveal(self.filepath)))
         if s in ("error", "cancelled"):
             items.append(("Try again", lambda: self._on_retry(self)))
-        items.append(("Open in YouTube", lambda: webbrowser.open(self.job.url)))
+        items.append((f"Open in {engine.site_name(self.job.url)}", lambda: webbrowser.open(self.job.url)))
         items.append(("Copy link", self._copy_link))
         if s == "error" and self.detail_text:
             items.append(("Copy error message", lambda: (self.clipboard_clear(), self.clipboard_append(self.detail_text))))
@@ -1071,9 +1117,10 @@ class ConfirmDialog(ctk.CTkToplevel):
 
     def _take_focus(self):
         try:
-            self.lift()
+            raise_window(self)
             self.grab_set()
-            self.focus_force()
+            if not TEST_BEHIND:
+                self.focus_force()
         except Exception:  # noqa: BLE001 - window already closed
             pass
 
@@ -1319,6 +1366,8 @@ class _Superseded(Exception):
 class App(ctk.CTk):
     def __init__(self):
         super().__init__(fg_color=BG)
+        if TEST_BEHIND:
+            open_behind(self)
         ctk.set_appearance_mode("dark")
         self.title("YT Downloader")
         # As large as the mockup where the screen allows it, never larger than the screen.
@@ -1352,6 +1401,7 @@ class App(ctk.CTk):
         self.active: dict = {}  # job id -> engine.JobProcess, for the downloads running now
         self.paused: dict = {}  # job id -> the stopped JobProcess of a paused download
         self._closing = False
+        self._stopping: list = []  # threads that end a cancelled download; Quit waits for them
         self.report_callback_exception = self._tk_error
         threading.excepthook = lambda a: LOG.error("thread error:\n%s", "".join(
             traceback.format_exception(a.exc_type, a.exc_value, a.exc_traceback)))
@@ -1390,10 +1440,7 @@ class App(ctk.CTk):
             self.paused.clear()
             while not self.jobq.empty():
                 self.jobq.get_nowait()
-            try:
-                os.replace(QUEUE_PATH, QUEUE_PATH + ".bad")
-            except OSError:
-                pass
+            self._set_queue_aside()
             self._restored = True
             self._refresh_tabs()
         for _ in range(PARALLEL):  # two downloads at once; the rest wait their turn
@@ -1449,6 +1496,8 @@ class App(ctk.CTk):
         self.sub_var = ctk.BooleanVar(value=False)
         self.sub_lang_vars = {code: ctk.BooleanVar(value=code in ("en", "ar")) for code in engine.SUB_LANGS}
         self.ck_var = ctk.StringVar(value="None")
+        self.best_var = ctk.BooleanVar(value=False)  # Settings: always pick the highest quality
+        self.date_var = ctk.BooleanVar(value=False)  # Settings: publish date at the start of file names
         self.dir_var = ctk.StringVar(value=default_download_dir())
         self.title_var = ctk.StringVar(value="")
         self.pick = None  # the version picked from the video's real list (when known)
@@ -1467,7 +1516,7 @@ class App(ctk.CTk):
         urlrow.pack(**P)
         urlrow.grid_columnconfigure(0, weight=1)
         self._last_text = ""
-        self.url_box, self.url_entry = self._boxed_entry(urlrow, placeholder="Paste a YouTube link…",
+        self.url_box, self.url_entry = self._boxed_entry(urlrow, placeholder="Paste a YouTube or TikTok link…",
                                                          icon_left="link", height=44)
         self.url_box.grid(row=0, column=0, sticky="ew")
         ctk.CTkButton(urlrow, text="Paste", width=74, height=44, corner_radius=8, font=font(14),
@@ -1680,12 +1729,27 @@ class App(ctk.CTk):
             ("Open download folder", self._open_dir),
             ("Versions and engine check…", self._open_details),
             ("-",),
-            ("#", "Sign in to YouTube from"),
+            ("#", "For new downloads"),
+            ("Always pick the highest quality", self.best_var, self._best_changed),
+            ("Put the publish date in file names", self.date_var, self._persist),
+            ("-",),
+            ("#", "Sign in through your browser"),
             *signin,
             ("-",),
             ("Take the tour again", self.start_tour),
             ("About and updates…", self.open_about),
         ]), self.gear, align="right", width=240)
+
+    def _best_changed(self):
+        """Highest quality on: Resolution starts at the best the video has ("Best available" before a
+        lookup). Off: back to the usual 1080p. The video on screen is picked again straight away."""
+        self.std_q = "Best available" if self.best_var.get() else "1080p"
+        self.q_var.set(self.std_q)
+        an = (self.info or {}).get("analysis")
+        if self.versions is not None and an and an.get("versions"):
+            self._apply_versions(an["versions"])
+        self._paint_options()
+        self._persist()
 
     def _signin_changed(self):
         # A different sign-in can unlock more versions, so look the video up again.
@@ -1756,6 +1820,7 @@ class App(ctk.CTk):
         var.set(value)
         if var is self.q_var:
             self.std_q = value
+            self.best_var.set(value == "Best available")
         self._paint_options()
         self._persist()
 
@@ -1839,6 +1904,8 @@ class App(ctk.CTk):
         if s.get("quality") in engine.QUALITIES:
             self.q_var.set(s["quality"])
             self.std_q = s["quality"]
+        self.best_var.set(self.std_q == "Best available")
+        self.date_var.set(bool(s.get("date_in_name", False)))
         if s.get("codec") in engine.CODECS:
             self.c_var.set(s["codec"])
         if s.get("audio_format") in engine.AUDIO_FORMATS:
@@ -1878,6 +1945,7 @@ class App(ctk.CTk):
             subtitles=bool(self.sub_var.get()) and bool(self._sub_langs()),
             sub_langs=self._sub_langs() or ["en"],
             cookies=self.ck_var.get(),
+            date_in_name=bool(self.date_var.get()),
         )
 
     def _persist(self):
@@ -1886,6 +1954,7 @@ class App(ctk.CTk):
             "out_dir": o.out_dir, "mode": self.mode_var.get(), "quality": o.quality, "codec": o.codec,
             "audio_format": o.audio_format, "audio_bitrate": o.audio_bitrate, "playlist": o.playlist,
             "subtitles": bool(self.sub_var.get()), "sub_langs": self._sub_langs(), "cookies": o.cookies,
+            "date_in_name": o.date_in_name,
             **{k: self.settings[k] for k in ("tour_seen", "last_version_seen") if k in self.settings},
         })
 
@@ -1900,7 +1969,7 @@ class App(ctk.CTk):
             return
         dlg = getattr(self, "_quit_dialog", None)
         if dlg is not None and dlg.winfo_exists():
-            dlg.lift()
+            raise_window(dlg)
             return
         running = sum(1 for r in self._busy_rows() if r.status != "queued")
         if running:
@@ -1916,9 +1985,21 @@ class App(ctk.CTk):
         """Running downloads are paused (their unfinished files kept for next time); one that was merging
         or converting is stopped, cleaned up and waits in the queue to start again. Then the list is saved."""
         self._closing = True
+        for t in self._stopping:
+            t.join(20)
+        try:
+            self._poll_once()  # what the downloads reported in the last moment, "done" above all
+        except Exception:  # noqa: BLE001 - nothing may stop Quit
+            LOG.error("last events failed:\n%s", traceback.format_exc())
         for jid, proc in list(self.active.items()):
             row = self.rows.get(jid)
-            if row is not None and row.status == "processing":
+            if row is None or row.job.cancel.is_set():  # cancelled a moment ago: it stays cancelled
+                proc.stop()
+                end = time.monotonic() + engine.CLEANUP_WAIT + 2
+                while jid in self.active and time.monotonic() < end:  # its thread removes the files
+                    time.sleep(0.02)
+                LOG.info("quit just after job #%d was cancelled", jid)
+            elif row.status == "processing":
                 proc.stop()
                 removed = proc.cleanup()
                 row.status = "queued"
@@ -1928,10 +2009,12 @@ class App(ctk.CTk):
                 proc.cleaned = True  # the worker thread must not remove its files while we quit
                 proc.stop(pause=True)
                 self.paused[jid] = proc
-                if row is not None:
-                    row.status = "queued" if row.status == "fetching" else "paused"
+                row.status = "queued" if row.status == "fetching" else "paused"
                 LOG.info("quit during job #%d: paused, unfinished files kept", jid)
-        self._kill_probes()
+        for row in self.rows.values():
+            if row.job.cancel.is_set() and row.status in BUSY:
+                row.status, row.detail_text = "cancelled", "Cancelled"
+        self._kill_probes(wait=True)
         self._save_queue()
         self._persist()
         self.destroy()
@@ -1959,7 +2042,7 @@ class App(ctk.CTk):
             self.pl_cb.pack_forget()
 
     def _on_focus(self, event):
-        # Auto-fill the box if a YouTube link is waiting on the clipboard.
+        # Auto-fill the box if a YouTube or TikTok link is waiting on the clipboard.
         if event.widget is not self or self._url_text().strip():
             return
         try:
@@ -1967,7 +2050,7 @@ class App(ctk.CTk):
         except Exception:
             return
         url = engine.extract_url(clip)
-        if url and engine.is_youtube(url) and url != self._last_clip:
+        if url and engine.is_supported(url) and url != self._last_clip:
             self._last_clip = url
             self._set_url_text(url)
 
@@ -2062,6 +2145,7 @@ class App(ctk.CTk):
 
     def _start_fetch(self):
         self._debounce = None
+        self.fetch_token += 1  # first, so an older lookup that is only just starting gives up by itself
         self._kill_probes()
         url = engine.extract_url(self._url_text())
         if not url:
@@ -2069,10 +2153,11 @@ class App(ctk.CTk):
             if not self._url_text().strip():
                 self._reset_preview()
             return
-        if not PLAYLISTS and engine.is_playlist_link(url):
+        problem = self._link_problem(url)
+        if problem:
             self.fetch_token += 1
             self._reset_preview()
-            self._set_state("⚠ " + NO_PLAYLISTS, AMBER)
+            self._set_state("⚠ " + problem, AMBER)
             return
         self.fetch_token += 1
         token = self.fetch_token
@@ -2109,6 +2194,13 @@ class App(ctk.CTk):
 
         threading.Thread(target=work, daemon=True).start()
 
+    @staticmethod
+    def _link_problem(url) -> Optional[str]:
+        """Links turned away before any lookup: a whole playlist (switched off), a TikTok profile or photo."""
+        if not PLAYLISTS and engine.is_playlist_link(url):
+            return NO_PLAYLISTS
+        return engine.tiktok_link_problem(url)
+
     def _probe(self, token, url, playlist, cookies) -> dict:
         """Run the lookup in its own process so it can never be blocked by a running download, and can be killed."""
         fd, out = tempfile.mkstemp(prefix="ytdl_probe_", suffix=".json")
@@ -2125,8 +2217,8 @@ class App(ctk.CTk):
             try:
                 proc.wait(timeout=LOOKUP_TIMEOUT)
             except subprocess.TimeoutExpired:
-                proc.kill()
-                raise _LookupFailed(f"Lookup timed out after {LOOKUP_TIMEOUT} s — YouTube didn't answer. "
+                engine.kill_tree(proc)
+                raise _LookupFailed(f"Lookup timed out after {LOOKUP_TIMEOUT} s — the site didn't answer. "
                                     "Press “Retry lookup”, or press Add to queue anyway (uses the Resolution menu).")
             finally:
                 self._probes.pop(token, None)
@@ -2148,14 +2240,16 @@ class App(ctk.CTk):
             raise _LookupFailed(data.get("error") or "Lookup failed.")
         return data["info"]
 
-    def _kill_probes(self):
+    def _kill_probes(self, wait=False):
+        """Stop the running lookups and what they started (deno). In the background, because it takes a
+        moment and this runs on the window's thread; wait=True when quitting."""
         with self._probe_lock:
             procs = list(self._probes.values())
         for proc in procs:
-            try:
-                proc.kill()
-            except Exception:  # noqa: BLE001
-                pass
+            t = threading.Thread(target=engine.kill_tree, args=(proc,), daemon=True)
+            t.start()
+            if wait:
+                t.join(5)
 
     def _tk_error(self, exc, val, tb):
         LOG.error("UI error:\n%s", "".join(traceback.format_exception(exc, val, tb)))
@@ -2178,7 +2272,9 @@ class App(ctk.CTk):
         an = info.get("analysis")
         if an and an["versions"]:
             self._apply_versions(an["versions"])
-        if info.get("problem"):
+        if info.get("is_playlist") and not PLAYLISTS:
+            self._set_state("⚠ " + engine.MANY_VIDEOS, AMBER)  # a link that turned out to be a list (playlists are off)
+        elif info.get("problem"):
             self._set_state("⚠ " + info["problem"], AMBER)
         elif info.get("is_playlist"):
             self._set_state(f"Playlist · {info['count']} videos — ready to download", GREEN)
@@ -2205,8 +2301,7 @@ class App(ctk.CTk):
             self.events.put(("diag", win, tb, checks, report))
 
         threading.Thread(target=work, daemon=True).start()
-        win.after(150, win.lift)
-        win.after(150, win.focus_force)
+        win.after(150, lambda: raise_window(win, focus=True))
 
     def _fill_details(self, win, tb, checks, rep_):
         if not win.winfo_exists():
@@ -2223,9 +2318,9 @@ class App(ctk.CTk):
                 lines += ["    - " + w[:400] for w in rep_["warnings"]]
                 lines.append("")
             if rep_.get("table"):
-                lines += ["ALL STREAMS YOUTUBE OFFERED", ""] + ["  " + r for r in rep_["table"].splitlines()]
+                lines += ["ALL STREAMS THE SITE OFFERED", ""] + ["  " + r for r in rep_["table"].splitlines()]
         else:
-            lines += ["", "Paste a video link to see every stream YouTube offers for it."]
+            lines += ["", "Paste a video link to see every stream the site offers for it."]
         tb.configure(state="normal")
         tb.delete("1.0", "end")
         tb.insert("1.0", "\n".join(lines))
@@ -2238,23 +2333,25 @@ class App(ctk.CTk):
             self._set_state("Paste a valid link first.", RED)
             self.url_entry.focus_set()
             return
-        if not PLAYLISTS and engine.is_playlist_link(url):
-            self._set_state("⚠ " + NO_PLAYLISTS, AMBER)
-            return
+        problem = self._link_problem(url)
         known = bool(self.info and self.info_url == url)
+        if not problem and known and self.info.get("is_playlist") and not PLAYLISTS:
+            problem = engine.MANY_VIDEOS
+        if problem:
+            self._set_state("⚠ " + problem, AMBER)
+            return
         opts = self._collect_options(use_versions=known)
         if known and self.info.get("is_playlist"):
             opts.playlist = True  # a playlist link (youtube.com/playlist?list=…) is always a playlist
-        same = self._same_in_list(url, opts)
-        if same is not None:
-            self._set_state(f"That download is already in the list ({same}).", AMBER)
-            return
-        self._persist()
         title = self.info["title"] if known else ""
         typed = self.title_var.get().strip() if known and not self.info.get("is_playlist") else ""
         if typed and typed != title and engine.safe_title(typed):
-            opts.title = engine.safe_title(typed)
-            title = opts.title
+            opts.title = title = engine.safe_title(typed)  # before the check below: it names the file
+        same = self._same_in_list(url, opts)
+        if same is not None:
+            self._set_state(self._already(opts, same), AMBER)
+            return
+        self._persist()
         thumb, dur = (self._preview_img, self._preview_dur) if known else (None, None)
         size = ""
         if known and self.pick and opts.mode == "video" and self.pick.get("size"):
@@ -2272,12 +2369,19 @@ class App(ctk.CTk):
         """The status of a row that would write the same file(s), if it is waiting, running or paused: two
         such downloads at once would write into each other's unfinished files."""
         def sig(o):
-            return (o.mode, o.format_id or o.quality, o.codec if not o.format_id else "", o.audio_format,
-                    o.audio_bitrate, o.playlist, o.title, os.path.normcase(os.path.abspath(o.out_dir or ".")))
+            # Sound in any format or bitrate is made from the same downloaded file.
+            what = () if o.mode == "audio" else (o.format_id or o.quality, o.codec if not o.format_id else "")
+            return (o.mode, what, o.playlist, o.title.lower(), os.path.normcase(os.path.abspath(o.out_dir or ".")))
         for r in self.rows.values():
             if r.job.url == url and sig(r.job.opts) == sig(opts) and (r.status in BUSY or r.status == "paused"):
                 return {"queued": "waiting", "paused": "paused"}.get(r.status, "downloading")
         return None
+
+    @staticmethod
+    def _already(opts, status) -> str:
+        if opts.mode == "audio":
+            return f"This video's audio is already in the list ({status}). Add it again once that one is finished."
+        return f"That download is already in the list ({status})."
 
     def _enqueue(self, job: Job, thumb=None, duration=None, size="", start=True, key=None):
         self.next_id = max(self.next_id, job.id) + 1
@@ -2306,17 +2410,29 @@ class App(ctk.CTk):
         row.job.cancel.set()
         if row.status == "queued":
             row.update_state(status="cancelled", detail="Cancelled")
+            # It may have started a moment ago, before the row heard of it; if not, a resumed download still
+            # has the unfinished files of its paused run.
+            proc = self.active.get(row.job.id)
+            if proc is not None:
+                self._stop_in_background(proc.stop)
+            elif row.job.files:
+                self._stop_in_background(engine.JobProcess(row.job).cleanup)
         elif row.status == "paused":
             proc = self.paused.pop(row.job.id, None)
             row.update_state(status="cancelled", detail="Cancelled")
             if proc is not None:
-                threading.Thread(target=proc.cleanup, daemon=True).start()  # its unfinished files
+                self._stop_in_background(proc.cleanup)  # its unfinished files
         else:
             proc = self.active.get(row.job.id)
             if proc is not None:
                 row.update_state(detail="Stopping…")
-                threading.Thread(target=proc.stop, daemon=True).start()
+                self._stop_in_background(proc.stop)
         self._refresh_tabs()
+
+    def _stop_in_background(self, work):
+        t = threading.Thread(target=work, daemon=True)
+        self._stopping = [x for x in self._stopping if x.is_alive()] + [t]
+        t.start()
 
     def _pause_row(self, row: Row):
         """Stop the download but keep its unfinished files; Resume runs the same job again and yt-dlp
@@ -2329,9 +2445,10 @@ class App(ctk.CTk):
     def _retry_row(self, row: Row, resume: bool = False):
         old = row.job
         if resume:  # same row, same place: continue the paused download
-            self.paused.pop(old.id, None)
+            proc = self.paused.pop(old.id, None)
             opts = dataclasses.replace(old.opts, resumed=True)
-            job = Job(self.next_id, old.url, opts, title=old.title, cancel=threading.Event())
+            job = Job(self.next_id, old.url, opts, title=old.title, cancel=threading.Event(),
+                      files=list(proc.files) if proc is not None else [])  # so Cancel can still remove them
             self.next_id += 1
             self.rows.pop(old.id, None)
             row.job = job
@@ -2340,6 +2457,10 @@ class App(ctk.CTk):
             row.bar.set(0)
             self._refresh_tabs()
             self.jobq.put(job)
+            return
+        same = self._same_in_list(old.url, old.opts)
+        if same is not None:  # added again in the meantime
+            self._set_state(self._already(old.opts, same), AMBER)
             return
         row.destroy()
         self.rows.pop(old.id, None)
@@ -2372,11 +2493,13 @@ class App(ctk.CTk):
             status = r.status
             if status in ("fetching", "downloading", "processing"):
                 status = "queued"  # only while quitting can a running one get here; _quit_now sets the rest
-            proc = self.paused.get(r.job.id)
+            # Unfinished files: of a paused run, one going on now, or one that waits to be resumed.
+            proc = self.paused.get(r.job.id) or self.active.get(r.job.id)
+            files = (proc.files if proc else r.job.files) if status in ("paused", "queued") else []
             entry = {"key": r.key, "url": r.job.url, "title": r.job.title, "opts": dataclasses.asdict(r.job.opts),
                      "status": status, "progress": round(r.bar.get(), 4), "size": r.size, "detail": r.detail_text,
                      "filepath": r.filepath, "duration": r.duration,
-                     "files": list(proc.files) if (status == "paused" and proc) else [],
+                     "files": list(files),
                      "stage": proc.stage if (status == "paused" and proc) else None}
             if r.thumb_img is not None:
                 name = r.key + ".jpg"
@@ -2405,6 +2528,13 @@ class App(ctk.CTk):
         except OSError:
             pass
 
+    @staticmethod
+    def _set_queue_aside():
+        try:
+            os.replace(QUEUE_PATH, QUEUE_PATH + ".bad")
+        except OSError:
+            pass
+
     def _restore_queue(self):
         """Bring back the list from the last time: finished, failed and paused rows as they were, waiting
         ones back in the queue (they start by themselves)."""
@@ -2412,10 +2542,14 @@ class App(ctk.CTk):
             with open(QUEUE_PATH, encoding="utf-8") as f:
                 data = json.load(f)
             entries = data.get("rows") or []
+            if not isinstance(entries, list):
+                raise ValueError("no list of downloads in it")
         except FileNotFoundError:
             entries = []
-        except Exception:  # noqa: BLE001 - a damaged file: start with an empty list
-            LOG.warning("download list could not be read:\n%s", traceback.format_exc())
+        except Exception:  # noqa: BLE001 - a damaged file: start with an empty list, keep the file
+            LOG.warning("download list could not be read; set aside as queue.json.bad:\n%s",
+                        traceback.format_exc())
+            self._set_queue_aside()
             entries = []
         fields = set(Options.__dataclass_fields__)
         for e in entries[-QUEUE_MAX:]:
@@ -2432,7 +2566,8 @@ class App(ctk.CTk):
                         img.load()
                     except Exception:  # noqa: BLE001 - picture gone: the row shows a dark box
                         img = None
-                job = Job(self.next_id, e["url"], opts, title=e.get("title") or "", cancel=threading.Event())
+                job = Job(self.next_id, e["url"], opts, title=e.get("title") or "", cancel=threading.Event(),
+                          files=[f for f in e.get("files") or [] if isinstance(f, str)])
                 row = self._enqueue(job, thumb=img, duration=e.get("duration"), size=e.get("size") or "",
                                     start=status == "queued", key=e.get("key"))
                 if status == "queued":
@@ -2441,7 +2576,6 @@ class App(ctk.CTk):
                                  progress=float(e.get("progress") or 0))
                 if status == "paused":
                     proc = engine.JobProcess(job)
-                    proc.files = [f for f in e.get("files") or [] if isinstance(f, str)]
                     proc.stage = e.get("stage")
                     proc.paused = True
                     self.paused[job.id] = proc
@@ -2484,6 +2618,9 @@ class App(ctk.CTk):
             self.active[job.id] = proc
             try:
                 proc.run(emit)
+            except Exception as e:  # noqa: BLE001 - this thread must live on for the next download
+                LOG.error("job #%d failed:\n%s", job.id, traceback.format_exc())
+                emit(status="error", detail=f"The download couldn't start ({e}).")
             finally:
                 self.active.pop(job.id, None)
                 if proc.paused and not proc.cleaned:
@@ -2665,7 +2802,7 @@ class App(ctk.CTk):
     # ------------------------------------------------------------ about --- #
     def open_about(self, whats_new: bool = False):
         if self.about is not None and self.about.winfo_exists():
-            self.about.lift()
+            raise_window(self.about)
             return
         self.about = AboutWindow(self, whats_new=whats_new)
 
@@ -2683,7 +2820,7 @@ class App(ctk.CTk):
         if st == "available":
             if frozen:
                 return f"Version {latest} is out. It comes with the next YT Downloader update.", MUTED
-            return f"Version {latest} is out. Updating keeps YouTube downloads working.", MUTED
+            return f"Version {latest} is out. Updating keeps downloads working.", MUTED
         if st == "updating":
             return "Downloading and installing. This can take a minute.", MUTED
         if st == "updated":
@@ -2813,8 +2950,8 @@ class App(ctk.CTk):
         busy = self._busy_rows()
         if busy or self.active:
             ConfirmDialog(self, "Update while downloading?",
-                          "Downloads that are running or waiting stop, and their unfinished files are removed. "
-                          "YT Downloader opens again by itself in about a minute.",
+                          "Running downloads are paused, and you can resume them when YT Downloader opens again by "
+                          "itself in about a minute. Your list and the downloads waiting in it are kept.",
                           "Keep downloading", "Update now", on_confirm=self._run_update)
             return
         self._run_update()

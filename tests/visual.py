@@ -4,11 +4,13 @@
     .venv\\Scripts\\python.exe tests\\visual.py --only 03    one screen
     .venv\\Scripts\\python.exe tests\\visual.py --exe        the built exe (build_exe.bat first): fresh
                                                       install, second start, first start after an update
+    add --quiet to run on a separate, invisible Windows desktop instead (nothing appears at all)
 
-How it stays quiet: the app runs on a separate, invisible Windows desktop, so its windows can never take
-the keyboard or appear on screen. Pictures are taken with PrintWindow. The run fails if any window of ours
-ever becomes the foreground window, or if a screen raises an error. Settings and log go to a temporary
-folder (YTDL_TEST_DATA_DIR), never the real ones. No internet is used.
+How it stays out of the way: the app's windows are real, visible and full size, but each one opens behind
+all other windows without taking the keyboard (YTDL_TEST_BEHIND: see open_behind() in app.py) and never
+raises itself. Pictures are taken with PrintWindow, which works on covered windows. The run fails if any
+window of ours ever becomes the foreground window, or if a screen raises an error. Settings and log go to a
+temporary folder (YTDL_TEST_DATA_DIR), never the real ones. No internet is used.
 """
 from __future__ import annotations
 
@@ -32,7 +34,8 @@ k = ctypes.windll.kernel32
 
 
 # --------------------------------------------------------------------------- #
-# Outside: create the invisible desktop, run the inside part there, watch the foreground
+# Outside: start the inside part (behind the user's windows, or with --quiet on an invisible desktop) and
+# watch the foreground
 # --------------------------------------------------------------------------- #
 class _SI(ctypes.Structure):
     _fields_ = [("cb", W.DWORD), ("lpReserved", W.LPWSTR), ("lpDesktop", W.LPWSTR), ("lpTitle", W.LPWSTR),
@@ -47,17 +50,22 @@ class _PI(ctypes.Structure):
 
 def outside(argv) -> int:
     os.makedirs(OUT, exist_ok=True)
-    u.CreateDesktopW.restype = W.HANDLE
-    hdesk = u.CreateDesktopW(DESKTOP, None, None, 0, 0x10000000, None)
-    if not hdesk:
-        print("Could not create the hidden desktop:", ctypes.GetLastError())
-        return 1
+    quiet = "--quiet" in argv
+    hdesk = None
+    if quiet:
+        u.CreateDesktopW.restype = W.HANDLE
+        hdesk = u.CreateDesktopW(DESKTOP, None, None, 0, 0x10000000, None)
+        if not hdesk:
+            print("Could not create the hidden desktop:", ctypes.GetLastError())
+            return 1
     data = tempfile.mkdtemp(prefix="ytdl_visual_")
     env = dict(os.environ, YTDL_TEST_DATA_DIR=data)
+    if not quiet:
+        env["YTDL_TEST_BEHIND"] = "1"  # every window opens behind the user's, without the keyboard
     block = "".join(f"{a}={b}\0" for a, b in env.items()) + "\0"
     si = _SI()
     si.cb = ctypes.sizeof(_SI)
-    si.lpDesktop = DESKTOP
+    si.lpDesktop = DESKTOP if quiet else None
     pi = _PI()
     report = os.path.join(data, "report.txt")
     mode = "--inside-exe" if "--exe" in argv else "--inside"
@@ -69,7 +77,7 @@ def outside(argv) -> int:
                           0x08000000 | 0x00000400, ctypes.create_unicode_buffer(block), ROOT,
                           ctypes.byref(si), ctypes.byref(pi))  # CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT
     if not ok:
-        print("Could not start the app on the hidden desktop:", ctypes.GetLastError())
+        print("Could not start the test app:", ctypes.GetLastError())
         return 1
     stolen = []
     while k.WaitForSingleObject(pi.hp, 5) == 0x102:  # still running
@@ -93,7 +101,8 @@ def outside(argv) -> int:
     k.GetExitCodeProcess(pi.hp, ctypes.byref(code))
     k.CloseHandle(pi.hp)
     k.CloseHandle(pi.ht)
-    u.CloseDesktop(hdesk)
+    if hdesk:
+        u.CloseDesktop(hdesk)
     text = open(report, encoding="utf-8").read() if os.path.exists(report) else "(no report)"
     import shutil
     shutil.rmtree(data, ignore_errors=True)  # test settings, log and report
@@ -104,7 +113,7 @@ def outside(argv) -> int:
 
 
 # --------------------------------------------------------------------------- #
-# Inside (on the hidden desktop): drive the real app into each screen and capture it
+# Inside: drive the real app into each screen and capture it
 # --------------------------------------------------------------------------- #
 def grab(win, path):
     from PIL import Image
@@ -205,7 +214,7 @@ def inside(argv) -> int:
             progress=1.0, detail="Already in folder · 2160p VP9 · 1.4 GB", size="1.4 GB", filepath=out_dir)
         row("Members-only behind the scenes", status="error",
             detail="Join this channel to get access to members-only content  → Open Settings (the gear), pick your "
-                   "browser under “Sign in to YouTube from” and try again.")
+                   "browser under “Sign in through your browser” and try again.")
         row("A very long title that keeps going to check how the queue row copes when a channel writes "
             "an entire sentence as the name of its video", status="cancelled", detail="Cancelled")
         row("Drone shots: settings for golden hour", picture("#d98a4a", "#5a3a44", 260), 412, "~96.0 MB",
@@ -311,6 +320,72 @@ def inside(argv) -> int:
         a._download()
         assert len(a.rows) == before, "a playlist link was added"
         shot("35", "playlist-not-supported")
+        # TikTok: a profile link is turned away; a video shows its upright picture whole
+        a._set_url_text("https://www.tiktok.com/@street.food.diaries")
+        a._start_fetch()
+        settle(0.3)
+        assert app.engine.MANY_VIDEOS in a.p_state.cget("text"), a.p_state.cget("text")
+        shot("36", "tiktok-profile")
+        import io
+        tall = Image.new("RGB", (540, 960), "#2b1d3a")
+        d = ImageDraw.Draw(tall)
+        d.rectangle((0, 620, 540, 960), fill="#c45a2c")
+        d.ellipse((170, 180, 370, 380), fill="#f0c75e")
+        buf = io.BytesIO()
+        tall.save(buf, "PNG")
+        upright = app.engine.prepare_thumbnail(buf.getvalue(), size=(384, 216))
+        tt = {"title": "Making hand-pulled noodles at a night market stall", "uploader": "street.food.diaries",
+              "duration": 47, "is_playlist": False, "count": 1, "problem": None, "warnings": [], "table": "",
+              "analysis": {"versions": [
+                  {"label": "1080p · H.265 · ~9.8 MB", "vid": "h265_1080", "aid": None, "height": 1080, "fps": 30,
+                   "family": "H.265", "hdr": "", "size": 9.8e6, "merge": None},
+                  {"label": "1080p · H.264 · ~12.4 MB", "vid": "h264_1080", "aid": None, "height": 1080, "fps": 30,
+                   "family": "H.264", "hdr": "", "size": 1.24e7, "merge": "mp4"},
+                  {"label": "576p · H.264 · ~4.1 MB", "vid": "h264_540", "aid": None, "height": 576, "fps": 30,
+                   "family": "H.264", "hdr": "", "size": 4.1e6, "merge": "mp4"}],
+                  "max_height": 1080, "audio_kbps": 0, "families": [("H.265", 1080), ("H.264", 1080)]}}
+        tturl = "https://www.tiktok.com/@street.food.diaries/video/7451234567890123456"
+        a._set_url_text(tturl)
+        a._last_text = tturl
+        a._show_info(tturl, tt, upright)
+        assert a.res_field.get() == "1080p" and a.fmt_field.get() == "MP4 · H.264", (a.res_field.get(),
+                                                                                       a.fmt_field.get())
+        ttrow = row("Making hand-pulled noodles at a night market stall",
+                    app.engine.prepare_thumbnail(buf.getvalue()), 47, "~12.4 MB", status="downloading",
+                    progress=0.3, speed="3.1 MB/s", eta=4)
+        ttrow.job.url = tturl
+        shot("37", "tiktok-preview")
+        ttrow._menu()
+        settle(0.3)
+        labels = [b.cget("text") for b, _ in app.PopupMenu.current.rows]
+        assert "Open in TikTok" in labels, labels
+        app.PopupMenu.current.close()
+        # Settings: always the highest quality, and the publish date in file names
+        preview()
+        assert a.res_field.get() == "1080p", a.res_field.get()
+        a._gear_menu()
+        settle(0.3)
+        m = app.PopupMenu.current
+        labels = [b.cget("text") for b, _ in m.rows]
+        assert "Always pick the highest quality" in labels and "Put the publish date in file names" in labels
+        hi = next(act for b, act in m.rows if b.cget("text") == "Always pick the highest quality")
+        m._choose(None, hi)  # tick it: the menu stays open
+        da = next(act for b, act in m.rows if b.cget("text") == "Put the publish date in file names")
+        m._choose(None, da)
+        settle(0.2)
+        assert a.res_field.get() == "2160p", "highest quality should pick the 2160p version"
+        assert a._collect_options().date_in_name and a.std_q == "Best available"
+        shot("38", "menu-settings-ticked", m)
+        m.close()
+        a.best_var.set(False)
+        a._best_changed()
+        a.date_var.set(False)
+        a._persist()
+        assert a.res_field.get() == "1080p", a.res_field.get()
+        for r in (ttrow,):
+            a.rows.pop(r.job.id).destroy()
+        a._refresh_tabs()
+        a._set_url_text("")
         a._on_close()  # downloads are running: our own dialog, not a Windows box
         settle(0.6)  # past customtkinter's icon swap
         dlg = a._quit_dialog
@@ -373,6 +448,13 @@ def inside(argv) -> int:
         assert notes and "Faster lookups" in notes[0].body.cget("text"), "See what's new did not open"
         shot("26", "update-whats-new", notes[0])
         notes[0].destroy()
+        a.restart_to_update()  # downloads are running: asks first, and says what really happens to them
+        settle(0.6)
+        ask = [w for w in a.winfo_children() if isinstance(w, app.ConfirmDialog)][-1]
+        said = ask.body.cget("text")
+        assert "paused" in said and "removed" not in said, said
+        shot("39", "update-while-downloading", ask)
+        ask.destroy()
         app.INSTALLED = False
         a.app_dl, a.app_release = ("idle",), {}
         a._set_engine("updating")
@@ -443,7 +525,7 @@ def inside(argv) -> int:
 # Inside, --exe: the real built exe, started three times
 # --------------------------------------------------------------------------- #
 def windows_of(pid) -> dict:
-    """Visible top-level windows of a process on this (hidden) desktop: {title: hwnd}."""
+    """Visible top-level windows of a process on this desktop: {title: hwnd}."""
     found = {}
 
     @ctypes.WINFUNCTYPE(W.BOOL, W.HWND, W.LPARAM)

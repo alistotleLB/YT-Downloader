@@ -17,25 +17,30 @@ Run `build_exe.bat` (after `run.bat` has created `.venv`; needs [NSIS](https://n
 
 ## Checks
 
-All of them run quietly: no window ever comes to the front.
+None of them takes the keyboard or comes to the front: the screenshot test's windows open behind yours, and the installer test runs on a hidden desktop.
 
 ```powershell
 .venv\Scripts\python.exe tests\check_engine.py
 ```
-Offline checks of file names, options, error wording, clean-up, the download helper process, What's new and first-run logic. `--only <name>` runs one; `--live` adds two real downloads from YouTube.
+Offline checks of file names, options, error wording, clean-up, the download helper process, What's new and first-run logic. `--only <name>` runs one; `--live` adds real downloads from YouTube and TikTok.
+
+```powershell
+.venv\Scripts\python.exe tests\check_app.py
+```
+Runs the real window with stand-in downloads (nothing goes online) and checks the queue, Cancel and Resume, the remembered list, settings and lookups. `--only <name>` runs one.
 
 ```powershell
 .venv\Scripts\python.exe tests\visual.py
 ```
-Runs the real window on a hidden Windows desktop and saves screenshots to `dist\visual\`. Fails if a window of ours ever becomes the foreground window. `--only 03` takes one screen; `--exe` tests the built exe (fresh install, second start, first start after an update).
+Runs the real window and saves screenshots to `dist\visual\`. Its windows are visible and full size but open behind your windows, so you can keep working. Fails if a window of ours ever becomes the foreground window. `--only 03` takes one screen; `--exe` tests the built exe (fresh install, second start, first start after an update); `--quiet` runs on a hidden Windows desktop instead. Use `--exe --quiet` for the built exe: when it opens behind, Windows still makes its first window the active one for a moment.
 
 ```powershell
 .venv\Scripts\python.exe tests\check_installer.py
 ```
-Runs the real installer on the hidden desktop: installs like a person would (into a temporary folder), checks the app opens with its settings in AppData, updates it with `/UPDATE` while it's open, then removes it and checks nothing is left. The Start menu and desktop shortcuts exist for a few seconds during the run. Refuses to run while YT Downloader is installed on the PC.
+Runs the real installer on the hidden desktop: installs like a person would (into a temporary folder), checks the app opens with its settings in AppData, updates it with `/UPDATE` while it's open (old program files must go, settings must stay), then removes it and checks nothing is left. The Start menu and desktop shortcuts exist for a few seconds during the run. Refuses to run while YT Downloader is installed on the PC.
 
 ## Releasing
 
 1. Raise `APP_VERSION` in `app.py` (the only place it's written) and add a `CHANGELOG.md` section in the same shape as the others: `## X.Y.Z (date)` and at most five `- **Name:** what it does for you` lines. The app's What's new is built from it.
-2. Run both checks and `build_exe.bat`, then `tests\visual.py --exe` and `tests\check_installer.py`.
+2. Run `check_engine.py --live`, `check_app.py`, `visual.py` and `build_exe.bat`, then `tests\visual.py --exe --quiet` and `tests\check_installer.py`.
 3. Write `docs\releases\X.Y.Z.md` (its "## What's new" items are what the app shows before updating), tag `vX.Y.Z` and publish a GitHub release with both files from `dist\release\`. Installed copies find `YT-Downloader-Setup.exe` on the latest release, download it in the background and offer "Restart to update"; keep that exact file name.
