@@ -68,7 +68,7 @@ VIAddVersionKey "LegalCopyright" "${AUTHOR}"
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipWhenUpdating
 !define MUI_PAGE_CUSTOMFUNCTION_SHOW WelcomeShow
 !define MUI_WELCOMEPAGE_TITLE "Install ${APP}"
-!define MUI_WELCOMEPAGE_TEXT "Save YouTube videos, or just their sound, to your PC in the quality you choose.$\r$\n$\r$\nIt installs for you only, so no administrator password is needed, and takes about a minute.$\r$\n$\r$\nClick Install to start."
+!define MUI_WELCOMEPAGE_TEXT "Save YouTube and TikTok videos, or just their sound, to your PC in the quality you choose.$\r$\n$\r$\nIt installs for you only, so no administrator password is needed, and takes about a minute.$\r$\n$\r$\nClick Install to start."
 !insertmacro MUI_PAGE_WELCOME
 
 !define MUI_PAGE_HEADER_TEXT "Installing ${APP}"
