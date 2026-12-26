@@ -1,7 +1,7 @@
 """YT Downloader — paste a link, pick a quality, download. Powered by yt-dlp."""
 from __future__ import annotations
 
-APP_VERSION = "1.8.0"  # the one place the version is written
+APP_VERSION = "1.9.0"  # the one place the version is written
 GITHUB_REPO = "alistotleLB/YT-Downloader"
 GITHUB_URL = f"https://github.com/{GITHUB_REPO}"
 
@@ -47,6 +47,7 @@ from PIL import Image
 
 import appinfo
 import engine
+import parts as parts_mod
 from engine import Job, Options
 
 LOOKUP_TIMEOUT = 60  # seconds before a lookup is abandoned
@@ -300,7 +301,7 @@ def card_picture(img, size: tuple, radius: int, behind: str, duration=None, badg
     if duration:
         d = ImageDraw.Draw(pic, "RGBA")
         f = _pil_font(badge * 2)
-        text = engine.fmt_duration(duration)
+        text = duration if isinstance(duration, str) else engine.fmt_duration(duration)
         l, t, r, b = d.textbbox((0, 0), text, font=f)
         pw, ph = badge * 2 // 2 + 2, badge * 2 // 3
         bw, bh = (r - l) + 2 * pw, (b - t) + 2 * ph
@@ -640,11 +641,256 @@ class Field(ctk.CTkFrame):
 
     def set_enabled(self, on: bool):
         self.enabled = on
-        color = TEXT if on else MUTED
+        color = TEXT if on else SUB
         self.lbl.configure(text_color=color)
-        self.chev.configure(image=icon(self._chev_name, 18, color))
+        self.chev.configure(image=icon(self._chev_name, 18, TEXT if on else FIELD))  # nothing to open: not seen
         if self.icon_lbl is not None:
             self.icon_lbl.configure(image=icon(self._icon_name, 20, color))
+
+
+def keys_too(btn):
+    """Let the keyboard reach a button: Tab goes to it (white border), Space or Enter presses it."""
+    tk.Frame.configure(btn, takefocus=1)
+    normal = btn.cget("border_width"), btn.cget("border_color")
+    tk.Misc.bind(btn, "<FocusIn>", lambda e: btn.configure(border_width=2, border_color=TEXT))
+    tk.Misc.bind(btn, "<FocusOut>", lambda e: btn.configure(border_width=normal[0], border_color=normal[1]))
+    for key in ("<space>", "<Return>"):
+        tk.Misc.bind(btn, key, lambda e: (btn.invoke(), "break")[1])
+    return btn
+
+
+class Timeline(tk.Canvas):
+    """The whole video as a strip of small pictures, with a frame around each part. The chosen part has two
+    grips to drag; its middle moves it whole. Keyboard: Tab goes from the start grip to the end grip, the arrow
+    keys move it one second (with Shift a tenth). `changed(what)` is called after every change; the list of
+    parts is the app's own and is edited in place."""
+    HEIGHT = 52
+    GRIP = 11
+
+    def __init__(self, master, changed, before=lambda: None):
+        super().__init__(master, bg=CARD, bd=0, highlightthickness=0, takefocus=1)
+        self.changed, self.before = changed, before  # before(): a press is coming, take over typed times first
+        self.duration, self.parts, self.frames = 0.0, [], None
+        self.active, self.handle = 0, "in"
+        self._base = self._dim = self._shot = self._drag = self._under = None
+        self.bind("<Configure>", lambda e: self.new_pictures())
+        self.bind("<Button-1>", self._press)
+        self.bind("<B1-Motion>", self._move)
+        self.bind("<ButtonRelease-1>", self._release)
+        self.bind("<Motion>", self._hover)
+        self.bind("<FocusIn>", lambda e: self.draw())
+        self.bind("<FocusOut>", lambda e: self.draw())
+        self.bind("<Tab>", lambda e: self._tab("in", "out"))
+        self.bind("<Shift-Tab>", lambda e: self._tab("out", "in"))
+        for key, by in (("Left", -1), ("Right", 1), ("Shift-Left", -0.1), ("Shift-Right", 0.1)):
+            self.bind(f"<{key}>", lambda e, by=by: self.nudge(by))
+
+    @property
+    def dragging(self) -> bool:
+        return self._drag is not None
+
+    def load(self, duration, parts, frames):
+        self.duration, self.parts, self.frames = duration, parts, frames
+        self.active = min(self.active, len(parts) - 1)
+        self.new_pictures()
+
+    # ---- where things are (in real pixels)
+    def _s(self) -> float:
+        return ctk.ScalingTracker.get_widget_scaling(self.master)
+
+    def _grip(self) -> int:
+        return round(self.GRIP * self._s())
+
+    def _x(self, sec) -> int:
+        g = self._grip()
+        return g + round(sec / self.duration * (self.winfo_width() - 2 * g))
+
+    def _sec(self, x) -> float:
+        g = self._grip()
+        return (x - g) / max(1, self.winfo_width() - 2 * g) * self.duration
+
+    def limits(self) -> tuple:
+        """How far the chosen part can reach: up to its neighbours."""
+        i = self.active
+        return (self.parts[i - 1][1] if i else 0.0,
+                self.parts[i + 1][0] if i + 1 < len(self.parts) else self.duration)
+
+    def _hit(self, x):
+        """(part, "in" | "out" | "move") at x; the chosen part first, its grips before its middle."""
+        g, near = self._grip(), round(5 * self._s())
+        order = [self.active] + [i for i in range(len(self.parts)) if i != self.active]
+        for i in order:
+            a, b = (self._x(t) for t in self.parts[i])
+            inside = min(near, (b - a) // 3)  # a narrow part keeps a middle
+            if a - g - near <= x <= a + inside:
+                return i, "in"
+            if b - inside <= x <= b + g + near:
+                return i, "out"
+            if a < x < b:
+                return i, "move"
+        return None
+
+    # ---- moving
+    def _snap(self, sec) -> float:
+        if sec >= self.duration:  # the real end, also when it isn't a round number
+            return self.duration
+        return float(round(sec)) if self.duration > 300 else round(sec, 1)
+
+    def _set(self, what, sec) -> bool:
+        p, (lo, hi), least = self.parts[self.active], self.limits(), parts_mod.MIN_PART
+        was = list(p)
+        if what == "in":
+            p[0] = max(lo, min(sec, p[1] - least))
+        elif what == "out":
+            p[1] = min(hi, max(sec, p[0] + least))
+        else:
+            size = p[1] - p[0]
+            p[0] = max(lo, min(sec, hi - size))
+            p[1] = p[0] + size
+        return p != was
+
+    def choose(self, handle, part=None):
+        """Make this end of this part the one the keys move and the picture shows."""
+        if self.parts and (handle, self.active if part is None else part) != (self.handle, self.active):
+            self.handle, self.active = handle, self.active if part is None else part
+            self.changed("choose")
+
+    def nudge(self, by):
+        if self.parts:
+            p = self.parts[self.active]
+            if self._set(self.handle, round(p[self.handle == "out"] + by, 1)):
+                self.changed(self.handle)
+        return "break"
+
+    def _tab(self, here, there):
+        """From grip to grip and on to the next part; after the last one, out of the timeline."""
+        step = 1 if here == "in" else -1
+        if self.handle == here:
+            self.choose(there)
+        elif 0 <= self.active + step < len(self.parts):
+            self.choose(here, self.active + step)
+        else:
+            return None
+        return "break"
+
+    def _press(self, e):
+        self.before()
+        self.focus_set()
+        hit = self._hit(e.x) if self.parts else None
+        if hit is None:
+            return
+        part, what = hit
+        other = part != self.active
+        # Short parts close together lie under the chosen one's grips: a click there (no drag) gets to them.
+        self._under = None if other else self._covered(e.x)
+        self.active = part
+        if what != "move":
+            self.handle = what
+        elif other:
+            self.handle = "in"
+        p = self.parts[part]
+        self._drag = (what, e.x - self._x(p[1] if what == "out" else p[0]))
+        self.changed("choose")
+
+    def _move(self, e):
+        if self._drag is None:
+            return
+        what, off = self._drag
+        self._under = None  # a drag, not a click
+        if self._set(what, self._snap(self._sec(e.x - off))):
+            self.changed(what)
+
+    def _covered(self, x):
+        near = round(5 * self._s())
+        for i in [*range(self.active + 1, len(self.parts)), *range(self.active)]:
+            a, b = (self._x(t) for t in self.parts[i])
+            if a - near <= x <= b + near:
+                return i
+        return None
+
+    def _release(self, _e):
+        self._drag, under, self._under = None, self._under, None
+        if under is not None:
+            self.choose("in", under)
+
+    def _hover(self, e):
+        hit = self._hit(e.x) if self.parts else None
+        want = "" if hit is None else ("sb_h_double_arrow" if hit[1] != "move" else
+                                       "fleur" if hit[0] == self.active else "hand2")
+        if want != self.cget("cursor"):
+            self.configure(cursor=want)
+
+    # ---- drawing
+    def new_pictures(self):
+        self._base = None
+        self.draw()
+
+    def _strip(self, w, h):
+        """The strip without any frames: as many pictures as fit side by side, each from its own moment."""
+        from PIL import ImageOps
+        strip = Image.new("RGB", (w, h), "#3A3D41")
+        if self.frames is None or not self.frames.possible:
+            return strip
+        first = self.frames.at(0)
+        wide = max(8, round(h * (first.width / first.height if first is not None else 16 / 9)))
+        n = max(1, round(w / wide))
+        for i in range(n):
+            x0, x1 = i * w // n, (i + 1) * w // n
+            im = self.frames.at((i + 0.5) / n * self.duration)
+            if im is not None:
+                strip.paste(ImageOps.fit(im, (x1 - x0, h), Image.LANCZOS), (x0, 0))
+        return strip
+
+    def _grip_picture(self, side, w, h, lit):
+        """An amber grip with its outer corners rounded; white when the keys move it."""
+        from PIL import ImageDraw
+        k = 4
+        im = Image.new("L", (w * k, h * k), 0)
+        r = round(5 * self._s()) * k
+        ImageDraw.Draw(im).rounded_rectangle((0, 0, w * k - 1, h * k - 1), r, fill=255,
+                                             corners=(side == "in", side == "out", side == "out", side == "in"))
+        body = Image.new("RGB", (w * k, h * k), "#FFFFFF" if lit else ACCENT)
+        d, lw, lh = ImageDraw.Draw(body), max(k, round(1.5 * self._s() * k)), h * k // 3
+        cx, y0 = w * k // 2, (h * k - lh) // 2
+        d.rounded_rectangle((cx - lw, y0, cx + lw, y0 + lh), lw, fill=ON_ACCENT)
+        return body.resize((w, h), Image.LANCZOS), im.resize((w, h), Image.LANCZOS)
+
+    def draw(self):
+        from PIL import ImageDraw, ImageTk
+        w, h = self.winfo_width(), self.winfo_height()
+        if w < 60 or h < 20 or not self.parts or not self.duration:
+            return
+        g, line = self._grip(), max(2, round(3 * self._s()))
+        if self._base is None or self._base.size != (w - 2 * g, h - 2 * line):
+            self._base = self._strip(w - 2 * g, h - 2 * line)
+            self._dim = Image.blend(self._base, Image.new("RGB", self._base.size, CARD), 0.68)
+        pic = Image.new("RGB", (w, h), CARD)
+        d = ImageDraw.Draw(pic)
+        d.rectangle((0, line, w - 1, h - line - 1), fill="#25282B")  # room for the grips at both ends
+        pic.paste(self._dim, (g, line))
+        spans = [(self._x(a), max(self._x(b), self._x(a) + 1)) for a, b in self.parts]
+        for i, (a, b) in enumerate(spans):
+            pic.paste(self._base.crop((a - g, 0, b - g, h - 2 * line)), (a, line))
+            if i != self.active:
+                wide = max(0, round(9 * self._s()) - (b - a))  # a short part of a long video: still a box to click
+                a, b = a - wide // 2, b + wide - wide // 2
+                d.rectangle((a, line, b - 1, h - line - 1), outline=ACCENT, width=max(1, line - 1))
+        a, b = spans[self.active]
+        d.rectangle((a, 0, b - 1, line - 1), fill=ACCENT)
+        d.rectangle((a, h - line, b - 1, h - 1), fill=ACCENT)
+        focus = self.focus_get_safe()
+        for side, x in (("in", a - g), ("out", b)):
+            body, mask = self._grip_picture(side, g, h, focus and side == self.handle)
+            pic.paste(body, (x, 0), mask)
+        self._shot = ImageTk.PhotoImage(pic, master=self)
+        self.delete("all")
+        self.create_image(0, 0, image=self._shot, anchor="nw")
+
+    def focus_get_safe(self) -> bool:
+        try:
+            return self.focus_get() is self
+        except KeyError:
+            return False
 
 
 # --------------------------------------------------------------------------- #
@@ -689,7 +935,8 @@ def describe_options(o: Options) -> str:
     """The row's second line before the download starts: 'MP4 · H.264 · 1080p'."""
     if o.mode == "audio":
         fmt = o.audio_format.upper()
-        return fmt if o.audio_format == "wav" else f"{fmt} · {o.audio_bitrate} kbps"
+        fmt = fmt if o.audio_format == "wav" else f"{fmt} · {o.audio_bitrate} kbps"
+        return f"{fmt} · {parts_mod.words(o.parts)}" if o.parts else fmt
     if o.format_id and o.height:
         fam = o.family or ""
         parts = (["MP4", fam] if o.merge == "mp4" else [fam]) + [f"{o.height}p"]
@@ -701,11 +948,14 @@ def describe_options(o: Options) -> str:
                  f"up to {cap}p" if cap else "best quality"]
     if o.playlist:
         parts.append("playlist")
+    if o.parts:  # always made anew as MP4, whatever it is made from
+        parts = ["MP4", next((p for p in parts if p.endswith("p")), ""), parts_mod.words(o.parts)]
     return " · ".join(p for p in parts if p)
 
 
 LEFT_W = 400  # the New download panel
-COMPACT_SAVES = 50  # height the tight spacing gains in a short window
+READ_FIRST = "Reading the new link first. Then choose the part."
+COMPACT_SAVES = 80  # more than the tight spacing ever gains (54 to 58), or it would flip back and forth
 PREVIEW_W = LEFT_W - 40
 CODEC_NAMES = {  # shorter names for the Format box before a video is looked up
     "MP4 · H.264 (best for editing)": "MP4 · H.264",
@@ -803,6 +1053,11 @@ class Row(ctk.CTkFrame):
         self.grid_columnconfigure(3, minsize=40)
         self._show_status()
 
+    @property
+    def can_pause(self) -> bool:
+        """Parts of a video are cut while they arrive: stopped halfway, they start over."""
+        return not self.job.opts.parts
+
     # ---- drawing
     @staticmethod
     def _short(s: str, n: int = 90) -> str:
@@ -837,9 +1092,10 @@ class Row(ctk.CTkFrame):
         self._fit_w = w
         # a narrow window gets a smaller picture and a narrower progress column (with a margin, so a
         # scrollbar appearing can't flip it back and forth)
-        was = getattr(self, "_narrow", False)
+        # kept on the list, so a new row never gets another size than the ones already there
+        was = getattr(self.master, "_narrow_rows", False)
         narrow = w < 840 if was else w < 800
-        self._narrow = narrow
+        self.master._narrow_rows = narrow
         st_w = 160 if narrow else 250
         if self._st.cget("width") != st_w:
             self._st.configure(width=st_w)
@@ -895,7 +1151,7 @@ class Row(ctk.CTkFrame):
             self.badge.grid(row=1, column=0, sticky="w")
         # The one action next to "more": pause a download, resume a paused one, open a finished one's
         # folder, retry a failed one. Everything else is in the "more" menu.
-        act = {"downloading": ("pause", self._on_pause is not None),
+        act = {"downloading": ("pause", self._on_pause is not None) if self.can_pause else ("x", True),
                "paused": ("play", True),
                "done": ("folder", bool(self.filepath)),
                "error": ("rotate-ccw", True),
@@ -954,11 +1210,11 @@ class Row(ctk.CTkFrame):
     # ---- actions
     def _act(self):
         s = self.status
-        if s == "downloading" and self._on_pause:
+        if s == "downloading" and self._on_pause and self.can_pause:
             self._on_pause(self)
         elif s == "paused":
             self._on_retry(self, resume=True)
-        elif s in ("fetching", "processing"):
+        elif s in ACTIVE:
             self._on_cancel(self)
         elif s == "done" and self.filepath:
             reveal(self.filepath)
@@ -975,7 +1231,7 @@ class Row(ctk.CTkFrame):
     def _menu(self):
         s = self.status
         items = []
-        if s == "downloading" and self._on_pause:
+        if s == "downloading" and self._on_pause and self.can_pause:
             items.append(("Pause", lambda: self._on_pause(self)))
         if s == "paused":
             items.append(("Resume", lambda: self._on_retry(self, resume=True)))
@@ -1022,7 +1278,7 @@ class Row(ctk.CTkFrame):
             if "speed" in f or "eta" in f:
                 bits = []
                 if f.get("item"):
-                    bits.append(f"{f['item'][0]} of {f['item'][1]}")
+                    bits.append(f"{'Part ' if self.job.opts.parts else ''}{f['item'][0]} of {f['item'][1]}")
                 bits += [f.get("speed") or "", fmt_left(f.get("eta"))]
                 self.speed.configure(text="  ·  ".join(b for b in bits if b))
             elif "detail" in f:
@@ -1392,6 +1648,14 @@ class App(ctk.CTk):
         self._debounce = None
         self._last_clip = None
         self._thumb_ref = None
+        self._added, self._added_at = None, 0.0  # what was last added to the queue, see _choice
+        self._want_part = None  # a link whose timeline opens as soon as it was read
+        self.part_on = False  # "Part of it": only self.parts of the video on screen are downloaded
+        self.parts: list = []  # [[start, end], …] in seconds, in video order
+        self.frames = None  # parts.Frames: the pictures on the timeline
+        self._frame_at = None  # (words, seconds): the frame shown in place of the video's picture
+        self._float = self._float_timer = None  # that frame above the timeline, when there's no room for it
+        self._ready_shown = False
         self.versions = None  # label -> version dict, once the real list is known
         self.std_q = "1080p"
         self.last_report = None
@@ -1555,9 +1819,11 @@ class App(ctk.CTk):
         self._state_anchor = ctk.CTkFrame(inner, fg_color="transparent", height=0)
         self._state_anchor.pack(**P)
 
+        self._gaps = []
+        self._build_parts(inner)
         t = self._label(inner, "Title")
         t.pack(**P, pady=(10, 4))
-        self._gaps = [(t, (10, 4), (4, 2))]
+        self._gaps.append((t, (10, 4), (4, 2)))
         self.title_box, self.title_entry = self._boxed_entry(inner, var=self.title_var, icon_right="pencil")
         self.title_box.pack(**P)
         self.title_entry.configure(state="disabled")
@@ -1589,17 +1855,15 @@ class App(ctk.CTk):
         self.fmt_field.grid(row=1, column=1, sticky="ew", padx=(12, 0))
         self.q_menu = self.res_field  # older name, kept for the tour and tests
 
-        t = self._label(inner, "Subtitles")
-        t.pack(**P, pady=(14, 4))
-        self._gaps.append((t, (14, 4), (6, 2)))
-        self.sub_field = Field(inner, command=self._sub_menu, icon_name="captions", chevron="chevron-right")
-        self.sub_field.pack(**P)
-        t = self._label(inner, "Destination")
-        t.pack(**P, pady=(14, 4))
-        self._gaps.append((t, (14, 4), (6, 2)))
-        self.dir_field = Field(inner, command=self._browse, icon_name="folder", chevron="chevron-right")
-        self.dir_field.pack(**P)
-        self.dir_var.trace_add("write", lambda *_: self.dir_field.set(short_path(self.dir_var.get())))
+        # Subtitles above Destination; side by side while the timeline needs the room (_lay_low).
+        self.low = ctk.CTkFrame(inner, fg_color="transparent")
+        self.low.pack(**P)
+        self.sub_lbl = self._label(self.low, "Subtitles")
+        self.sub_field = Field(self.low, command=self._sub_menu, icon_name="captions", chevron="chevron-right")
+        self.dir_lbl = self._label(self.low, "Destination")
+        self.dir_field = Field(self.low, command=self._browse, icon_name="folder", chevron="chevron-right")
+        self._lay_low()
+        self.dir_var.trace_add("write", lambda *_: self._show_dir())
 
         self.dl_btn = ctk.CTkButton(inner, text="Add to queue", height=52, corner_radius=10, font=font(18, "bold"),
                                     fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color=ON_ACCENT,
@@ -1678,6 +1942,314 @@ class App(ctk.CTk):
                 text_color=AMBER)
         self._set_tab("All")
 
+    def _lay_low(self):
+        pair, tight = self.part_on, getattr(self, "_compact", False)
+        pad = (6, 2) if tight else (14, 4)
+        self.low.grid_columnconfigure(0, weight=4, uniform="low")  # the folder's name needs a little more
+        self.low.grid_columnconfigure(1, weight=5 if pair else 0, uniform="low" if pair else "")
+        for i, (lbl, field) in enumerate(((self.sub_lbl, self.sub_field), (self.dir_lbl, self.dir_field))):
+            row, col, px = (0, i, (12 * i, 0)) if pair else (2 * i, 0, 0)
+            lbl.grid(row=row, column=col, sticky="ew", padx=px, pady=pad)
+            field.grid(row=row + 1, column=col, sticky="ew", padx=px)
+
+    def _show_dir(self):
+        path = short_path(self.dir_var.get())
+        if self.part_on:  # half as wide: the folder's own name, cut with … if it has to be
+            path = path.split(" / ")[-1]
+            f, room = tkfont.Font(family=FONT, size=-14), 104
+            if f.measure(path) > room:
+                while path and f.measure(path + "…") > room:
+                    path = path[:-1]
+                path = path.rstrip() + "…"
+        self.dir_field.set(path)
+
+    # ------------------------------------------------- part of a video --- #
+    def _build_parts(self, inner):
+        """Whole video | Part of it, and below it (only for a part) the timeline and its times."""
+        sw = self.part_switch = ctk.CTkFrame(inner, fg_color=FIELD, border_width=1, border_color=FIELD_BORDER,
+                                             corner_radius=8)
+        sw.pack(fill="x", pady=(10, 0))
+        self._gaps.append((sw, (10, 0), (6, 0)))
+        sw.grid_columnconfigure((0, 1), weight=1, uniform="s")
+        self.part_btns = {}
+        for i, (on, words) in enumerate(((False, "Whole video"), (True, "Part of it"))):
+            b = ctk.CTkButton(sw, text=words, height=30, corner_radius=6, font=font(14),
+                              command=lambda on=on: self._set_part_mode(on))
+            b.grid(row=0, column=i, sticky="ew", padx=(3, 1) if i == 0 else (1, 3), pady=3)
+            self.part_btns[on] = keys_too(b)
+
+        box = self.part_box = ctk.CTkFrame(inner, fg_color="transparent")  # packed by _set_part_mode
+        hold = ctk.CTkFrame(box, fg_color="transparent", height=Timeline.HEIGHT)
+        hold.pack(fill="x")
+        hold.pack_propagate(False)
+        self.timeline = Timeline(hold, self._part_moved, self._take_times)
+        self.timeline.pack(fill="both", expand=True)
+
+        times = ctk.CTkFrame(box, fg_color="transparent")
+        times.pack(fill="x", pady=(8, 0))
+        self.time_vars, self.time_boxes, self.time_entries = {}, {}, {}
+        for i, (which, words) in enumerate((("in", "Start"), ("out", "End"))):
+            ctk.CTkLabel(times, text=words, font=font(14), text_color=SUB).pack(side="left", padx=(12 if i else 0, 6))
+            var = self.time_vars[which] = ctk.StringVar()
+            bx, e = self._boxed_entry(times, var=var, height=34)
+            bx.configure(width=74)
+            bx.pack(side="left")
+            self.time_boxes[which], self.time_entries[which] = bx, e
+            e.bind("<Return>", lambda _e, w=which: self._time_typed(w))
+            e.bind("<FocusOut>", lambda _e, w=which: self._time_typed(w), add="+")
+            e.bind("<FocusIn>", lambda _e, w=which: self.timeline.choose(w), add="+")
+            e.bind("<Up>", lambda _e, w=which: self._time_step(w, 1))
+            e.bind("<Down>", lambda _e, w=which: self._time_step(w, -1))
+        quiet = dict(height=34, corner_radius=8, font=font(13), fg_color="transparent", hover_color=BORDER)
+        self.part_add = ctk.CTkButton(times, text="+ Add a part", width=96, text_color=TEXT, border_width=1,
+                                      border_color=FIELD_BORDER, command=self._part_add, **quiet)
+        self.part_add.pack(side="right")
+        keys_too(self.part_add)
+
+        self.part_del = ctk.CTkButton(times, text="Remove", width=62, text_color=TEXT, border_width=1,
+                                      border_color=FIELD_BORDER, command=self._part_remove, **quiet)
+        keys_too(self.part_del)
+        self._paint_part_switch()
+
+    def _length(self) -> float:
+        return float((self.info or {}).get("duration") or 0)
+
+    def _parts_possible(self) -> bool:
+        i = self.info
+        return bool(i and not i.get("is_playlist") and not i.get("live") and self._length() >= 2 * parts_mod.MIN_PART)
+
+    def _paint_part_switch(self):
+        can = self._parts_possible()
+        for on, b in self.part_btns.items():
+            chosen = on == self.part_on
+            b.configure(fg_color=(ACCENT if can else CARD2) if chosen else "transparent",
+                        hover_color=ACCENT_HOVER if chosen else BORDER, state="normal" if can else "disabled",
+                        text_color=(ON_ACCENT if can else MUTED) if chosen else TEXT, text_color_disabled=MUTED,
+                        font=font(14, "bold") if chosen and can else font(14))
+
+    def _set_part_mode(self, on: bool):
+        on = on and self._parts_possible()
+        if on == self.part_on:
+            return
+        self.part_on = on
+        if on:
+            if not self.parts:
+                self.parts = [[0.0, self._length()]]
+                self.timeline.active, self.timeline.handle = 0, "in"
+            if self.frames is None:
+                got = self.frames = parts_mod.Frames(self.info, engine.fetch_thumbnail, engine.find_ffmpeg(),
+                                                     lambda: self.events.put(("frames", got)))
+            self.timeline.load(self._length(), self.parts, self.frames)
+            self.part_box.pack(fill="x", pady=(8, 0), after=self.part_switch)
+            self._paint_parts()
+        else:
+            self.part_box.pack_forget()
+            if self.frames is not None and self.frames.reading:  # don't go on loading what nobody looks at
+                self.frames.close()
+                self.frames = None
+            self._frame_at = None
+            self._float_off()
+        self._paint_part_switch()
+        self._lay_low()
+        self._show_dir()
+        self._paint_options()
+        self.update_idletasks()  # the panel's new needs, before the picture takes what is left
+        self._fit_left()
+        self._redraw_preview()
+        self._show_ready()
+
+    def _drop_parts(self):
+        """Another video (or none): back to Whole video, nothing kept."""
+        if self.frames is not None:
+            self.frames.close()
+        self.frames = None
+        self._set_part_mode(False)
+        self.parts = []
+        self.timeline.load(0.0, self.parts, None)
+        self._paint_part_switch()
+
+    def _part_moved(self, what: str):
+        """The timeline changed a part ("in", "out", "move") or another one was chosen ("choose")."""
+        self._paint_parts()
+        a, b = self.parts[self.timeline.active]
+        out = self.timeline.handle == "out"
+        which = f"Part {self.timeline.active + 1} of {len(self.parts)}  ·  " if len(self.parts) > 1 else ""
+        self._show_frame(which + ("End " if out else "Start ") + parts_mod.fmt_time(b if out else a),
+                         b if out else a)
+        self._show_ready()
+
+    def _show_frame(self, words, sec):
+        if not self.frames or not self.frames.possible:
+            return  # no pictures of this video: its own picture stays, without a time that isn't its own
+        self._frame_at = (words, min(sec, max(0.0, self._length() - 0.05)))
+        self._redraw_preview()
+
+    def _float_frame(self, img, words):
+        """A small window has no room for the picture: then the frame floats above the timeline while a part is
+        being changed, and goes away a moment later."""
+        if self.preview_box.winfo_manager() and self._preview_size[1] >= 100:
+            self._float_off()
+            return
+        s = ctk.ScalingTracker.get_widget_scaling(self)
+        if self._float is None:
+            self._float = ctk.CTkLabel(self, text="", fg_color=ACCENT, corner_radius=0)
+        self._float_ref = card_picture(img, (208, 117), 0, CARD, words)
+        self._float.configure(image=self._float_ref, width=212, height=121)
+        t = self.timeline
+        a, b = t.parts[t.active]
+        x = (t.winfo_rootx() - self.winfo_rootx() + t._x(b if t.handle == "out" else a)) / s - 106
+        left = (self.left.winfo_rootx() - self.winfo_rootx()) / s
+        self._float.place(x=max(left + 10, min(x, left + LEFT_W - 222)),
+                          y=(self.state_row.winfo_rooty() - self.winfo_rooty()) / s - 123)
+        self._float.lift()
+        if self._float_timer:
+            self.after_cancel(self._float_timer)
+        self._float_timer = self.after(1200, self._float_later)
+
+    def _float_later(self):
+        self._float_timer = None
+        if self.timeline.dragging:
+            self._float_timer = self.after(300, self._float_later)
+        else:
+            self._float_off()
+
+    def _float_off(self):
+        if self._float is not None:
+            self._float.place_forget()
+
+    def _paint_parts(self):
+        n, i = len(self.parts), self.timeline.active
+        for which, sec in zip(("in", "out"), self.parts[i]):
+            self.time_vars[which].set(parts_mod.fmt_time(sec))
+            self.time_boxes[which].configure(
+                border_color=ACCENT if self._typing(which) else FIELD_BORDER)
+        room = n < parts_mod.MAX_PARTS and self._gap()[1] - self._gap()[0] >= 2 * parts_mod.MIN_PART
+        self.part_add.configure(text_color=TEXT if room else MUTED)  # pressed without room, it says why
+        if (n > 1) != bool(self.part_del.winfo_manager()):  # nothing to remove from a single part
+            self.part_add.configure(text="+ Add" if n > 1 else "+ Add a part", width=56 if n > 1 else 96)
+            if n > 1:
+                self.part_del.pack(side="right", padx=(6, 0), before=self.part_add)
+            else:
+                self.part_del.pack_forget()
+        self.timeline.draw()
+
+    def _typing(self, which) -> bool:
+        try:
+            return self.focus_get() is self.time_entries[which]._entry
+        except KeyError:  # a menu or dialog of ours has the keyboard
+            return False
+
+    def _gap(self) -> tuple:
+        """The widest stretch of the video that isn't in a part yet."""
+        edges = [0.0] + [x for p in self.parts for x in p] + [self._length()]
+        return max(zip(edges[::2], edges[1::2]), key=lambda g: g[1] - g[0])
+
+    def _take_times(self) -> bool:
+        """Buttons don't take the keyboard, so a time just typed may not have been used yet. False: it was wrong."""
+        if not self.part_on:
+            return True
+        now = self.parts[self.timeline.active]
+        typed = [(w, self.time_vars[w].get()) for w, sec in zip(("in", "out"), now)
+                 if self.time_vars[w].get().strip() != parts_mod.fmt_time(sec)]
+        for which, text in typed:
+            self.time_vars[which].set(text)  # using the first one showed both times anew
+            if not self._time_typed(which):
+                return False
+        return True
+
+    def _part_add(self):
+        if not self._take_times():
+            return
+        a, b = self._gap()
+        if len(self.parts) >= parts_mod.MAX_PARTS:
+            self._set_state(f"{parts_mod.MAX_PARTS} parts is the most for one video.", AMBER)
+            return
+        if b - a < 2 * parts_mod.MIN_PART:
+            self._set_state("No room for another part yet. Make this one shorter first.", AMBER)
+            return
+        size = max(parts_mod.MIN_PART, min((b - a) / 3, 60.0))
+        start = a + (b - a - size) / 2
+        if self._length() > 300:
+            start, size = round(start), max(1, round(size))
+        new = [float(start), float(min(b, start + size))]
+        self.parts.append(new)
+        self.parts.sort()
+        self.timeline.active, self.timeline.handle = self.parts.index(new), "in"
+        self._part_moved("choose")
+
+    def _part_remove(self):
+        if len(self.parts) > 1:
+            self.parts.pop(self.timeline.active)
+            self.timeline.active = min(self.timeline.active, len(self.parts) - 1)
+            self._part_moved("choose")
+
+    def _time_step(self, which, by):
+        self._time_typed(which)
+        self.timeline.choose(which)
+        self.timeline.nudge(by)
+        return "break"
+
+    def _time_typed(self, which):
+        """A typed time moves that end of the part. A start after the end (or the other way round) moves the
+        whole part there, so typing a new pair of times works in either order. False: that wasn't a time."""
+        if not self.part_on:
+            return True
+        now = self.parts[self.timeline.active]
+        old = now[which == "out"]
+        text = self.time_vars[which].get()
+        if text.strip() == parts_mod.fmt_time(old):
+            return True
+        sec = parts_mod.parse_time(text)
+        if sec is None:
+            self.time_vars[which].set(parts_mod.fmt_time(old))
+            self._set_state("Type a time like 4:12 (minutes:seconds).", AMBER)
+            return False
+        lo, hi = self.timeline.limits()
+        size, least = now[1] - now[0], parts_mod.MIN_PART
+        if which == "in":
+            past = sec >= now[1]
+            now[0] = max(lo, min(sec, hi - least))
+            if now[1] - now[0] < least:  # past the end: along with the whole part; just too close: the shortest part
+                now[1] = min(hi, now[0] + (size if past else least))
+        else:
+            past = sec <= now[0]
+            now[1] = min(hi, max(sec, lo + least))
+            if now[1] - now[0] < least:
+                if past:
+                    now[0] = max(lo, now[1] - size)
+                else:
+                    now[1] = min(hi, now[0] + least)
+                    now[0] = min(now[0], now[1] - least)
+        self.timeline.handle = which
+        self._part_moved(which)
+        return True
+
+    def _show_ready(self):
+        """'Ready to download · about 200 MB', or what is selected and about how large that is."""
+        if not self.info or self.info.get("problem") or self.info.get("is_playlist"):
+            return
+        size, dur = self._size_now(), self._length()
+        about = f"  ·  about {engine.fmt_size(size)}" if size else ""
+        if self.part_on and not parts_mod.is_whole(self.parts, dur):
+            total, n = parts_mod.fmt_time(parts_mod.total(self.parts)), len(self.parts)
+            self._set_state(f"{n} parts joined into one, {total}{about}" if n > 1 else f"{total} selected{about}",
+                            GREEN)
+        elif self.part_on:
+            self._set_state("Whole video selected. Drag the yellow ends.", TEXT)
+        else:
+            self._set_state(f"Ready to download{about}", GREEN)
+        self._ready_shown = True
+
+    def _size_now(self):
+        """About how large the file will be (bytes), or None."""
+        dur = self._length()
+        secs = parts_mod.total(self.parts) if self.part_on else dur
+        if self.mode_var.get() == "Audio":
+            rate = 176_400 if self.af_var.get() == "wav" else int(self.ab_var.get()) * 125
+            return rate * secs if secs else None
+        size = self.pick.get("size") if self.pick else None
+        return size * secs / dur if size and dur and self.part_on else size
+
     def _fit_left(self, _event=None):
         """Shrink the preview picture when the window is short, so Add to queue always stays in view.
         Room for the picture = the panel's height minus what everything else in it asks for."""
@@ -1689,11 +2261,13 @@ class App(ctk.CTk):
         room = self.left.winfo_height() / scale - 36 - others - 16 - 14  # panel padding, air, picture gap
         # The picture keeps the panel's full width and gets shorter (cropped, like the mockup) when space is
         # tight; only below a 2.6:1 strip does it get narrower too.
-        compact = room < 120 if not self._compact else room < 120 + COMPACT_SAVES
+        full = 138  # the height at which the picture still fills the panel's width
+        compact = room < full if not self._compact else room < full + COMPACT_SAVES
         if compact != self._compact:  # a short window: tighter spacing first, then a smaller picture
             self._compact = compact
             for w, normal, tight in self._gaps:
                 w.pack_configure(pady=tight if compact else normal)
+            self._lay_low()
             self.after_idle(self._fit_left)
             return
         # Very short (small window plus a long message under the link): no picture rather than a cut-off
@@ -1706,19 +2280,27 @@ class App(ctk.CTk):
             self.preview_box.pack(fill="x", pady=(14, 0),
                                   after=self.pl_cb if self.pl_cb.winfo_manager() else self.url_box.master)
         ph = int(min(round(PREVIEW_W * 9 / 16), room))
-        size = (min(PREVIEW_W, round(ph * 2.6)), ph)
+        # Choosing a part, the whole frame matters: never cropped.
+        size = (min(PREVIEW_W, round(ph * (16 / 9 if self.part_on else 2.6))), ph)
         if size != self._preview_size:
             self._preview_size = size
             self._blank_img = card_picture(None, size, 10, CARD)
             self._redraw_preview()
 
     def _redraw_preview(self):
-        if self._preview_img is None:
+        img, words = self._preview_img, self._preview_dur
+        if self._frame_at and self.frames is not None:
+            frame = self.frames.at(self._frame_at[1], large=True)
+            if frame is not None:
+                img, words = engine.fit_picture(frame, (384, 216)), self._frame_at[0]
+        if img is None:
             self.thumb.configure(image=self._blank_img)
             return
         if self._thumb_ref is not None:
             self._old_thumbs = (self._old_thumbs + [self._thumb_ref])[-3:]
-        self._thumb_ref = card_picture(self._preview_img, self._preview_size, 10, CARD, self._preview_dur)
+        self._thumb_ref = card_picture(img, self._preview_size, 10, CARD, words)
+        if self._frame_at and words == self._frame_at[0]:
+            self._float_frame(img, words)
         self.thumb.configure(image=self._thumb_ref, text="")
 
     # ------------------------------------------------------ menus & tabs --- #
@@ -1822,6 +2404,8 @@ class App(ctk.CTk):
             self.std_q = value
             self.best_var.set(value == "Best available")
         self._paint_options()
+        if self._ready_shown:
+            self._show_ready()
         self._persist()
 
     def _pick_res(self, key):
@@ -1834,9 +2418,7 @@ class App(ctk.CTk):
     def _pick_version(self, v):
         self.pick = v
         self._paint_options()
-        if self.info and not self.info.get("problem"):
-            size = f"  ·  about {engine.fmt_size(v['size'])}" if v.get("size") else ""
-            self._set_state(f"Ready to download{size}", GREEN)
+        self._show_ready()
 
     def _paint_options(self):
         """Show the current choices in the four fields (they depend on Video/Audio and on the lookup)."""
@@ -1851,7 +2433,9 @@ class App(ctk.CTk):
         elif self.versions and self.pick:
             self.res_field.set(res_key(self.pick))
             self.fmt_field.set(fmt_name(self.pick))
-            self.fmt_field.set_enabled(len(self.versions.get(res_key(self.pick), [])) > 1)
+            if self.part_on:  # an exact cut is made anew, always in the same format
+                self.fmt_field.set("MP4 · H.265" if self.pick.get("hdr") else "MP4 · H.264")
+            self.fmt_field.set_enabled(not self.part_on and len(self.versions.get(res_key(self.pick), [])) > 1)
         else:
             self.res_field.set(self.q_var.get())
             self.fmt_field.set(CODEC_NAMES.get(self.c_var.get(), self.c_var.get()))
@@ -1920,7 +2504,7 @@ class App(ctk.CTk):
                 v.set(c in langs)
         if s.get("cookies") in engine.COOKIE_BROWSERS:
             self.ck_var.set(s["cookies"])
-        self.dir_field.set(short_path(self.dir_var.get()))
+        self._show_dir()
         self._mode_changed()
 
     def _collect_options(self, use_versions: bool = False) -> Options:
@@ -1976,6 +2560,8 @@ class App(ctk.CTk):
             body = (f"{running} download{'s are' if running > 1 else ' is'} still running. If you quit now, "
                     f"{'they are' if running > 1 else 'it is'} paused, and you can resume when you open "
                     "YT Downloader again. Your list and the downloads waiting in it are kept.")
+            if any(not r.can_pause for r in self._busy_rows() if r.status != "queued"):
+                body += " Parts of a video start again from the beginning."
             self._quit_dialog = ConfirmDialog(self, "Quit while downloading?", body, "Keep downloading",
                                               "Quit", on_confirm=self._quit_now)
             return
@@ -1999,8 +2585,14 @@ class App(ctk.CTk):
                 while jid in self.active and time.monotonic() < end:  # its thread removes the files
                     time.sleep(0.02)
                 LOG.info("quit just after job #%d was cancelled", jid)
-            elif row.status == "processing":
+            elif row.status == "processing" or not row.can_pause:
                 proc.stop()
+                end = time.monotonic() + engine.CLEANUP_WAIT + 2
+                while jid in self.active and time.monotonic() < end:  # its thread hears how it ended
+                    time.sleep(0.02)
+                if getattr(proc, "finished", None):  # completed in its last moment: not again next time
+                    LOG.info("quit just after job #%d was finished", jid)  # its row hears of it below
+                    continue
                 removed = proc.cleanup()
                 row.status = "queued"
                 LOG.info("quit while job #%d was finishing: stopped, removed %d file(s), queued again", jid,
@@ -2009,12 +2601,27 @@ class App(ctk.CTk):
                 proc.cleaned = True  # the worker thread must not remove its files while we quit
                 proc.stop(pause=True)
                 self.paused[jid] = proc
-                row.status = "queued" if row.status == "fetching" else "paused"
+                row.status = "queued" if row.status in ("fetching", "queued") else "paused"
                 LOG.info("quit during job #%d: paused, unfinished files kept", jid)
+        end = time.monotonic() + 3
+        while self.active and time.monotonic() < end:
+            time.sleep(0.02)
+        while True:  # what was completed in the last moment is finished, not made again next time
+            try:
+                ev = self.events.get_nowait()
+            except queue.Empty:
+                break
+            row = self.rows.get(ev[1]) if ev[0] == "job" else None
+            if row is not None and ev[2].get("status") == "done":
+                self.paused.pop(ev[1], None)
+                row.update_state(**{k: v for k, v in ev[2].items()
+                                    if k in ("status", "progress", "detail", "filepath", "size")})
         for row in self.rows.values():
             if row.job.cancel.is_set() and row.status in BUSY:
                 row.status, row.detail_text = "cancelled", "Cancelled"
         self._kill_probes(wait=True)
+        if self.frames is not None:
+            self.frames.close()
         self._save_queue()
         self._persist()
         self.destroy()
@@ -2024,6 +2631,8 @@ class App(ctk.CTk):
     def _mode_changed(self):
         self._paint_modes()
         self._paint_options()
+        if self._ready_shown:
+            self._show_ready()  # sound is smaller
 
     def _url_text(self) -> str:
         return self.url_entry.get()
@@ -2042,8 +2651,9 @@ class App(ctk.CTk):
             self.pl_cb.pack_forget()
 
     def _on_focus(self, event):
-        # Auto-fill the box if a YouTube or TikTok link is waiting on the clipboard.
-        if event.widget is not self or self._url_text().strip():
+        # Auto-fill the box if a YouTube or TikTok link is waiting on the clipboard. A video that was added to the
+        # queue makes way for it, unless something was changed since: then it is being prepared for another download.
+        if event.widget is not self or self._url_text().strip() and self._added != self._choice():
             return
         try:
             clip = self.clipboard_get()
@@ -2087,11 +2697,16 @@ class App(ctk.CTk):
         reveal(d)
 
     def _set_state(self, text, color=ACCENT):
+        self._ready_shown = False
+        lines = self.p_state.winfo_reqheight() if self.state_row.winfo_manager() else 0
         self.p_state.configure(text=text, text_color=color)
         if text:
             self.state_row.pack(fill="x", pady=(8, 0), before=self._state_anchor)
         else:
             self.state_row.pack_forget()
+        if lines != (self.p_state.winfo_reqheight() if text else 0):
+            self.update_idletasks()  # the line came, went or got longer: the picture gives way
+            self._fit_left()
 
     # ----------------------------------------------------------- preview --- #
     def _schedule_fetch(self):
@@ -2129,8 +2744,10 @@ class App(ctk.CTk):
         self.retry_btn.grid_remove()
         self._restore_menu()
         self.last_report = None
+        self._drop_parts()
         self.info = None
         self.info_url = None
+        self._paint_part_switch()
         self.title_var.set("")
         self.title_entry.configure(state="disabled")
         self._set_state("")
@@ -2156,6 +2773,7 @@ class App(ctk.CTk):
         problem = self._link_problem(url)
         if problem:
             self.fetch_token += 1
+            self._want_part = None
             self._reset_preview()
             self._set_state("⚠ " + problem, AMBER)
             return
@@ -2163,7 +2781,7 @@ class App(ctk.CTk):
         token = self.fetch_token
         try:
             self._reset_preview("Looking up video…")
-            self._set_state("Fetching details…", ACCENT)
+            self._set_state(READ_FIRST if self._want_part == url else "Fetching details…", ACCENT)
         except Exception:  # noqa: BLE001 - always start the lookup, even if the preview misbehaves
             LOG.error("preview reset failed:\n%s", traceback.format_exc())
         playlist, cookies = PLAYLISTS and bool(self.pl_var.get()), self.ck_var.get()
@@ -2255,7 +2873,9 @@ class App(ctk.CTk):
         LOG.error("UI error:\n%s", "".join(traceback.format_exception(exc, val, tb)))
 
     def _show_info(self, url, info, img):
+        self._drop_parts()
         self.info, self.info_url = info, url
+        self._paint_part_switch()
         self.last_report = info
         self.title_var.set(info["title"])
         # Your own file name: for one video only (a playlist keeps each video's title).
@@ -2279,7 +2899,7 @@ class App(ctk.CTk):
         elif info.get("is_playlist"):
             self._set_state(f"Playlist · {info['count']} videos — ready to download", GREEN)
         elif not (an and an["versions"]):
-            self._set_state("Ready to download", GREEN)
+            self._show_ready()
 
     def _open_details(self):
         win = ctk.CTkToplevel(self, fg_color=BG)
@@ -2340,6 +2960,15 @@ class App(ctk.CTk):
         if problem:
             self._set_state("⚠ " + problem, AMBER)
             return
+        if not known and (self.part_on or self._want_part == url):
+            # Another link was just typed: the timeline is still the old video's, or the new one isn't read yet.
+            if self._want_part != url:
+                self._want_part = url
+                self._schedule_fetch_now()
+            self._set_state(READ_FIRST, ACCENT)
+            return
+        if known and not self._take_times():
+            return
         opts = self._collect_options(use_versions=known)
         if known and self.info.get("is_playlist"):
             opts.playlist = True  # a playlist link (youtube.com/playlist?list=…) is always a playlist
@@ -2347,23 +2976,32 @@ class App(ctk.CTk):
         typed = self.title_var.get().strip() if known and not self.info.get("is_playlist") else ""
         if typed and typed != title and engine.safe_title(typed):
             opts.title = title = engine.safe_title(typed)  # before the check below: it names the file
+        if known and self.part_on:
+            chosen = parts_mod.clean(self.parts, self._length())
+            opts.parts = [] if parts_mod.is_whole(chosen, self._length()) else chosen
         same = self._same_in_list(url, opts)
         if same is not None:
+            if self._added == self._choice() and time.monotonic() - self._added_at < 1:
+                return  # a double click
             self._set_state(self._already(opts, same), AMBER)
             return
         self._persist()
         thumb, dur = (self._preview_img, self._preview_dur) if known else (None, None)
         size = ""
         if known and self.pick and opts.mode == "video" and self.pick.get("size"):
-            size = "~" + engine.fmt_size(self.pick["size"])
+            size = "~" + engine.fmt_size(self._size_now())
+        if opts.parts:
+            dur = parts_mod.total(opts.parts)
         self._enqueue(Job(self.next_id, url, opts, title=title, cancel=threading.Event()),
                       thumb=thumb, duration=dur, size=size)
-        self.fetch_token += 1  # a lookup still running must not refill the cleared preview
-        self._kill_probes()
-        self._set_url_text("")
-        self._last_text = ""
-        self._reset_preview()
+        # The video, its settings and its parts stay, ready for another version or another part of it.
+        self._added, self._added_at = self._choice(), time.monotonic()
         self._set_state("Added to the queue ✓", GREEN)
+
+    def _choice(self) -> tuple:
+        """Everything chosen on the left, to see whether it changed since it was added to the queue."""
+        return (self._url_text(), self.title_var.get(), str(self._collect_options(use_versions=True)), self.part_on, str(self.parts),
+                self.time_vars["in"].get(), self.time_vars["out"].get())
 
     def _same_in_list(self, url, opts):
         """The status of a row that would write the same file(s), if it is waiting, running or paused: two
@@ -2371,15 +3009,29 @@ class App(ctk.CTk):
         def sig(o):
             # Sound in any format or bitrate is made from the same downloaded file.
             what = () if o.mode == "audio" else (o.format_id or o.quality, o.codec if not o.format_id else "")
+            if o.parts:  # other parts, or another sound format, are another file: these share nothing on the way
+                what += (str(parts_mod.clean(o.parts)), *((o.audio_format, o.audio_bitrate) if o.mode == "audio" else ()))
             return (o.mode, what, o.playlist, o.title.lower(), os.path.normcase(os.path.abspath(o.out_dir or ".")))
+        def alike(o):
+            if sig(o) == sig(opts):
+                return True
+            if o.mode == "audio" or opts.mode == "audio" or o.parts or opts.parts \
+                    or bool(o.format_id) == bool(opts.format_id):
+                return False
+            # One was added before the video's versions were known ("1080p"): it becomes the best one up to there.
+            exact, wish = (o, opts) if o.format_id else (opts, o)
+            cap = engine.QUALITIES.get(wish.quality)
+            fits = [vs[0]["height"] for vs in (self.versions or {}).values() if not cap or vs[0]["height"] <= cap]
+            same_file = dataclasses.replace(wish, format_id=exact.format_id)
+            return sig(same_file) == sig(exact) and (not fits or exact.height == max(fits))
         for r in self.rows.values():
-            if r.job.url == url and sig(r.job.opts) == sig(opts) and (r.status in BUSY or r.status == "paused"):
+            if r.job.url == url and alike(r.job.opts) and (r.status in BUSY or r.status == "paused"):
                 return {"queued": "waiting", "paused": "paused"}.get(r.status, "downloading")
         return None
 
     @staticmethod
     def _already(opts, status) -> str:
-        if opts.mode == "audio":
+        if opts.mode == "audio" and not opts.parts:
             return f"This video's audio is already in the list ({status}). Add it again once that one is finished."
         return f"That download is already in the list ({status})."
 
@@ -2438,7 +3090,7 @@ class App(ctk.CTk):
         """Stop the download but keep its unfinished files; Resume runs the same job again and yt-dlp
         continues from them."""
         proc = self.active.get(row.job.id)
-        if proc is not None and row.status == "downloading":
+        if proc is not None and row.status == "downloading" and row.can_pause:
             row.speed.configure(text="Pausing…")
             threading.Thread(target=lambda: proc.stop(pause=True), daemon=True).start()
 
@@ -2557,6 +3209,11 @@ class App(ctk.CTk):
                 opts = Options(**{k: v for k, v in (e.get("opts") or {}).items() if k in fields})
                 if not e.get("url"):
                     continue
+                if opts.parts or not isinstance(opts.parts, list):
+                    good = parts_mod.clean(opts.parts)
+                    if not isinstance(opts.parts, list) or len(good) != len(opts.parts) or opts.playlist:  # never download something else instead
+                        raise ValueError("its parts can't be read")
+                    opts.parts = good
                 status = e.get("status") if e.get("status") in ("queued", "paused", "done", "error",
                                                                 "cancelled") else "queued"
                 img = None
@@ -2604,6 +3261,11 @@ class App(ctk.CTk):
             if job.cancel.is_set():
                 self.events.put(("job", job.id, {"status": "cancelled", "detail": "Cancelled"}))
                 continue
+            proc = engine.JobProcess(job)
+            self.active[job.id] = proc
+            if self._closing:  # Quit stopped a download, which freed this thread: the next one waits for next time
+                self.active.pop(job.id, None)
+                return
             LOG.info("job #%d start: %s (%s, format=%s%s)", job.id, job.url, job.opts.mode,
                      job.opts.format_id or job.opts.quality, ", resumed" if job.opts.resumed else "")
 
@@ -2614,8 +3276,6 @@ class App(ctk.CTk):
                     LOG.info("job #%d %s: %s", _id, k["status"], k.get("detail"))
                 self.events.put(("job", _id, k))
 
-            proc = engine.JobProcess(job)
-            self.active[job.id] = proc
             try:
                 proc.run(emit)
             except Exception as e:  # noqa: BLE001 - this thread must live on for the next download
@@ -2662,6 +3322,11 @@ class App(ctk.CTk):
                             self._row_picture(jid, thumb)
                         if row.status != before:
                             self._refresh_tabs()
+                elif kind == "frames":  # new pictures for the timeline
+                    if ev[1] is self.frames and self.part_on:
+                        self.timeline.new_pictures()
+                        if self._frame_at:
+                            self._redraw_preview()
                 elif kind == "row_pic":
                     _, jid, img = ev
                     row = self.rows.get(jid)
@@ -2671,10 +3336,17 @@ class App(ctk.CTk):
                 elif kind == "info":
                     _, token, url, info, img = ev
                     if token == self.fetch_token:
+                        added = self._added is not None and self._added == self._choice()
                         self._show_info(url, info, img)
+                        if added:  # its details came in after it was added: still nothing changed by hand
+                            self._added = self._choice()
+                        if self._want_part == url:
+                            self._set_part_mode(True)
+                        self._want_part = None
                 elif kind == "info_err":
                     _, token, url, msg = ev
                     if token == self.fetch_token:
+                        self._want_part = None
                         self._reset_preview("Couldn't read that link")
                         self._set_state(msg, RED)
                         self.retry_btn.grid()

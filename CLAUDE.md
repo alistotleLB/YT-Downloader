@@ -5,6 +5,8 @@ Ali's portable Windows app: paste a YouTube or TikTok link, pick a version, down
 ## Map
 - `app.py` - the window, queue, lookups, settings, log. `APP_VERSION` here is the only place the version is written.
 - `engine.py` - everything yt-dlp: links (YouTube, TikTok), options, file names (`TidyNamePP`), version list, `run_job`, the helper process (`JobProcess`), clean-up.
+- `parts.py` - only parts of a video: times, exact cutting and joining (ffmpeg reads just those parts from the site), subtitles of the parts, the timeline's pictures (`Frames`). No window code. The timeline itself is `Timeline` in `app.py`.
+- `ahead.py` - reads YouTube's streams ahead for ffmpeg when cutting parts (several pieces at once, crawling ones from YouTube's second server).
 - `appinfo.py` - no window code: What's new from `CHANGELOG.md`, which first-run screen to show, the PyPI engine-version check, the GitHub latest-release check. Repo: `GITHUB_REPO` in `app.py` (github.com/alistotleLB/YT-Downloader). Releases ship `YT-Downloader-Setup.exe` (the README's download button and the app's self-update look for that exact name) and the portable `YT-Downloader-Windows.zip`. Release steps: `docs/DEVELOPING.md`.
 - `tests/check_engine.py` - engine checks; `tests/check_app.py` - the window's own logic (queue, remembered list, lookups); `tests/visual.py` - screenshots of the real app; `tests/procs.py` - what a process started and whether it still runs.
 - Detail: `docs/ARCHITECTURE.md`. Where the work stands: `PROJECT.md`. User-facing changes: `CHANGELOG.md`.
@@ -12,6 +14,8 @@ Ali's portable Windows app: paste a YouTube or TikTok link, pick a version, down
 ## Rules that break things when missed
 - Lookups (`--probe`) and downloads (`--job`) run in helper processes started from `app.py`. Never run yt-dlp in the window's process: Cancel and Quit rely on killing the helper's process tree.
 - While downloading, file names must keep `[%(id)s]` and the height, or yt-dlp skips a "same name" file and the app reports someone else's file as done. Only the last step (`TidyNamePP`, after the file is complete) removes the ID, and it never replaces an existing file ("Name (2).mp4").
+- A job with `Options.parts` is made by `engine.cut_parts` in the helper: it can be cancelled, never paused, and `Options.parts` must never be dropped silently (the whole video would be downloaded instead). Its unfinished files all carry a random code (`parts.tag`); `cleanup_partials(owned=True)` removes only names with it.
+- Buttons don't take the keyboard focus: anything that uses the typed Start/End times calls `_take_times()` first.
 - `ignoreerrors` is on: failures arrive as captured log errors, and `run_job` turns them into Done or Error. Don't remove that check.
 - Never look for a process by its name in tests: other programs on this PC use ffmpeg too. Use `tests/procs.py` with the helper's own process ID (it also compares start times: Windows reuses IDs).
 - Clean-up only touches names derived from the files the job itself reported (`cleanup_partials`). Never glob a folder more widely.

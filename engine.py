@@ -17,6 +17,9 @@ from dataclasses import asdict, dataclass, field
 from typing import Callable, Optional
 
 import yt_dlp
+
+import parts as parts_mod
+from yt_dlp.networking import Request
 from yt_dlp.postprocessor.common import PostProcessor
 from yt_dlp.utils import DownloadCancelled, DownloadError
 
@@ -190,6 +193,7 @@ class Options:
     cookies: str = "None"
     title: str = ""  # the user's own file name; empty = the video's title. Ignored for playlists.
     date_in_name: bool = False  # start the file name with the day the video was published: "2026-12-03 - "
+    parts: list = field(default_factory=list)  # only these [start, end] seconds, joined into one file; empty = whole
     resumed: bool = False  # continuing a paused download: finished pieces already on disk are expected
 
 
@@ -277,9 +281,11 @@ def output_name(opts: Options) -> str:
     name = custom.replace("%", "%%") if custom else "%(title).150B"
     if opts.date_in_name:
         name = DATE_FIELD + name
+    if opts.parts:
+        name += f" - {parts_mod.file_words(opts.parts)}"  # "My video - 4m12s to 6m37s - 1080p.mp4"
     if opts.mode != "audio":
         name += "%(height& - {}p|)s"
-    name += " [%(id)s].%(ext)s"
+    name += f" [%(id)s {parts_mod.tag()}].%(ext)s" if opts.parts else " [%(id)s].%(ext)s"
     if opts.playlist:
         # Playlists go into their own sub-folder with numbered files. The folder must be a separate path
         # part: a "/" produced inside a field is cleaned into a look-alike "⧸" and no folder is made.
@@ -305,11 +311,12 @@ def build_ydl_opts(opts: Options) -> dict:
     pps = []
     if opts.mode == "audio":
         o["format"] = "bestaudio/best"
+    if opts.mode == "audio" and not opts.parts:
         pp = {"key": "FFmpegExtractAudio", "preferredcodec": opts.audio_format}
         if opts.audio_format != "wav":
             pp["preferredquality"] = opts.audio_bitrate
         pps.append(pp)
-    elif opts.format_id:
+    elif opts.mode != "audio" and opts.format_id:
         # Exact streams picked from the "available versions" list. If they vanish (e.g. a retry the next
         # day), fall back to the nearest match: same codec family when it's H.264, at or below that height.
         o["format"] = f"{opts.format_id}/bv*+ba/b"
@@ -324,7 +331,7 @@ def build_ydl_opts(opts: Options) -> dict:
             o["format_sort"] = sort
         if opts.merge:
             o["merge_output_format"] = opts.merge
-    else:
+    elif opts.mode != "audio":
         cap = QUALITIES.get(opts.quality)
         kind = CODECS.get(opts.codec, "h264")
         # Not HDR, unless there is nothing else (it looks washed out on a normal screen).
@@ -344,7 +351,10 @@ def build_ydl_opts(opts: Options) -> dict:
         o["subtitleslangs"] = [x for x in (opts.sub_langs or []) if x in SUB_LANGS] or ["en"]
         pps.append({"key": "FFmpegSubtitlesConvertor", "format": "srt", "when": "before_dl"})
 
-    pps.append({"key": "FFmpegMetadata", "add_chapters": True, "add_metadata": True})
+    if opts.parts:
+        o["skip_download"] = True  # yt-dlp only finds the streams and fetches the subtitles; parts.cut does the rest
+    else:
+        pps.append({"key": "FFmpegMetadata", "add_chapters": True, "add_metadata": True})
     o["postprocessors"] = pps
 
     if opts.cookies and opts.cookies != "None":
@@ -366,6 +376,11 @@ def fetch_info(url: str, playlist: bool = False, cookies: str = "None") -> dict:
     try:
         with yt_dlp.YoutubeDL(o) as y:
             info = y.extract_info(url, download=False)
+            boards = small = None
+            if info.get("_type") != "playlist" and info.get("duration"):  # pictures for the timeline
+                boards = parts_mod.storyboards(info)
+                small = None if boards else parts_mod.small_stream(
+                    info, lambda u: parts_mod.cookies(y.cookiejar, u, only=("tt_chain_token",)))  # never a sign-in
     except Exception as e:
         e.captured_log = log.messages  # type: ignore[attr-defined]
         raise
@@ -396,6 +411,9 @@ def fetch_info(url: str, playlist: bool = False, cookies: str = "None") -> dict:
         "uploader": info.get("uploader") or info.get("channel") or (entries[0].get("uploader") if entries else "") or "",
         "duration": info.get("duration"),
         "thumbnail": thumb,
+        "live": bool(info.get("is_live")),
+        "storyboard": boards,
+        "small_stream": small,
         "is_playlist": is_pl,
         "count": len(entries) if is_pl else 1,
         "id": info.get("id"),
@@ -605,17 +623,22 @@ def fetch_thumbnail(url: str, timeout: int = 15) -> bytes:
 
 
 def prepare_thumbnail(data: bytes, size=(192, 108)):
-    """Decode and crop to 16:9 off the UI thread (removes letterbox bars). Returns a small PIL image.
-    An upright picture (a TikTok, a Short) is shown whole in the middle, over a dimmed, blurred copy of
-    itself, instead of being cropped to a strip."""
+    """Decode and crop to 16:9 off the UI thread (removes letterbox bars). Returns a small PIL image."""
     import io
 
-    from PIL import Image, ImageEnhance, ImageFilter
+    from PIL import Image
 
     im = Image.open(io.BytesIO(data))
     if im.width * im.height > 40_000_000:
         raise ValueError("preview picture too large")
-    im = im.convert("RGB")
+    return fit_picture(im.convert("RGB"), size)
+
+
+def fit_picture(im, size=(192, 108)):
+    """A picture as 16:9. An upright one (a TikTok, a Short) is shown whole in the middle, over a dimmed,
+    blurred copy of itself, instead of being cropped to a strip."""
+    from PIL import ImageEnhance, ImageFilter
+
     w, h = im.size
     target = 16 / 9
     if h > w:
@@ -763,12 +786,17 @@ class TidyNamePP(PostProcessor):
                 os.path.join(folder, name + os.path.basename(sp)[len(stem):]) for _, sp in subs]
 
         name, n = new, 2
-        while any(os.path.exists(t) for t in targets(name)):
-            name = f"{new} ({n})"
-            n += 1
-        dest = targets(name)
         try:
-            os.rename(path, dest[0])
+            while True:
+                while any(os.path.exists(t) for t in targets(name)):
+                    name = f"{new} ({n})"
+                    n += 1
+                dest = targets(name)
+                try:
+                    os.rename(path, dest[0])
+                    break
+                except FileExistsError:  # another download took that name in this very moment
+                    continue
         except OSError as e:
             self.report_warning(f"Could not tidy the file name ({e}); it keeps the video ID.")
             self.final.append(path)
@@ -782,6 +810,92 @@ class TidyNamePP(PostProcessor):
                 pass
         self.final.append(dest[0])
         return [], info
+
+
+def made_hdr(info: dict) -> bool:
+    return any((f.get("dynamic_range") or "SDR") != "SDR" for f in info.get("requested_formats") or [info]
+               if _has(f.get("vcodec")))
+
+
+def cut_parts(opts: Options, info: dict, ydl, tidy: "TidyNamePP", emit) -> str:
+    """Make the file that holds only the chosen parts (parts.cut), with its subtitles, under its tidy name."""
+    chosen = parts_mod.clean(opts.parts, info.get("duration"))
+    if not chosen or len(chosen) != len(opts.parts):
+        raise parts_mod.CutError("The part you chose is past the end of this video. Choose it again.")
+    ff = find_ffmpeg()
+    if not ff:
+        raise parts_mod.CutError("ffmpeg is missing, so the video can't be cut. Install YT Downloader again.")
+    stem = os.path.splitext(ydl.prepare_filename(info))[0]
+    if not parts_mod.own_tag(stem):  # a name that isn't only ours must never be written or cleaned up
+        raise parts_mod.CutError("This video's name can't be used for a file. Type another title.")
+    ext = opts.audio_format if opts.mode == "audio" else "mp4"
+    emit(file=f"{stem}.{ext}")  # lets Cancel and Quit remove its unfinished pieces
+    try:
+        return _cut_parts(opts, info, ydl, tidy, emit, chosen, ff, stem)
+    except BaseException:
+        cleanup_partials([f"{stem}.{ext}"], owned=True)
+        raise
+
+
+def _cut_parts(opts, info, ydl, tidy, emit, chosen, ff, stem) -> str:
+    emit(title=info.get("title"), thumb=info.get("thumbnail") or "", duration=parts_mod.total(chosen))
+
+    subs = {}
+    if opts.mode != "audio" and opts.subtitles and info.get("requested_subtitles"):
+        rd, log = dict(info), ydl.params["logger"]
+        before = len(log.errors)
+        try:
+            ydl.process_info(rd)  # with skip_download: only fetches the subtitles and turns them into .srt
+        except DownloadError as e:
+            log.error(str(e))
+        if len(log.errors) > before:  # subtitles that fail never stop the video
+            del log.errors[before:]
+            ydl.report_warning("Unable to download video subtitles")
+        subs = {k: s for k, s in (rd.get("requested_subtitles") or {}).items()
+                if str((s or {}).get("filepath")).endswith(".srt")}
+    lengths = None
+
+    def progress(done=None, part=1, eta=None, joining=False, **k):
+        nonlocal lengths
+        if joining:
+            lengths = k.get("lengths")
+            emit(status="processing", progress=1.0, stage="Join",
+                 detail="Joining the parts…" if len(chosen) > 1 else "Saving…")
+            return
+        now = time.monotonic()
+        if done and now - progress.last < PROGRESS_EVERY:
+            return
+        progress.last = now
+        emit(status="downloading", progress=done, detail=f"Part {part} of {len(chosen)}", speed="", eta=eta,
+             item=[part, len(chosen)] if len(chosen) > 1 else None)
+    progress.last = 0.0
+
+    path = parts_mod.cut(ff, info, chosen, stem, progress=progress,
+                         cookie_for=lambda u: parts_mod.cookies(ydl.cookiejar, u),
+                         open_url=lambda u, headers: ydl.urlopen(Request(u, headers=headers)),
+                         audio=(opts.audio_format, opts.audio_bitrate) if opts.mode == "audio" else None)
+    kept = {}
+    for lang, s in subs.items():
+        sp = (s or {}).get("filepath")
+        if not sp or not os.path.isfile(sp):
+            continue
+        try:
+            with open(sp, encoding="utf-8", errors="replace") as f:
+                text = parts_mod.cut_srt(f.read(), chosen, lengths)
+            if text:
+                with open(sp, "w", encoding="utf-8") as f:
+                    f.write(text)
+                kept[lang] = {"filepath": sp}
+            else:
+                os.remove(sp)  # nothing is said in these parts
+        except OSError as e:
+            ydl.report_warning(f"Unable to download video subtitles: could not be cut ({e})")
+    tidy.run({"filepath": path, "id": re.search(r" \[([^\[\]]*)\]$", stem).group(1), "height": info.get("height"),
+              "width": info.get("width"), "requested_subtitles": kept})
+    done = tidy.final[-1] if tidy.final else path
+    if done != path:
+        cleanup_partials([path], owned=True)  # subtitles that couldn't be converted or cut
+    return done
 
 
 Emit = Callable[..., None]
@@ -878,9 +992,17 @@ def run_job(job: Job, emit: Emit) -> None:
         ydl_opts["logger"] = log
         emit(status="fetching", detail="Reading video info…")
         tidy = TidyNamePP(audio=job.opts.mode == "audio")
+        cut_only = bool(job.opts.parts)
+        if cut_only and job.opts.playlist:
+            raise parts_mod.CutError("Parts can only be taken from a single video.")
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            ydl.add_post_processor(tidy, when="after_move")
-            info = ydl.extract_info(job.url, download=True)
+            if cut_only:
+                info = ydl.extract_info(job.url, download=False)
+                if info and info.get("_type") != "playlist" and not log.errors:
+                    st["last"] = cut_parts(job.opts, info, ydl, tidy, emit)
+            else:
+                ydl.add_post_processor(tidy, when="after_move")
+                info = ydl.extract_info(job.url, download=True)
         if cancel is not None and cancel.is_set():
             raise DownloadCancelled("Cancelled")
         if info and info.get("_type") == "playlist" and not job.opts.playlist:
@@ -896,7 +1018,7 @@ def run_job(job: Job, emit: Emit) -> None:
                 raise DownloadError(log.errors[0] if log.errors else "None of the playlist's videos could be downloaded.")
         elif not info or log.errors:
             raise DownloadError(log.errors[0] if log.errors else "The download didn't finish.")
-        if info and entries is None:
+        if info and entries is None and not cut_only:
             rd = (info.get("requested_downloads") or [{}])[0]
             path = rd.get("filepath") or info.get("filepath")
             if path:
@@ -911,8 +1033,11 @@ def run_job(job: Job, emit: Emit) -> None:
                 parts.append(f"{log.already} already in folder")
         else:
             rd = (info.get("requested_downloads") or [info])[0]
-            parts = ["Already in folder" if log.already and not job.opts.resumed else "Done",
-                     describe_streams(rd.get("requested_formats") or [rd])]
+            what = describe_streams(rd.get("requested_formats") or [rd])
+            if cut_only:  # what was made, not what it was made from
+                what = "" if job.opts.mode == "audio" else re.sub(
+                    r" (VP9|AV1|H\.26\d)$", lambda m: " H.265" if made_hdr(info) else " H.264", what)
+            parts = ["Already in folder" if log.already and not job.opts.resumed else "Done", what]
             try:
                 if st["last"] and os.path.isfile(st["last"]):
                     parts.append(fmt_size(os.path.getsize(st["last"])))
@@ -931,6 +1056,8 @@ def run_job(job: Job, emit: Emit) -> None:
              filepath=st["last"] or job.opts.out_dir, size=size, problems=list(log.messages))
     except DownloadCancelled:
         emit(status="cancelled", detail="Cancelled")
+    except parts_mod.CutError as e:
+        emit(status="error", detail=str(e), problems=list(log.messages))
     except DownloadError as e:
         if cancel is not None and cancel.is_set():
             emit(status="cancelled", detail="Cancelled")
@@ -996,9 +1123,11 @@ _STREAM_RE = re.compile(r"\.f[\w-]+\.\w+$")  # "Title [id].f137.mp4": one stream
 CLEANUP_WAIT = 3.0  # seconds to keep trying to remove files that are still open
 
 
-def cleanup_partials(files, audio_format: Optional[str] = None, converting: bool = False) -> list[str]:
+def cleanup_partials(files, audio_format: Optional[str] = None, converting: bool = False,
+                     owned: bool = False) -> list[str]:
     """Remove the unfinished pieces a stopped download leaves behind. Only names derived from the files
-    this job itself was downloading are touched; finished downloads are never removed."""
+    this job itself was downloading are touched; finished downloads are never removed. `owned`: a job that makes
+    parts of a video; its names carry a code of its own until they are finished, so all of them go."""
     removed: list[str] = []
     give_up = time.monotonic() + CLEANUP_WAIT
 
@@ -1014,6 +1143,12 @@ def cleanup_partials(files, audio_format: Optional[str] = None, converting: bool
 
     for f in dict.fromkeys(files or []):
         e = glob.escape(f)
+        if owned:
+            mine = os.path.splitext(f)[0]
+            if parts_mod.own_tag(mine):
+                for p in glob.glob(glob.escape(mine) + ".*"):
+                    rm(p)
+            continue
         for p in [f + ".part", f + ".ytdl", *glob.glob(e + ".part-Frag*")]:
             rm(p)
         stem = _STREAM_RE.sub("", f) if _STREAM_RE.search(f) else os.path.splitext(f)[0]
@@ -1041,10 +1176,14 @@ class JobProcess:
         self.stopped = False
         self.paused = False  # stopped by Pause: keep the unfinished files so Resume can continue them
         self.cleaned = False
+        self.finished: Optional[dict] = None  # the last report of a download that was completed
         self._lock = threading.Lock()
 
     def run(self, emit: Emit) -> None:
         spec = final = None
+        if self.job.opts.parts and self.files:  # an earlier run that was cut short: this one starts over
+            cleanup_partials(self.files, owned=True)
+            self.files = []
         try:  # everything, the job file too: on a full disk the row must say so, not wait for ever
             fd, spec = tempfile.mkstemp(prefix="ytdl_job_", suffix=".json")
             with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -1085,6 +1224,7 @@ class JobProcess:
                 pass
         cancelled = self.job.cancel is not None and self.job.cancel.is_set()
         if final and final.get("status") == "done":
+            self.finished = final
             emit(**final)  # it finished just before Pause or Cancel arrived: the file is complete
         elif self.paused and not cancelled:
             emit(status="paused", detail="Paused")
@@ -1094,6 +1234,8 @@ class JobProcess:
         elif final:
             emit(**final)
         else:
+            if self.job.opts.parts:  # the helper died: nothing of it can be continued
+                self.cleanup()
             code = self.proc.returncode if self.proc else "?"
             emit(status="error", detail=f"The download stopped unexpectedly (code {code}). Press Retry.")
 
@@ -1112,6 +1254,8 @@ class JobProcess:
             return []
         self.cleaned = True
         o = self.job.opts
+        if o.parts:
+            return cleanup_partials(self.files, owned=True)
         return cleanup_partials(self.files, o.audio_format if o.mode == "audio" else None,
                                 converting=self.stage == "ExtractAudio")
 

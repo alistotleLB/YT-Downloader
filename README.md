@@ -37,13 +37,14 @@ Prefer nothing installed? Get [`YT-Downloader-Windows.zip`](https://github.com/a
 1. Copy a link from YouTube or TikTok (for example from the address bar or the **Share** button).
 2. Click into YT Downloader. The link is pasted for you and the video's title and picture appear.
 3. Pick a **Resolution** and **Format**. Both menus list what this video really has; the line under the picture shows the estimated size.
-4. Click **Add to queue**. The download appears on the right with its progress, speed and time left. When it says **Finished**, click the folder button to open it.
+4. Click **Add to queue**. The download appears on the right with its progress, speed and time left. The video stays on the left, so you can add another version or another part of it. To go on to the next video, just copy its link. When it says **Finished**, click the folder button to open it.
 
 Files go to **Downloads\YT Downloader** unless you choose another folder under **Destination**.
 
 ## What you can do with it
 
 - **Get the best picture:** the **Resolution** menu goes up to the highest the video offers, up to 4K or 8K. To get the highest every time, open **Settings** (the gear) and tick **Always pick the highest quality**.
+- **Download only a part:** click **Part of it** and drag the two yellow ends on the timeline to the bit you want, or type the times. Add more parts and they are joined into one file.
 - **Download from TikTok:** paste the link to a TikTok video, just like a YouTube one. Links to a whole profile, hashtag or sound, and photo posts, show a short note instead.
 - **Get a file that edits easily:** choose **MP4 · H.264** under **Format**. It opens cleanly in Premiere, Resolve or Final Cut (YouTube offers H.264 up to 1080p).
 - **Save only the sound:** switch to **Audio** and choose MP3, M4A or WAV and the bitrate.

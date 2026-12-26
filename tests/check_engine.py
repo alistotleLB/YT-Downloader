@@ -465,6 +465,17 @@ def local_server():
                     "-i", "sine=duration=1200", "-c:v", "libx264", "-c:a", "aac", "-b:a", "96k", "-shortest",
                     os.path.join(root, "long.mp4")], **nw)
 
+    # Every frame's grey level is its number (from 16 up, starting again after 200), and the tone rises 100 Hz
+    # each second, so a cut can be checked to the frame. Only one keyframe every 10 seconds.
+    for args, name in ((["-f", "lavfi", "-i", "color=black:size=64x64:rate=25:duration=20,format=yuv420p,"
+                         "geq=lum='16+mod(N,200)':cb=128:cr=128", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "250",
+                         "-crf", "1"], "grey.mp4"),
+                       (["-f", "lavfi", "-i", "aevalsrc='0.5*sin(2*PI*(300+100*floor(t))*t)':d=20:s=44100",
+                         "-c:a", "aac", "-b:a", "128k"], "tone.m4a")):
+        subprocess.run([ff, "-y", *args, "-movflags", "+faststart", os.path.join(root, name)], **nw)
+    subprocess.run([ff, "-y", "-i", os.path.join(root, "grey.mp4"), "-i", os.path.join(root, "tone.m4a"), "-c",
+                    "copy", "-movflags", "+faststart", os.path.join(root, "both.mp4")], **nw)
+
     class H(http.server.SimpleHTTPRequestHandler):
         def __init__(self, *a, **k):
             super().__init__(*a, directory=root, **k)
@@ -480,26 +491,37 @@ def local_server():
                 time.sleep(0.05)
 
         def translate_path(self, path):
-            return super().translate_path(path.replace("/slow/", "/"))
+            return super().translate_path(path.replace("/slow/", "/").replace("/dying/", "/"))
 
         def do_GET(self):  # with "Range: bytes=N-", so a paused download can continue (Resume)
             rng = self.headers.get("Range", "")
             if not rng.startswith("bytes="):
                 return super().do_GET()
-            start = int(rng[6:].split("-")[0] or 0)
+            start, _, last = rng[6:].partition("-")
+            start = int(start or 0)
             _SERVER.setdefault("ranges", []).append(start)
+            _SERVER.setdefault("asked", []).append((self.path, start, int(last) if last else None))
             path = self.translate_path(self.path)
             size = os.path.getsize(path)
+            end = min(int(last), size - 1) if last else size - 1
             self.send_response(206)
             self.send_header("Content-Type", "video/mp4")
-            self.send_header("Content-Range", f"bytes {start}-{size - 1}/{size}")
-            self.send_header("Content-Length", str(size - start))
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            self.send_header("Content-Length", str(end + 1 - start))
             self.send_header("Accept-Ranges", "bytes")
             self.end_headers()
             with open(path, "rb") as f:
                 f.seek(start)
                 try:
-                    self.copyfile(f, self.wfile)
+                    if "/dying/" in self.path:  # a connection that breaks off and never comes back
+                        if start < size // 2:
+                            self.wfile.write(f.read(size // 2 - start))
+                        self.wfile.flush()
+                        self.connection.close()
+                    elif last:
+                        self.wfile.write(f.read(end + 1 - start))
+                    else:
+                        self.copyfile(f, self.wfile)
                 except OSError:
                     pass
 
@@ -599,6 +621,567 @@ def helper_cancel_conversion():
     left = procs.still_running(seen["procs"])
     assert not left, f"kept running after Cancel: {left}"
     assert os.listdir(out) == [], f"files left after cancelling the conversion: {os.listdir(out)}"
+
+
+# --------------------------------------------------------------------------- #
+# Only parts of a video (parts.py)
+# --------------------------------------------------------------------------- #
+def frames_of(path) -> list:
+    """The number of each frame of a cut from grey.mp4 (its grey level)."""
+    import subprocess
+    r = subprocess.run([engine.find_ffmpeg(), "-v", "error", "-i", path, "-map", "0:v:0", "-fps_mode", "passthrough",
+                        "-f", "rawvideo", "-pix_fmt", "yuv420p", "pipe:1"], capture_output=True,
+                       creationflags=engine.NO_WINDOW, check=True).stdout
+    one = 64 * 64  # the grey plane; the two colour planes after it are half its size together
+    return [round(sum(r[i:i + one]) / one) - 16 for i in range(0, len(r), one * 3 // 2)]
+
+
+def tone_at(path, sec) -> int:
+    """The second of tone.m4a that is heard at `sec` of a file."""
+    import array
+    import subprocess
+    r = subprocess.run([engine.find_ffmpeg(), "-v", "error", "-i", path, "-ss", str(sec), "-t", "0.2", "-map", "0:a:0",
+                        "-ac", "1", "-ar", "44100", "-f", "s16le", "pipe:1"], capture_output=True,
+                       creationflags=engine.NO_WINDOW, check=True).stdout
+    a = array.array("h", r)
+    crossings = sum(1 for x, y in zip(a, a[1:]) if (x < 0) != (y < 0))
+    return round((crossings / 2 / (len(a) / 44100) - 300) / 100)
+
+
+@check
+def part_times():
+    p = engine.parts_mod
+    for text, sec in (("4:12", 252), ("1:02:33", 3753), ("252", 252), (" 0:12.5 ", 12.5), ("0:12,5", 12.5),
+                      ("90:00", 5400), ("", None), ("4:72", None), ("1:75:00", None), ("abc", None), ("-5", None),
+                      ("4:12:", None)):
+        assert p.parse_time(text) == sec, (text, p.parse_time(text))
+    for sec, text in ((252, "4:12"), (3753, "1:02:33"), (12.4, "0:12.4"), (59.97, "1:00"), (0, "0:00")):
+        assert p.fmt_time(sec) == text, (sec, p.fmt_time(sec))
+    # in order, inside the video, never overlapping, nothing too short, nothing that isn't a number
+    assert p.clean([[50, 60], [10, 20], [15, 30]], 55) == [[10, 20], [20, 30], [50, 55]]
+    assert p.clean([[5, 5.2], [float("nan"), 9]], 55) == [] and p.clean("nonsense") == [] and p.clean(None) == []
+    assert p.is_whole([[0, 55]], 55) and not p.is_whole([[0, 50]], 55) and not p.is_whole([[0, 55]], None)
+
+
+@check
+def part_names():
+    one, two = [[252, 397]], [[252, 397], [500, 510]]
+    a = file_name(Options(parts=one), id="abc", title="T", height=1080, ext="mp4")
+    assert a.startswith("T - 4m12s to 6m37s - 1080p [abc p") and a.endswith("].mp4"), a
+    b = file_name(Options(parts=two), id="abc", title="T", height=1080, ext="mp4")
+    assert b.startswith("T - 2 parts - 1080p [abc p"), b
+    c = file_name(Options(parts=[[252, 397], [500, 511]]), id="abc", title="T", height=1080, ext="mp4")
+    assert b != c, "two different choices must not share a name while they are made"
+    assert file_name(Options(parts=[[3753, 3800]], mode="audio"), id="abc", title="T", ext="mp3").startswith(
+        "T - 1h02m33s to 1h03m20s [abc p")
+
+
+@check
+def part_subtitles():
+    srt = ("1\n00:00:01,000 --> 00:00:03,000\nbefore\n\n2\n00:00:09,000 --> 00:00:11,500\nstarts early\nsecond line"
+           "\n\n3\n00:00:30,000 --> 00:00:31,000\nin part two\n\n4\n01:00:00,000 --> 01:00:02,000\nlate\n")
+    out = engine.parts_mod.cut_srt(srt, [[10, 14], [29, 33]])
+    assert out == ("1\n00:00:00,000 --> 00:00:01,500\nstarts early\nsecond line\n\n"
+                   "2\n00:00:05,000 --> 00:00:06,000\nin part two\n"), out
+    late = engine.parts_mod.cut_srt(srt, [[10, 14], [29, 33]], [4.2, 4])  # the first piece came out longer
+    assert "00:00:05,200 --> 00:00:06,200\nin part two" in late, late
+    assert engine.parts_mod.cut_srt(srt.replace("\n", "\r\n"), [[10, 14]]).count("-->") == 1
+
+
+@check
+def parts_cut_exactly():
+    """Three parts from separate picture and sound streams: every frame right, sound in step, no leftovers."""
+    s = local_server()
+    out = tempfile.mkdtemp(dir=TMP)
+    info = {"title": "It's a test", "duration": 20, "requested_formats": [
+        {"url": s["url"] + "/grey.mp4", "vcodec": "avc1", "acodec": "none",
+         "downloader_options": {"http_chunk_size": 20000}},
+        {"url": s["url"] + "/tone.m4a", "vcodec": "none", "acodec": "mp4a"}]}
+    seen = []
+    parts = [[1.2, 3.2], [5, 6.4], [17.6, 20]]
+    stem = os.path.join(out, "It's 100% [x p1]")
+    path = engine.parts_mod.cut(engine.find_ffmpeg(), info, parts, stem, progress=lambda **k: seen.append(k))
+    assert os.listdir(out) == ["It's 100% [x p1].mp4"], os.listdir(out)
+    got = frames_of(path)
+    want = [n % 200 for a, b in parts for n in range(round(a * 25), round(b * 25))]
+    off = [(i, g, w) for i, (g, w) in enumerate(zip(got, want)) if g != w]
+    assert len(got) == len(want) and not off, (len(got), len(want), off[:5])
+    # new video: 0-2 is second 1.2-3.2, 2-3.4 is 5-6.4, 3.4-5.8 is 17.6-20
+    for at, second in ((0.3, 1), (1.1, 2), (2.1, 5), (3.1, 6), (3.5, 17), (4.6, 18), (5.4, 19)):
+        assert tone_at(path, at) == second, (at, second, tone_at(path, at))
+    done = [k["done"] for k in seen if "done" in k]
+    assert done == sorted(done) and done[-1] > 0.9 and seen[-1]["joining"], seen[-3:]
+    assert [round(x, 1) for x in seen[-1]["lengths"]] == [2, 1.4, 2.4], seen[-1]
+
+
+@check
+def parts_between_frames():
+    """Times that fall between two frames: exactly the frames from the start up to the end, none more or less."""
+    s = local_server()
+    out = tempfile.mkdtemp(dir=TMP)
+    info = {"title": "T", "duration": 20, "url": s["url"] + "/both.mp4", "vcodec": "avc1", "acodec": "mp4a"}
+    for a, b in ((1.1, 2.1), (1.1, 2.3), (0.13, 1.2), (2.5, 4.7), (3.337, 5.001), (0.04, 1.05)):
+        path = engine.parts_mod.cut(engine.find_ffmpeg(), info, [[a, b]], os.path.join(out, "T"))
+        want = [n for n in range(200) if round(a * 1000) <= n * 40 < round(b * 1000)]
+        got = frames_of(path)
+        assert got == want, (a, b, got[:1], got[-1:], want[:1], want[-1:])
+
+
+@check
+def parts_only_fetched():
+    """Only the chosen part is fetched, not the whole file."""
+    s = local_server()
+    out = tempfile.mkdtemp(dir=TMP)
+    size = os.path.getsize(os.path.join(s["root"], "tone.m4a"))
+    _SERVER["asked"] = []
+    engine.parts_mod.cut(engine.find_ffmpeg(), {
+        "title": "T", "duration": 20, "url": s["url"] + "/tone.m4a", "vcodec": "none", "acodec": "mp4a",
+        "downloader_options": {"http_chunk_size": 10000}}, [[15, 16]], os.path.join(out, "T"), audio=("mp3", "128"))
+    asked = [(a, b) for _, a, b in _SERVER["asked"]]
+    assert asked and all(b is not None for _, b in asked), asked
+    got = sum(min(b, size - 1) + 1 - a for a, b in asked)
+    assert got < size * 0.5, (got, size, asked)
+
+
+class _Site:
+    """Two stand-in servers for ahead.py, holding the same bytes. The first crawls inside `cold`; `rate` is the
+    speed of the whole line in bytes per second, shared by everything on it."""
+
+    def __init__(self, data, cold=(0, 0), rate=0, status=206, second_waits=0, shift=0, slows=0):
+        self.data, self.cold, self.rate, self.status = data, cold, rate, status
+        self.second_waits, self.shift, self.slows = second_waits, shift, slows
+        self.asked, self.sent, self.lock = [], 0, threading.Lock()
+
+    def open_url(self, url, headers):
+        a, b = map(int, headers["Range"][6:].split("-"))
+        self.asked.append((url, a, b))
+        site = self
+        if url == "second":
+            time.sleep(self.second_waits)
+        elif self.shift and a:
+            a, b = a - self.shift, b - self.shift
+
+        class Answer:
+            status = site.status if url == "first" else 206
+            headers = {"Content-Range": f"bytes {a}-{min(b, len(site.data) - 1)}/{len(site.data)}"}
+            at = a
+
+            def read(self, n):
+                if url == "first" and site.cold[0] <= self.at < site.cold[1]:
+                    n = min(n, 2000)
+                    time.sleep(0.1)
+                d = site.data[self.at:min(b + 1, self.at + n)]
+                self.at += len(d)
+                rate = site.rate if not site.slows or site.sent < site.slows else site.rate / 20
+                if rate:
+                    with site.lock:
+                        time.sleep(len(d) / rate)
+                site.sent += len(d)
+                return d
+
+            def close(self):
+                pass
+        return Answer()
+
+    def read(self, second="second", start=0, stop=None, rate=3000):
+        """What ffmpeg would get from `start` on; it hangs up after `stop` bytes."""
+        import urllib.request
+        server = engine.parts_mod.ahead.Server()
+        try:
+            u = server.add(engine.parts_mod.ahead.Stream("first", {}, self.open_url, rate, second))
+            with urllib.request.urlopen(urllib.request.Request(u, headers={"Range": f"bytes={start}-"}), timeout=60) as r:
+                return r.read(stop) if stop else r.read()
+        finally:
+            server.close()
+
+
+@check
+def ahead_crawling_stretch():
+    """A stretch the first server has to pull in first comes from the second one, and nothing else does."""
+    data = os.urandom(9_000_000)
+    site = _Site(data, cold=(4_000_000, 5_000_000))  # 50 seconds on the first server alone
+    t0 = time.monotonic()
+    assert site.read() == data
+    spent = time.monotonic() - t0
+    assert spent < 8, spent
+    again = [(a, b) for u, a, b in site.asked if u == "second"]
+    assert again and all(b >= 4_000_000 and a < 5_000_000 for a, b in again), again
+    site = _Site(data[:3_000_000], cold=(1_000_000, 1_100_000))
+    assert site.read(second=None) == data[:3_000_000]  # no second server: slower, still whole
+
+
+@check
+def ahead_slow_line():
+    """When the line itself is slow, nothing is fetched twice."""
+    data = os.urandom(4_000_000)
+    site = _Site(data, rate=500_000)
+    assert site.read() == data
+    assert not [x for x in site.asked if x[0] == "second"] and site.sent == len(data), (site.sent, site.asked)
+    site = _Site(data, rate=10_000_000, slows=2_000_000)  # quick at first, then the line gets slow
+    assert site.read() == data
+    assert site.sent < len(data) * 1.5, site.sent
+
+
+@check
+def ahead_only_near():
+    """A reader that hangs up has made it fetch only what was just ahead, and only from where it started."""
+    data = os.urandom(30_000_000)
+    site = _Site(data, rate=20_000_000)
+    assert site.read(start=5_000_000, stop=2_000_000) == data[5_000_000:7_000_000]
+    time.sleep(1)
+    assert site.sent < 2_000_000 + 8 * 600_000 and min(a for _, a, _ in site.asked) == 5_000_000, site.sent
+
+
+@check
+def ahead_refused():
+    """The first server refuses: the second one is asked. Both refuse: the reader hears why, and soon."""
+    import urllib.error
+    data = os.urandom(1_000_000)
+    assert _Site(data, status=403).read() == data
+    assert _Site(data, status=403, second_waits=1.5).read() == data, "gave up while the second server was at it"
+    t0 = time.monotonic()
+    try:
+        _Site(data, status=403).read(second=None)
+        raise AssertionError("no error")
+    except urllib.error.HTTPError as e:
+        assert e.code == 403 and time.monotonic() - t0 < 5, (e.code, time.monotonic() - t0)
+
+
+@check
+def ahead_wrong_bytes():
+    """An answer with other bytes than were asked for is never passed on."""
+    data = os.urandom(1_000_000)
+    assert _Site(data, shift=5000).read() == data
+    assert _Site(data).read(start=990_000) == data[990_000:]
+
+
+@check
+def ahead_stops_when_closed():
+    """After ffmpeg jumps or ends, nothing keeps fetching."""
+    ahead = engine.parts_mod.ahead
+    site = _Site(os.urandom(6_000_000), cold=(0, 6_000_000))
+    before = set(threading.enumerate())
+    server = ahead.Server()
+    u = server.add(ahead.Stream("first", {}, site.open_url, 3000, None))
+    import http.client
+    port, path = u.split(":")[2].split("/")
+    for start in (0, 3_000_000):  # the second question makes the first one pointless
+        c = http.client.HTTPConnection("127.0.0.1", int(port))
+        c.request("GET", "/" + path, headers={"Range": f"bytes={start}-"})
+        time.sleep(0.5)
+    n = site.sent
+    time.sleep(1)
+    assert site.sent - n < 40_000, f"{site.sent - n} bytes: two answers at once"
+    server.close()
+    time.sleep(1)
+    left = [t for t in threading.enumerate() if t not in before]
+    assert not left, left
+
+
+@check
+def ahead_second_address():
+    f = engine.parts_mod.ahead.second_address
+    u = "https://rr3---sn-aaa.googlevideo.com/videoplayback?mn=sn-aaa%2Csn-b-1&fvip=2&sig=x%3D"
+    assert f(u) == "https://rr2---sn-b-1.googlevideo.com/videoplayback?mn=sn-aaa%2Csn-b-1&fvip=2&sig=x%3D", f(u)
+    for bad in (u.replace("googlevideo.com", "example.com"), u.replace("%2Csn-b-1", ""), u.replace("fvip=2&", ""),
+                u.replace("sn-b-1", "evil.com/x"), u.replace("googlevideo.com", "googlevideo.com.evil.com")):
+        assert f(bad) is None, bad
+
+
+@check
+def parts_read_ahead():
+    """The same cut, read ahead: the same length, only the part is fetched, and a lost line is an error."""
+    from yt_dlp.networking import Request
+    s, ff, out = local_server(), engine.find_ffmpeg(), tempfile.mkdtemp(dir=TMP)
+    chunk = {"downloader_options": {"http_chunk_size": 10485760}}
+    with engine.yt_dlp.YoutubeDL({"quiet": True}) as ydl:
+        def cut(video, sound, parts):
+            return engine.parts_mod.cut(ff, {"title": "T", "duration": 20, "requested_formats": [
+                {"url": s["url"] + video, "vcodec": "avc1", "acodec": "none", **chunk},
+                {"url": s["url"] + sound, "vcodec": "none", "acodec": "mp4a", **chunk}]}, parts,
+                os.path.join(out, "T"), open_url=lambda u, h: ydl.urlopen(Request(u, headers=h)))
+        path = cut("/grey.mp4", "/tone.m4a", [[2, 4], [13, 16.4]])
+        for kind in "va":
+            assert abs(engine.parts_mod.track_length(ff, path, kind) - 5.4) < 0.1, kind
+        os.remove(path)
+        for a, b in (("/grey.mp4", "/dying/tone.m4a"), ("/dying/grey.mp4", "/tone.m4a")):
+            try:
+                cut(a, b, [[2, 18]])
+                raise AssertionError(f"reported as finished: {a} + {b}")
+            except engine.parts_mod.CutError as e:
+                assert "Network" in str(e), e
+            assert os.listdir(out) == [], os.listdir(out)
+
+
+@check
+def parts_sound_lost():
+    """Only the sound's connection breaks off: the picture alone must not pass for the whole part."""
+    s = local_server()
+    out = tempfile.mkdtemp(dir=TMP)
+    for a, b in (("/both.mp4", "/dying/tone.m4a"), ("/dying/grey.mp4", "/tone.m4a")):
+        info = {"title": "T", "duration": 20, "requested_formats": [
+            {"url": s["url"] + a, "vcodec": "avc1", "acodec": "none"},
+            {"url": s["url"] + b, "vcodec": "none", "acodec": "mp4a"}]}
+        try:
+            engine.parts_mod.cut(engine.find_ffmpeg(), info, [[2, 18]], os.path.join(out, "T"))
+            raise AssertionError(f"reported as finished: {a} + {b}")
+        except engine.parts_mod.CutError as e:
+            assert "Network" in str(e), e
+        assert os.listdir(out) == [], os.listdir(out)
+
+
+@check
+def parts_cookies_scoped():
+    from yt_dlp.cookies import YoutubeDLCookieJar
+    from http.cookiejar import Cookie
+    jar = YoutubeDLCookieJar()
+    for name, domain in (("tt_chain_token", ".tiktok.com"), ("sessionid", ".tiktok.com"), ("other", ".example.org")):
+        jar.set_cookie(Cookie(0, name, "v", None, False, domain, True, True, "/", True, False, None, False, None,
+                              None, {}))
+    all_, few = (engine.parts_mod.cookies(jar, "https://v16.tiktok.com/x", only=o) for o in ((), ("tt_chain_token",)))
+    assert "sessionid=v; path=/; domain=.tiktok.com;" in all_ and "other" not in all_, all_
+    assert "tt_chain_token" in few and "sessionid" not in few, few
+    assert engine.parts_mod.cookies(jar, "https://nothing.test/") is None
+    args = engine.parts_mod.input_args({"url": "https://v16.tiktok.com/x", "http_headers": {"A": "b"}}, few)
+    assert args[args.index("-cookies") + 1] == few and "tt_chain" not in args[args.index("-headers") + 1]
+
+
+@check
+def parts_connection_lost():
+    """A connection that breaks off must be an error, never a file that is too short."""
+    s = local_server()
+    out = tempfile.mkdtemp(dir=TMP)
+    info = {"title": "T", "duration": 20, "vcodec": "avc1", "acodec": "mp4a", "url": s["url"] + "/dying/both.mp4"}
+    try:
+        engine.parts_mod.cut(engine.find_ffmpeg(), info, [[1, 19]], os.path.join(out, "T"))
+        raise AssertionError(f"reported as finished: {os.listdir(out)}")
+    except engine.parts_mod.CutError as e:
+        assert "Network" in str(e), e
+    assert os.listdir(out) == [], os.listdir(out)
+
+
+@check
+def helper_parts():
+    """The real path (helper process, yt-dlp): video, then sound only, then a part past the end."""
+    s = local_server()
+    out = tempfile.mkdtemp(dir=TMP)
+    ev, _ = run_helper(s["url"] + "/both.mp4", Options(out_dir=out, parts=[[2, 4], [12, 13]]))
+    assert ev[-1]["status"] == "done", ev[-1]
+    assert os.listdir(out) == ["both - 2 parts.mp4"], os.listdir(out)
+    assert ev[-1]["filepath"] == os.path.join(out, "both - 2 parts.mp4"), ev[-1]
+    assert frames_of(ev[-1]["filepath"]) == list(range(50, 100)) + list(range(100, 125))
+    ev, _ = run_helper(s["url"] + "/both.mp4", Options(out_dir=out, parts=[[2, 4], [12, 13]]))
+    assert sorted(os.listdir(out)) == ["both - 2 parts (2).mp4", "both - 2 parts.mp4"], os.listdir(out)
+    for fmt in engine.AUDIO_FORMATS:
+        ev, _ = run_helper(s["url"] + "/both.mp4", Options(out_dir=out, parts=[[2, 4], [12, 13]], mode="audio",
+                                                           audio_format=fmt))
+        name = os.path.join(out, f"both - 2 parts.{fmt}")
+        assert ev[-1]["status"] == "done" and os.path.isfile(name), (ev[-1], os.listdir(out))
+        assert [tone_at(name, x) for x in (0.4, 1.4, 2.4)] == [2, 3, 12], fmt
+
+
+@check
+def helper_parts_subtitles():
+    """Subtitles found and converted by yt-dlp itself, cut to the parts, next to the video under its name."""
+    s = local_server()
+    with open(os.path.join(s["root"], "en.vtt"), "w", encoding="utf-8") as f:
+        f.write("WEBVTT\n\n00:00:01.000 --> 00:00:01.900\nbefore\n\n00:00:03.000 --> 00:00:03.500\nfirst\n\n"
+                "00:00:12.200 --> 00:00:12.700\nsecond\n\n00:00:15.000 --> 00:00:16.000\nafter\n")
+    with open(os.path.join(s["root"], "page.html"), "w", encoding="utf-8") as f:
+        f.write('<html><head><title>Talk</title></head><body><video><source src="/both.mp4" type="video/mp4">'
+                '<track kind="subtitles" srclang="en" src="/en.vtt"></video></body></html>')
+    out = tempfile.mkdtemp(dir=TMP)
+    ev, _ = run_helper(s["url"] + "/page.html", Options(out_dir=out, parts=[[2, 4], [12, 13]], subtitles=True,
+                                                        sub_langs=["en"]))
+    assert ev[-1]["status"] == "done", ev[-1]
+    files = sorted(os.listdir(out))
+    assert len(files) == 2 and files[0].endswith("2 parts.en.srt") and files[1].endswith("2 parts.mp4"), files
+    text = open(os.path.join(out, files[0]), encoding="utf-8").read()
+    assert "00:00:01,000 --> 00:00:01,500\nfirst" in text and "00:00:02,200 --> 00:00:02,700\nsecond" in text \
+        and "before" not in text and "after" not in text, text
+
+
+@check
+def parts_bad_subtitles():
+    """Subtitles that can't be converted: the video is still finished, says so, and leaves nothing else."""
+    from yt_dlp.postprocessor.ffmpeg import FFmpegSubtitlesConvertorPP as Conv
+    from yt_dlp.utils import PostProcessingError
+    s = local_server()
+    with open(os.path.join(s["root"], "ok.vtt"), "w") as f:
+        f.write("WEBVTT\n\n00:00:03.000 --> 00:00:03.500\nfirst\n")
+    with open(os.path.join(s["root"], "bad.html"), "w", encoding="utf-8") as f:
+        f.write('<html><head><title>Talk</title></head><body><video><source src="/both.mp4" type="video/mp4">'
+                '<track kind="subtitles" srclang="en" src="/ok.vtt"></video></body></html>')
+    out = tempfile.mkdtemp(dir=TMP)
+
+    def broken(self, info):
+        raise PostProcessingError("conversion failed")
+    real, Conv.run, ev = Conv.run, broken, []
+    try:
+        engine.run_job(Job(1, s["url"] + "/bad.html", Options(out_dir=out, parts=[[2, 4]], subtitles=True,
+                                                              sub_langs=["en"]), cancel=threading.Event()),
+                       lambda **k: ev.append(k))
+    finally:
+        Conv.run = real
+    assert ev[-1]["status"] == "done" and "subtitles unavailable" in ev[-1]["detail"], ev[-1]
+    assert len(os.listdir(out)) == 1 and os.listdir(out)[0].endswith("0m04s.mp4"), os.listdir(out)
+
+
+@check
+def parts_helper_dies():
+    """The helper itself crashes while cutting: an error, and its pieces are gone."""
+    s = local_server()
+    out = tempfile.mkdtemp(dir=TMP)
+    proc = engine.JobProcess(Job(1, s["url"] + "/slow/long.mp4", Options(out_dir=out, parts=[[5, 1190]]),
+                                 cancel=threading.Event()))
+    ev = []
+    t = threading.Thread(target=proc.run, args=(lambda **k: ev.append(k),))
+    t.start()
+    end = time.monotonic() + 30
+    while time.monotonic() < end and not any(".temp." in f for f in os.listdir(out)):
+        time.sleep(0.05)
+    assert os.listdir(out), "nothing to leave behind"
+    engine.kill_tree(proc.proc)  # not through stop(): as if it had crashed
+    t.join(30)
+    assert ev[-1]["status"] == "error" and os.listdir(out) == [], (ev[-1], os.listdir(out))
+
+
+@check
+def tidy_name_taken_late():
+    """Another download takes the free name between the look and the rename: the next number is used."""
+    d = tempfile.mkdtemp(dir=TMP)
+    path = os.path.join(d, "T [x].mp4")
+    open(path, "w").close()
+    real = os.rename
+
+    def rename(a, b):
+        if b.endswith("T.mp4") and not os.path.exists(b):
+            open(b, "w").close()
+        return real(a, b)
+    os.rename = rename
+    try:
+        pp = engine.TidyNamePP()
+        pp.run({"filepath": path, "id": "x"})
+    finally:
+        os.rename = real
+    assert sorted(os.listdir(d)) == ["T (2).mp4", "T.mp4"] and pp.final == [os.path.join(d, "T (2).mp4")], pp.final
+
+
+@check
+def helper_parts_side_by_side():
+    """The same part twice at the same time: two whole files, neither touches the other's pieces."""
+    s = local_server()
+    out = tempfile.mkdtemp(dir=TMP)
+    got = [None, None]
+
+    def go(i):
+        got[i] = run_helper(s["url"] + "/both.mp4", Options(out_dir=out, parts=[[2, 12]]))[0][-1]
+    ts = [threading.Thread(target=go, args=(i,)) for i in (0, 1)]
+    [t.start() for t in ts], [t.join() for t in ts]
+    assert [g["status"] for g in got] == ["done", "done"], got
+    assert len(os.listdir(out)) == 2 and all(len(frames_of(os.path.join(out, f))) == 250 for f in os.listdir(out))
+    # past the end, and together with a playlist: an error, never another file
+    for o in (Options(out_dir=out, parts=[[2, 4], [25, 30]]), Options(out_dir=out, parts=[[2, 4]], playlist=True)):
+        if o.playlist:
+            ev = run_helper(s["url"] + "/both.mp4", o)[0]
+            assert ev[-1]["status"] == "error", ev[-1]
+    assert len(os.listdir(out)) == 2, os.listdir(out)
+    try:
+        engine.cut_parts(Options(parts=[[2, 4], [25, 30]]), {"duration": 20}, None, None, None)
+        raise AssertionError("a part past the end")
+    except engine.parts_mod.CutError as e:
+        assert "past the end" in str(e)
+
+
+@check
+def cleanup_owned():
+    """Cancel removes everything with the job's own code, and nothing that only looks like it."""
+    d = tempfile.mkdtemp(dir=TMP)
+    mine = "T - 0m02s to 0m04s [x p0123456789ab]"
+    keep = ["T - 0m02s to 0m04s.mp4", "T [x].mp4", "T [x].temp.mp4", "T - 0m02s to 0m04s [x pffffffffffff].temp.1.mov"]
+    for f in [mine + e for e in (".mp4", ".temp.1.mov", ".en.srt", ".en.vtt")] + keep:
+        open(os.path.join(d, f), "w").close()
+    engine.cleanup_partials([os.path.join(d, mine + ".mp4"), os.path.join(d, "T [x].mp4")], owned=True)
+    assert sorted(os.listdir(d)) == sorted(keep), os.listdir(d)
+
+
+@check
+def helper_cancel_parts():
+    """Cancel while cutting: ffmpeg ends and nothing is left behind."""
+    s = local_server()
+    out = tempfile.mkdtemp(dir=TMP)
+    seen = {}
+
+    def stop_when(e, p):
+        if e.get("status") == "downloading" and not seen:
+            end = time.monotonic() + 10
+            while time.monotonic() < end and not any(".temp." in f for f in os.listdir(out)):
+                time.sleep(0.05)
+            seen.update(procs.tree(p.proc.pid))
+            return True
+        return False
+    ev, _ = run_helper(s["url"] + "/slow/long.mp4", Options(out_dir=out, parts=[[5, 1190]]), stop_when=stop_when)
+    assert ev[-1]["status"] == "cancelled", ev[-1]
+    assert any("ffmpeg" in exe for exe in seen.values()), f"no ffmpeg to stop: {seen}"
+    assert not procs.still_running(seen), procs.still_running(seen)
+    assert os.listdir(out) == [], os.listdir(out)
+
+
+@check
+def timeline_pictures():
+    """The frame shown for a time is the right one on the right sheet, and a sheet that fails is just missing."""
+    import io
+    from PIL import Image
+    p = engine.parts_mod
+
+    def sheet(n, rows=2):  # 2x2 frames of 160x90; frame k is grey 10*k
+        im = Image.new("L", (320, 90 * rows))
+        for c in range(2 * rows):
+            im.paste(10 * (n * 4 + c), (c % 2 * 160, c // 2 * 90, c % 2 * 160 + 160, c // 2 * 90 + 90))
+        b = io.BytesIO()
+        im.save(b, "PNG")
+        return b.getvalue()
+
+    def fmt(w, h, n):
+        return {"ext": "mhtml", "width": w, "height": h, "columns": 2, "rows": 2, "fps": 0.5,
+                "fragments": [{"url": f"https://i.example/{w}/{i}"} for i in range(n)]}
+    boards = p.storyboards({"formats": [fmt(48, 27, 1), fmt(160, 90, 3), fmt(320, 180, 9)]})
+    assert boards["strip"]["w"] == 160 and boards["large"]["w"] == 320
+    asked = []
+
+    def fetch(url):
+        asked.append(url)
+        n = int(url.rsplit("/", 1)[1])
+        if "/320/" in url:
+            raise OSError("gone")
+        return sheet(n, rows=1 if n == 2 else 2)
+    ready = threading.Event()
+    f = p.Frames({"storyboard": boards, "duration": 20}, fetch, None, ready.set)
+
+    def grey(sec, **k):
+        end = time.monotonic() + 5
+        while time.monotonic() < end:
+            im = f.at(sec, **k)
+            if im is not None:
+                return im.getpixel((80, 45))[0]
+            time.sleep(0.02)
+    assert [grey(t) for t in (0, 3, 9, 17, 19.9)] == [0, 10, 40, 80, 90], "one frame every 2 seconds"
+    assert ready.is_set() and len(set(asked)) == len(asked) == 3, asked
+    assert grey(9, large=True) == 40, "no large picture: the small one is used"
+    f.close()
+    assert not p.Frames({"duration": 20}, fetch, None, ready.set).possible
+    # A video without ready-made pictures: read from its small stream.
+    s = local_server()
+    small = p.small_stream({"duration": 20, "formats": [
+        {"url": s["url"] + "/grey.mp4", "vcodec": "avc1", "filesize": 9e6, "width": 64, "height": 64},
+        {"url": s["url"] + "/big.mp4", "vcodec": "avc1", "filesize": 9e7}]}, lambda u: None)
+    assert small and small["url"].endswith("/grey.mp4")
+    ready.clear()
+    f = p.Frames({"small_stream": small, "duration": 20}, fetch, engine.find_ffmpeg(), ready.set)
+    assert f.possible and ready.wait(20)
+    a, b = f.at(0.1).getpixel((160, 90))[0], f.at(6).getpixel((160, 90))[0]
+    assert a < 30 < 120 < b, (a, b)
+    f.close()
 
 
 @check

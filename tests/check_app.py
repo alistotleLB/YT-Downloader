@@ -44,7 +44,8 @@ class Held:
 
     def __init__(self, job):
         self.job, self.files, self.stage = job, list(getattr(job, "files", [])), None
-        self.paused = self.cleaned = False
+        self.paused = self.cleaned = self.stopped = False
+        self.finished = None
         self.go = threading.Event()
 
     def run(self, emit):
@@ -56,10 +57,11 @@ class Held:
         self.go.wait(30)
         with Held.lock:
             Held.now -= 1
-        emit(status="paused" if self.paused else "done", detail="Paused" if self.paused else "Done")
+        how = "done" if self.finished or not self.stopped else "paused" if self.paused else "cancelled"
+        emit(**{"status": how, "detail": how.title(), **(self.finished or {})})
 
     def stop(self, pause=False):
-        self.paused = pause
+        self.paused, self.stopped = pause, True
         self.go.set()
 
     def cleanup(self):
@@ -131,6 +133,410 @@ def info(*heights):
     return {"title": "The video's title", "uploader": "u", "duration": 10, "is_playlist": False, "count": 1,
             "problem": None, "warnings": [], "table": "", "analysis": {
                 "versions": versions, "max_height": max(heights), "audio_kbps": 128, "families": []}}
+
+
+def pasted(t, url=URL, **k):
+    """A video that was just looked up."""
+    t.a._set_url_text(url)
+    t.a._last_text = url  # no lookup
+    t.a._show_info(url, {**info(1080), "duration": 600, **k}, None)
+
+
+@check
+def part_of_a_video(t):
+    """What is chosen on the timeline is what the download gets; the next video starts whole again."""
+    t.engine.JobProcess = Held
+    a = t.start()
+    assert not a._parts_possible()
+    a._set_part_mode(True)
+    assert not a.part_on, "a part of nothing"
+    pasted(t)
+    a._set_part_mode(True)
+    a._download()  # both ends untouched: an ordinary download
+    t.settle(0.2)
+    assert Held.runs[0].job.opts.parts == [] and a.part_on and a.parts == [[0, 600]]
+
+    # Typed, and the button pressed without leaving the box (buttons don't take the keyboard)
+    a.time_vars["in"].set("4:12")
+    a.time_vars["out"].set("6:37")
+    a._download()
+    t.wait("the second download", lambda: len(Held.runs) == 2)
+    job = Held.runs[1].job
+    assert job.opts.parts == [[252, 397]], job.opts.parts
+    row = a.rows[job.id]
+    assert "4:12 to 6:37" in t.app.describe_options(job.opts)
+
+    # The same part again is refused; another part of the same video isn't
+    assert a.part_on and a.parts == [[252, 397]]
+    n = len(a.rows)
+    a._download()
+    assert len(a.rows) == n, "the same part was added twice"
+    a.time_vars["out"].set("6:75")
+    a._download()
+    assert len(a.rows) == n and a.parts == [[252, 397]] and "Type a time" in a.p_state.cget("text")
+    a.time_vars["out"].set("6:40")
+    a._download()
+    assert len(a.rows) == n + 1
+    pasted(t, URL + "2")
+    assert not a.part_on and a.parts == [], "the next video starts whole"
+
+    t.wait("it to run", lambda: row.status == "downloading")
+    a._pause_row(row)  # can't be paused: nothing happens
+    t.settle(0.3)
+    assert row.status == "downloading" and not Held.runs[1].paused
+    row._act()
+    assert job.cancel.is_set(), "its button cancels"
+    for link in ({"is_playlist": True}, {"live": True}, {"duration": None}):
+        pasted(t, **link)
+        assert not a._parts_possible(), link
+
+
+@check
+def added_stays(t):
+    """After Add to queue the video and all its settings stay. Only a newly copied link takes their place, and not
+    while something was changed since."""
+    t.engine.JobProcess = Held
+    a = t.start()
+    looked_up, clip = [], [""]
+    a._schedule_fetch = lambda: looked_up.append(a._url_text())
+    a.clipboard_get = lambda: clip[0]
+
+    class Focus:
+        widget = a
+    pasted(t)
+    a.title_var.set("My name")
+    a._set_part_mode(True)
+    a.time_vars["in"].set("1:00"), a.time_vars["out"].set("2:00")
+    a._take_times()
+
+    def left():
+        return (a._url_text(), a.title_var.get(), a.info, a.info_url, a.pick, a.versions, a.part_on, str(a.parts),
+                a.q_var.get(), a._preview_dur)
+    before = left()
+    a._download()
+    a._download()  # a double click
+    t.settle(0.4)
+    assert left() == before and a.part_on, (before, left())
+    assert len(a.rows) == 1 and "Added" in a.p_state.cget("text"), (t.rows(), a.p_state.cget("text"))
+    a._on_focus(Focus)  # nothing new was copied
+    assert left() == before
+
+    a.time_vars["out"].set("3:00")  # another part is being chosen
+    clip[0] = "https://www.youtube.com/watch?v=otherother1"
+    a._on_focus(Focus)
+    assert a._url_text() == URL, "a copied link took the place of an unfinished choice"
+    a._download()
+    assert len(a.rows) == 2 and a.parts == [[60, 180]]
+    a._on_focus(Focus)
+    t.settle(0.3)
+    assert a._url_text() == clip[0] and looked_up == [clip[0]], (a._url_text(), looked_up)
+    clip[0] = "https://www.youtube.com/watch?v=otherother2"
+    a._on_focus(Focus)
+    assert a._url_text().endswith("other1"), "a link that wasn't added yet was replaced"
+
+
+@check
+def added_before_it_was_read(t):
+    """Added while its details are still being read: they still appear."""
+    t.engine.JobProcess = Held
+    a = t.start()
+    go = threading.Event()
+
+    def probe(*_):
+        go.wait(20)
+        return {**info(1080), "duration": 600}
+    a._probe = probe
+    a._set_url_text(URL)
+    t.settle(1.2)
+    a._download()
+    assert len(a.rows) == 1
+    go.set()
+    t.wait("the details", lambda: a.info is not None)
+    assert a.info_url == URL == a._url_text()
+    assert a._added == a._choice(), "its own title counts as a change by hand"
+    a._added_at = 0
+    a._download()
+    assert len(a.rows) == 1, "added again as its exact version: both would write the same files"
+    a._show_info(URL, {**info(1080, 720), "duration": 600}, None)
+    a._pick_version(next(vs[0] for vs in a.versions.values() if vs[0]["height"] == 720))
+    assert a._added != a._choice(), "another resolution is a change"
+    a._download()
+    assert len(a.rows) == 2, a.p_state.cget("text")
+    a._set_part_mode(True)
+    a.time_vars["out"].set("1:00")
+    a._set_mode("Audio")
+    for kind in ("mp3", "wav"):
+        a.af_var.set(kind)
+        a._download()
+    assert len(a.rows) == 4, "the same part as MP3 and as WAV are two files"
+
+
+@check
+def part_editing(t):
+    a = t.start()
+    pasted(t)
+    a._set_part_mode(True)
+    T = a.timeline
+    a._part_add()
+    assert a.parts == [[0, 600]] and "No room" in a.p_state.cget("text"), "no room for another part"
+
+    def typed(**k):
+        for which, text in k.items():
+            a.time_vars[{"start": "in", "end": "out"}[which]].set(text)
+            a._time_typed({"start": "in", "end": "out"}[which])
+        return a.parts
+    assert typed(start="1:00", end="2:00") == [[60, 120]]
+    assert typed(start="5:00") == [[300, 360]], "a start after the end takes the whole part along"
+    assert typed(end="1:00") == [[0, 60]], "and an end before the start"
+    assert typed(end="99:00") == [[0, 600]], "never past the end of the video"
+    assert typed(start="5:00", end="5:00.5") == [[300, 301]], "too short: the shortest part, not another one"
+    assert typed(start="5:00.5") == [[300.5, 301.5]], "the same from the other side"
+    assert typed(start="0:00", end="10:00") == [[0, 600]]
+    assert t.app.parts_mod.is_whole(a.parts, 600) and not t.app.parts_mod.is_whole([[0.04, 600]], 600)
+    assert typed(start="1:00", end="2:00") == [[60, 120]]
+    a._part_add()
+    assert len(a.parts) == 2 and T.active == 1 and a.parts[0] == [60, 120], a.parts
+    second = list(a.parts[1])
+    assert second[0] >= 120 and second[1] <= 600
+    typed(start="0:10")  # into the first part: stops at its end
+    assert a.parts == [[60, 120], [120, second[1]]], a.parts
+    typed(start="3:00", end="4:00")
+    # typed into part 2, then a press on part 1: the typed time belongs to part 2
+    t.settle(0.3)
+    a.time_vars["out"].set("4:30")
+    T.event_generate("<Button-1>", x=T._x(90), y=20)
+    T.event_generate("<ButtonRelease-1>", x=T._x(90), y=20)
+    assert a.parts == [[60, 120], [180, 270]] and T.active == 0, (a.parts, T.active)
+    # keys: the start grip, a second and a tenth at a time, never past the end grip
+    T.choose("in")
+    T.nudge(1), T.nudge(-0.1)
+    assert a.parts[0] == [60.9, 120], a.parts
+    for _ in range(80):
+        T.nudge(1)
+    assert a.parts[0] == [119, 120], a.parts
+    T.choose("out")
+    for _ in range(100):
+        T.nudge(1)
+    assert a.parts[0] == [119, 180], "runs into the next part, not over it"
+    # dragging the middle moves the part whole
+    a._part_remove()
+    assert a.parts == [[180, 270]] and T.active == 0
+    x = T._x(225)
+    T.event_generate("<Button-1>", x=x, y=20)
+    T.event_generate("<B1-Motion>", x=x + 5000, y=20)
+    T.event_generate("<ButtonRelease-1>", x=x + 5000, y=20)
+    assert a.parts == [[510, 600]], a.parts
+    for _ in range(20):
+        a._part_add()
+    assert len(a.parts) == t.app.parts_mod.MAX_PARTS and "the most" in a.p_state.cget("text")
+    assert a.parts == t.app.parts_mod.clean(a.parts, 600), "in order, not overlapping"
+
+
+@check
+def part_short_neighbours(t):
+    """Short parts so close together that the chosen one covers the others can still all be reached."""
+    a = t.start()
+    pasted(t, duration=3600)
+    a._set_part_mode(True)
+    T = a.timeline
+    a.parts[:] = [[100, 101], [102, 103], [104, 105]]
+    T.choose("out"), T.choose("in", 0)
+    t.settle(0.3)
+    seen = set()
+    for _ in range(6):
+        x = T._x(102)
+        T.event_generate("<Button-1>", x=x, y=20)
+        T.event_generate("<ButtonRelease-1>", x=x, y=20)
+        seen.add(T.active)
+    assert seen == {0, 1, 2}, seen
+    assert a.parts == [[100, 101], [102, 103], [104, 105]], a.parts
+    T.choose("out"), T.choose("in", 0)
+    way = []
+    while T._tab("in", "out") == "break":
+        way.append((T.active, T.handle))
+    assert way == [(0, "out"), (1, "in"), (1, "out"), (2, "in"), (2, "out")], way
+    a._paint_parts()
+    for b in (a.part_btns[False], a.part_btns[True], a.part_add, a.part_del):
+        assert int(t.app.tk.Frame.cget(b, "takefocus")) == 1, "reached with Tab"
+    a.part_btns[False].invoke()
+    assert not a.part_on
+
+
+@check
+def part_then_another_link(t):
+    """Enter right after pasting another link: nothing is added until that link was read."""
+    t.engine.JobProcess = Held
+    a = t.start()
+    go = threading.Event()
+
+    def probe(*_):
+        go.wait(20)
+        return {**info(1080), "duration": 600}
+    a._probe = probe
+    pasted(t)
+    a._set_part_mode(True)
+    a.time_vars["out"].set("1:00")
+    a._set_url_text(URL + "b")
+    for _ in range(3):  # pressed again while it is being read
+        a._download()
+        t.settle(0.3)
+        assert not a.rows and "new link" in a.p_state.cget("text"), (t.rows(), a.p_state.cget("text"))
+    go.set()
+    t.wait("the new link's own timeline", lambda: a.part_on)
+    assert a.info_url == URL + "b" and a.parts == [[0, 600]], (a.info_url, a.parts)
+
+    def broken(*_):
+        raise t.app._LookupFailed("no")
+    a._probe = broken
+    a._set_url_text(URL + "c")
+    a._download()
+    t.wait("the failed lookup", lambda: a.p_state.cget("text") == "no")
+    a._download()  # as before: a link that can't be read may still be tried whole
+    t.wait("it to be added", lambda: a.rows)
+
+
+@check
+def panel_settles(t):
+    """No window height makes the left panel switch back and forth between its two spacings."""
+    a = t.start()
+    pasted(t)
+    for on in (False, True):
+        a._set_part_mode(on)
+        for h in range(840, 900, 2):
+            a.geometry(f"1100x{h}")
+            t.settle(0.05)
+            seen = []
+            for _ in range(5):
+                a.update()
+                a._fit_left()
+                seen.append(a._compact)
+            assert len(set(seen[1:])) == 1, f"height {h}, part of it {on}: {seen}"
+
+
+@check
+def quit_with_one_waiting(t):
+    """Quit stops two downloads; that must not start the one that was waiting."""
+    t.engine.JobProcess = Held
+    t.start()
+    for n in "abc":
+        t.add(n)
+    t.wait("two running", lambda: len(Held.runs) == 2)
+    leave = os._exit
+
+    def ending(code):
+        time.sleep(0.5)
+        leave(0 if len(Held.runs) == 2 else 3)
+    os._exit = ending
+    t.a._quit_now()  # ends this process
+
+
+@check
+def quit_as_it_finishes(t):
+    """A part that is completed in the very moment of Quit is finished, not made again next time."""
+    t.engine.JobProcess = Held
+    t.start()
+    pasted(t)
+    t.a._set_part_mode(True)
+    t.a.time_vars["in"].set("1:00")
+    t.a._download()
+    t.wait("the download", lambda: "downloading" in t.rows().values())
+    Held.runs[0].finished = {"status": "done", "detail": "Done · 1080p", "filepath": t.path("d.mp4")}
+    t.a._quit_now()  # ends this process
+
+
+def finished_stays(t):
+    saved = t.read("queue.json")["rows"][:1]
+    assert [(r["status"], r["filepath"]) for r in saved] == [("done", t.path("d.mp4"))], saved
+
+
+@check
+def quit_after_it_finished(t):
+    """Finished between the window's last look and Quit: an ordinary download being paused, and one already gone."""
+    t.engine.JobProcess = Held
+    t.start()
+    t.add("a"), t.add("b")
+    t.wait("both", lambda: list(t.rows().values()) == ["downloading"] * 2)
+    real = t.a._poll_once
+
+    def last_look():
+        real()
+        run("a").go.set()
+        time.sleep(0.5)  # its thread is done and gone, the window doesn't know
+        run("b").finished = {"status": "done", "detail": "Done"}
+    t.a._poll_once = last_look
+    t.a._quit_now()  # ends this process
+
+
+def both_finished(t):
+    saved = t.read("queue.json")["rows"]
+    assert [r["status"] for r in saved] == ["done", "done"], saved
+
+
+CHECKS["quit_after_it_finished"] = (quit_after_it_finished, both_finished)
+CHECKS["quit_as_it_finishes"] = (quit_as_it_finishes, finished_stays)
+
+
+@check
+def part_pictures_late(t):
+    """Pictures of one video that arrive after another was pasted are never shown for it."""
+    import io
+    a = t.start()
+    go, asked = threading.Event(), []
+
+    def fetch(url):
+        asked.append(url)
+        go.wait(10)
+        b = io.BytesIO()
+        t.app.Image.new("RGB", (480, 270), "red").save(b, "PNG")
+        return b.getvalue()
+    t.app.engine.fetch_thumbnail = fetch
+    board = {"urls": ["https://i.example/1"], "w": 160, "h": 90, "cols": 3, "rows": 3, "fps": 0.015}
+    pasted(t, storyboard={"strip": board, "large": board})
+    a._set_part_mode(True)
+    t.wait("the pictures to be asked for", lambda: asked)
+    old = a.frames
+    pasted(t, URL + "b")
+    a._set_part_mode(True)
+    a.time_vars["in"].set("1:00")
+    a._time_typed("in")
+    go.set()
+    t.settle(0.8)
+    assert a.frames is not old and a._frame_at is None
+    assert a.timeline._base.getpixel((60, 20)) == (0x3A, 0x3D, 0x41), a.timeline._base.getpixel((60, 20))
+
+
+@check
+def part_quit(t):
+    """A part that is running at Quit starts over next time, with nothing of it left on the disk."""
+    t.engine.JobProcess = Held
+    t.start()
+    pasted(t)
+    t.a._set_part_mode(True)
+    t.a.time_vars["in"].set("1:00")
+    t.a._download()
+    t.wait("the download", lambda: "downloading" in t.rows().values())
+    held, leave = Held.runs[0], os._exit
+    os._exit = lambda code: leave(code if held.cleaned and not held.paused else 3)
+    t.a._quit_now()  # ends this process
+
+
+def part_quit_again(t):
+    data = t.read("queue.json")
+    saved = data["rows"]
+    assert [r["status"] for r in saved] == ["queued"] and saved[0]["opts"]["parts"] == [[60, 600]], saved
+    for parts, extra in (([["x", None]], {}), ([[10, 20], [30, 30.2]], {}), ([[10, 20]], {"playlist": True}), (None, {}), ({}, {})):
+        bad = json.loads(json.dumps(data["rows"][0]))
+        bad["opts"].update(parts=parts, **extra)
+        data["rows"].append(bad)
+    t.write("queue.json", data)
+    t.engine.JobProcess = Held
+    t.start()
+    t.wait("it to start again", lambda: Held.runs)
+    t.settle(0.4)
+    assert [r.job.opts.parts for r in Held.runs] == [[[60, 600]]], "the unreadable one must not run whole"
+
+
+CHECKS["part_quit"] = (part_quit, part_quit_again)
 
 
 @check
@@ -449,7 +855,7 @@ def main(argv) -> int:
                 subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
                 out = proc.communicate()[0] + "\nstill running after 90 s"
             if proc.returncode:
-                why = out.strip()
+                why = out.strip() or f"ended with code {proc.returncode}"
                 break
         shutil.rmtree(data, ignore_errors=True)
         failed += bool(why)

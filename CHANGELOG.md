@@ -2,6 +2,12 @@
 
 What changed for you in each version. Newest first.
 
+## 1.9.0 (2026-12-26)
+- **Download only a part:** click "Part of it" and drag the two yellow ends on the timeline, or type the start and end times. The picture follows along, and only that part is downloaded, cut exactly at your times.
+- **Several parts, one video:** add more parts on the same timeline and they are joined into one file, in the order they appear in the video. It works for sound too.
+- **The video stays after Add to queue:** its picture, settings and parts stay on the left, so you can add another version or another part right away. Copy a new link and it takes its place.
+- General performance and stability improvements.
+
 ## 1.8.0 (2026-12-22)
 - **TikTok videos:** paste a link to a TikTok video and download it like a YouTube one. Upright videos show their whole picture.
 - **Tidier file names:** files no longer end with the video's code in brackets, just "My video - 1080p.mp4". If that name is taken, the new file becomes "My video - 1080p (2).mp4".

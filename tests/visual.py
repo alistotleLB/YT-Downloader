@@ -106,6 +106,9 @@ def outside(argv) -> int:
     text = open(report, encoding="utf-8").read() if os.path.exists(report) else "(no report)"
     import shutil
     shutil.rmtree(data, ignore_errors=True)  # test settings, log and report
+    if "--only" in argv and not text.strip():
+        print("No screen has that number, so nothing was run.")
+        return 2
     print(text.rstrip())
     print(f"Screens saved to {OUT}  ({time.time() - t0:.1f} s)")
     print("Foreground: " + ("TAKEN by the test app after %.1f s" % stolen[0] if stolen else "never taken (quiet)"))
@@ -153,6 +156,9 @@ def inside(argv) -> int:
 
     a = app.App()
     a.unbind("<FocusIn>")  # don't pick up whatever link is on the real clipboard
+    def no_lookup(*_):  # the links in these screens are made up: never ask the sites about them
+        raise app._Superseded()
+    a._probe = no_lookup
     a.report_callback_exception = lambda *e: errors.append("".join(traceback.format_exception(*e)))
     a.geometry("1320x840+20+20")
     out_dir = os.path.join(os.environ.get("YTDL_TEST_DATA_DIR") or tempfile.gettempdir(), "downloads")
@@ -198,8 +204,57 @@ def inside(argv) -> int:
                     "max_height": 2160, "audio_kbps": 129, "families": [("VP9", 2160), ("H.264", 1080)]}}
         url = "https://youtu.be/k3Lr9Q2vX0M"
         a._set_url_text(url)
-        a._last_text = url  # no lookup
+        a._last_text = url  # no lookup, and none that is still waiting from a link before
+        if a._debounce:
+            a.after_cancel(a._debounce)
+            a._debounce = None
         a._show_info(url, info, im)
+
+    def frame(sec, w, h):
+        """The sample video at `sec`: another setup every two minutes, the lamp moving slowly across."""
+        looks = [("#1d3b2a", "#2f5d3a"), ("#20364d", "#455a64"), ("#4d2020", "#a65d3a"), ("#3a2f4d", "#6b4f3a"),
+                 ("#101830", "#303850")]
+        sky, ground = looks[int(sec // 130) % len(looks)]
+        im = Image.new("RGB", (w, h), sky)
+        d = ImageDraw.Draw(im)
+        horizon = h * (0.55 + 0.1 * (int(sec // 130) % 3))
+        d.rectangle((0, horizon, w, h), fill=ground)
+        r, x = min(w, h) * 0.14, w * (0.15 + 0.7 * (sec % 130) / 130)
+        d.ellipse((x - r, h * 0.3 - r, x + r, h * 0.3 + r), fill="#e8c35a")
+        px = w * (0.75 - 0.5 * (sec % 97) / 97)
+        d.rectangle((px, horizon - h * 0.22, px + w * 0.05, horizon + h * 0.12), fill="#0d0f12")
+        return im
+
+    def sheets(w, h, fps, dur):
+        """A stand-in for YouTube's preview pictures: 3x3 frames on a sheet, drawn when asked for."""
+        n = int(dur * fps / 9) + 1
+        return {"urls": [f"https://i.example/{w}x{h}/{fps}/{i}" for i in range(n)], "w": w, "h": h, "cols": 3,
+                "rows": 3, "fps": fps}
+
+    def fetch(url):
+        import io
+        size, fps, i = url.split("/")[-3:]
+        w, h = (int(x) for x in size.split("x"))
+        im = Image.new("RGB", (3 * w, 3 * h))
+        for c in range(9):
+            im.paste(frame((int(i) * 9 + c) / float(fps), w, h), (c % 3 * w, c // 3 * h))
+        b = io.BytesIO()
+        im.save(b, "PNG")
+        return b.getvalue()
+    app.engine.fetch_thumbnail = fetch
+
+    def with_pictures(dur=1124, w=160, h=90):
+        a.info["storyboard"] = {"strip": sheets(w, h, 0.1, dur), "large": sheets(2 * w, 2 * h, 0.2, dur)}
+
+    def drag(x0, x1, up=True):
+        """A real press, drag and release on the timeline, by position in seconds."""
+        t, y = a.timeline, a.timeline.winfo_height() // 2
+        t.event_generate("<Button-1>", x=x0, y=y)
+        for k in range(1, 6):
+            t.event_generate("<B1-Motion>", x=x0 + (x1 - x0) * k // 5, y=y)
+        if up:
+            t.event_generate("<ButtonRelease-1>", x=x1, y=y)
+        settle(0.2)
 
     def fill_queue():
         row("Night exterior lighting: three setups compared", picture("#1d3b2a", "#2f5d3a", 440), 1124,
@@ -224,7 +279,7 @@ def inside(argv) -> int:
             speed="2.4 MB/s", eta=7)
 
     def shot(num, name, win=None):
-        if only and only != num:
+        if only and num not in only.split(","):  # --only 41 or --only 41,42
             return
         settle()
         path = os.path.join(OUT, f"{num}-{name}.png")
@@ -360,6 +415,102 @@ def inside(argv) -> int:
         labels = [b.cget("text") for b, _ in app.PopupMenu.current.rows]
         assert "Open in TikTok" in labels, labels
         app.PopupMenu.current.close()
+        # Only a part of the video: the switch, the timeline, its times
+        for r in list(a.rows.values()):
+            a.rows.pop(r.job.id).destroy()
+        fill_queue()
+        a.sub_var.set(False)
+        preview()
+        with_pictures()
+        T = a.timeline
+        a._set_part_mode(True)
+        settle(0.5)
+        assert a.parts == [[0.0, 1124.0]] and "Whole video" in a.p_state.cget("text"), (a.parts, a.p_state.cget("text"))
+        shot("40", "part-start")
+        g = T._grip() // 2
+        drag(T._x(0) - g, T._x(252) - g)
+        drag(T._x(1124) + g, T._x(397) + g)
+        assert abs(a.parts[0][0] - 252) <= 4 and abs(a.parts[0][1] - 397) <= 4, a.parts
+        for which, text in (("in", "4:12"), ("out", "6:37")):
+            a.time_vars[which].set(text)
+            a._time_typed(which)
+        assert a.parts == [[252, 397]] and "2:25 selected" in a.p_state.cget("text"), a.p_state.cget("text")
+        T.choose("in")
+        settle(0.4)
+        assert a._frame_at == ("Start 4:12", 252), a._frame_at
+        shot("41", "part-chosen")
+        a._part_add()
+        a._part_add()
+        settle(0.4)
+        assert len(a.parts) == 3 and a.part_del.winfo_ismapped()
+        shot("42", "part-three")
+        a._set_state("Added to the queue ✓", app.GREEN)  # everything stays as it was
+        settle(0.2)
+        shot("42b", "part-added")
+        a._show_ready()
+        a._set_mode("Audio")
+        T.focus_get_safe = lambda: True  # as with the keyboard on the timeline
+        T.draw()
+        shot("43", "part-audio")
+        del T.focus_get_safe
+        a._set_mode("Video")
+        a.geometry("1040x680")
+        settle(0.6)
+        shot("44", "part-small-window")
+        a._part_remove()
+        a._part_remove()
+        settle(0.4)
+        shot("44b", "part-small-window-one")
+        x = T._x(a.parts[0][1]) + g  # no room for the picture: the frame floats while dragging
+        drag(x, x + 60, up=False)
+        settle(1.5)
+        assert a._float.winfo_ismapped(), "no frame while dragging in a small window"
+        shot("44d", "part-small-window-dragging")
+        T.event_generate("<ButtonRelease-1>", x=x + 60, y=20)
+        settle(1.6)
+        assert not a._float.winfo_ismapped(), "the frame stayed after dragging"
+        a._set_part_mode(False)
+        settle(0.4)
+        shot("44c", "whole-small-window")
+        a.geometry("1320x840")
+        settle(0.5)
+        a.time_vars["in"].set("4:75")
+        a._set_part_mode(True)
+        a.time_vars["in"].set("4:75")
+        a._time_typed("in")
+        shot("45", "part-typed-wrong")
+        preview()  # another video: whole again
+        assert not a.part_on and a.parts == [] and a.part_switch.winfo_ismapped()
+        a._set_part_mode(True)  # this one has no pictures
+        a.time_vars["out"].set("10:00")
+        a._time_typed("out")
+        shot("46", "part-no-pictures")
+        a._set_url_text(tturl)
+        a._last_text = tturl
+        a._show_info(tturl, tt, upright)
+        with_pictures(47, 90, 160)
+        for level in a.info["storyboard"].values():
+            level.update(sheets(level["w"], level["h"], 2, 47))
+        a._set_part_mode(True)
+        a.time_vars["in"].set("0:12.4")
+        a._time_typed("in")
+        settle(0.4)
+        shot("47", "part-tiktok")
+        r1 = row("Night exterior lighting: three setups compared", picture("#1d3b2a", "#2f5d3a", 440), 145, "~26.0 MB",
+                 opts=Options(out_dir=out_dir, format_id="137+140", merge="mp4", height=1080, family="H.264",
+                              parts=[[252, 397]]), status="downloading", progress=0.35, eta=22)
+        r2 = row("Interview tips for documentary producers", picture("#3a2f4d", "#6b4f3a", 120), 310, "~48.1 MB",
+                 opts=Options(out_dir=out_dir, format_id="137+140", merge="mp4", height=1080, family="H.264",
+                              parts=[[10, 60], [100, 200], [300, 460]]), status="downloading", progress=0.6, eta=31,
+                 item=[2, 3])
+        shot("48", "part-rows")
+        r1._menu()
+        settle(0.3)
+        labels = [b.cget("text") for b, _ in app.PopupMenu.current.rows]
+        assert "Pause" not in labels and "Cancel download" in labels, labels
+        app.PopupMenu.current.close()
+        for r in (r1, r2, ttrow):
+            a.rows.pop(r.job.id, r).destroy()
         # Settings: always the highest quality, and the publish date in file names
         preview()
         assert a.res_field.get() == "1080p", a.res_field.get()
@@ -382,8 +533,6 @@ def inside(argv) -> int:
         a.date_var.set(False)
         a._persist()
         assert a.res_field.get() == "1080p", a.res_field.get()
-        for r in (ttrow,):
-            a.rows.pop(r.job.id).destroy()
         a._refresh_tabs()
         a._set_url_text("")
         a._on_close()  # downloads are running: our own dialog, not a Windows box
