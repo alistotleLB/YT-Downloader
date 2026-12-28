@@ -58,6 +58,7 @@ class Held:
         with Held.lock:
             Held.now -= 1
         how = "done" if self.finished or not self.stopped else "paused" if self.paused else "cancelled"
+        self.cleaned = how == "cancelled"
         emit(**{"status": how, "detail": how.title(), **(self.finished or {})})
 
     def stop(self, pause=False):
@@ -1649,13 +1650,12 @@ CHECKS["failed_goes_on"] += (failed_goes_on_later,)
 @check
 def failed_leaves_nothing(t):
     """Removing a failed row removes its unfinished files, and nothing else."""
-    part, other = t.path("V [k3Lr9Q2vX0M].mp4"), t.path("Someone else.mp4.part")
+    part, other = t.path("V [k3Lr9Q2vX0M p0123456789ab].mp4"), t.path("Someone else.mp4.part")
     for p in (part + ".part", other):
         open(p, "w").close()
     t.write("queue.json", {"version": 1, "rows": [{"key": "0" * 32, "url": URL, "title": "V", "opts": {
-        "out_dir": t.data}, "status": "error", "detail": "x", "files": [part]}]})
+        "out_dir": t.data, "tag": "p0123456789ab"}, "status": "error", "detail": "x", "files": [part]}]})
     t.start()
-    part = part.replace("]", f" {t.row('V').job.opts.tag}]")  # a list of 1.9.0: the file gets the download's new code
     t.a._clear_finished()
     t.settle(0.3)
     assert t.rows() == {"V": "error"} and os.path.exists(part + ".part")
@@ -1669,7 +1669,7 @@ def try_again_after_cancel(t):
     """Try again right after Cancel starts when the clean-up is done, not in the middle of it."""
     t.engine.JobProcess = Held
     t.write("queue.json", {"version": 1, "rows": [{"key": "0" * 32, "url": URL, "title": "V", "opts": {
-        "out_dir": t.data}, "status": "paused", "files": [t.path("V.mp4")]}]})
+        "out_dir": t.data, "tag": "p0123456789ab"}, "status": "paused", "files": [t.path("V.mp4")]}]})
     a, go = t.start(), threading.Event()
     Held.cleanup = lambda self: go.wait(20) and []
     a._cancel_row(t.row("V"))
@@ -1740,20 +1740,16 @@ CHECKS["cannot_be_stopped_at_quit"] += (goes_next_time,)
 
 @check
 def resume_then_cancel(t):
-    """Cancel removes a paused download's unfinished file, also while it waits to go on. (It is one of 1.9.0: it gets
-    a code of its own as the list is opened.)"""
-    part = t.path("V - 1080p [k3Lr9Q2vX0M].f137.mp4")  # the video of URL
+    """Cancel removes a paused download's unfinished file, also while it waits to go on."""
+    part = t.path("V - 1080p [k3Lr9Q2vX0M p0123456789ab].f137.mp4")  # the video of URL
     other = t.path("Someone else.mp4.part")
     for p in (part + ".part", other):
         open(p, "w").close()
-    t.write("queue.json", {"version": 1, "rows": [{"key": "ab", "url": URL, "title": "V", "opts": {"out_dir": t.data},
-                                                   "status": "paused", "progress": 0.4, "files": [part]}]})
+    t.write("queue.json", {"version": 1, "rows": [{"key": "ab", "url": URL, "title": "V", "status": "paused",
+                                                   "opts": {"out_dir": t.data, "tag": "p0123456789ab"},
+                                                   "progress": 0.4, "files": [part]}]})
     real = t.engine.JobProcess
     t.start()
-    code = t.row("V").job.opts.tag
-    part = part.replace("]", f" {code}]")
-    assert code and os.path.exists(part + ".part"), os.listdir(t.data)
-    assert t.read("queue.json")["rows"][0]["files"] == [part], "a crash now would lose the unfinished file"
     t.engine.JobProcess = Held
     t.add("a"), t.add("b")  # both places taken
     t.wait("two running", lambda: len(Held.runs) == 2)
@@ -1766,6 +1762,52 @@ def resume_then_cancel(t):
     t.a._cancel_row(t.row("V"))
     t.wait("the unfinished file to go", lambda: not os.path.exists(part + ".part"), 5)
     assert t.rows()["V"] == "cancelled" and os.path.exists(other), t.rows()
+
+
+@check
+def old_ones_start_over(t):
+    """Unfinished downloads of 1.9.0 have no code: they begin again under a new one, a paused one still paused. What
+    they left is removed, except what another row names too."""
+    alone, shared = t.path("V [k3Lr9Q2vX0M].f137.mp4"), t.path("W [k3Lr9Q2vX0M].f137.mp4")
+    for p in (alone + ".part", shared + ".part"):
+        open(p, "w").close()
+    t.write("queue.json", {"version": 1, "rows": [
+        {"url": URL, "title": title, "status": "paused", "progress": 0.4, "files": [f], "opts": {"out_dir": t.data}}
+        for title, f in (("V", alone), ("W", shared), ("X", shared))]})
+    a = t.start()
+    assert not os.path.exists(alone + ".part") and os.path.exists(shared + ".part"), os.listdir(t.data)
+    jobs = [r.job for r in a.rows.values()]
+    assert len({j.opts.tag for j in jobs}) == 3 and all(j.opts.tag and not j.files for j in jobs), jobs
+    assert [(r.status, r.progress) for r in a.rows.values()] == [("paused", 0)] * 3
+    t.engine.JobProcess = Held
+    a._retry_row(t.row("V"), resume=True)
+    t.wait("it", lambda: t.rows()["V"] == "downloading")
+
+
+@check
+def in_use_files_are_remembered(t):
+    """A cancelled download whose file another program holds: its name is kept, and it goes at the next start."""
+    part = t.path("V [k3Lr9Q2vX0M p0123456789ab].f137.mp4")
+    row = {"url": URL, "title": "V", "status": "paused", "progress": 0.4, "files": [part],
+           "opts": {"out_dir": t.data, "tag": "p0123456789ab"}}
+    t.write("queue.json", {"version": 1, "rows": [row]})
+    t.engine.CLEANUP_WAIT = 0.5
+    a = t.start()
+    with open(part + ".part", "w"):  # Windows doesn't remove a file that is open here
+        a._cancel_row(t.row("V"))
+        assert a._save_queue() and t.read("queue.json")["rows"][0]["files"] == [part], "forgotten before it was gone"
+        t.row("V").cleaning.join(5)
+        assert a._save_queue() and t.read("queue.json")["rows"][0]["files"] == [part], "forgotten"
+
+
+def gone_next_time(t):
+    a = t.start()
+    t.wait("it to go", lambda: not [n for n in os.listdir(t.data) if n.endswith(".part")], 5)
+    t.wait("its name to go", lambda: t.row("V").job.files == [], 5)
+    assert t.rows() == {"V": "cancelled"}
+
+
+CHECKS["in_use_files_are_remembered"] += (gone_next_time,)
 
 
 @check
@@ -1889,9 +1931,11 @@ def copied_entry(t):
 def list_in_use(t):
     """Another program has queue.json open as the app starts: said so, never replaced, and there as soon as it can be
     read."""
+    import app
     import ctypes
+    app.SAVE_AGAIN = 1
     t.engine.JobProcess = Held
-    t.write("queue.json", {"version": 1, "rows": saved_rows(t, "done", "queued")})
+    t.write("queue.json", {"version": 1, "rows": saved_rows(t, "done", "queued", "queued", "queued")})
     before = t.read("queue.json")
     k32 = ctypes.WinDLL("kernel32")
     k32.CreateFileW.restype = ctypes.c_void_p
@@ -1900,16 +1944,37 @@ def list_in_use(t):
     a = t.start()
     t.settle()
     assert t.rows() == {} and a.save_lbl.winfo_ismapped() and "can't be opened" in a.save_lbl.cget("text")
-    t.add("new")
-    assert a._save_queue() is False
+    for i in (1, 2):  # two of those waiting in it, added again: one is finished by then, one still going on
+        job = t.engine.Job(a.next_id, URL + str(i), t.engine.Options(out_dir=t.data), title=f"new {i}",
+                           cancel=threading.Event())
+        a._enqueue(job)
+    t.wait("both", lambda: len(Held.runs) == 2)
+    run("new 1").go.set()
+    t.wait("the first", lambda: t.rows()["new 1"] == "done")
     k32.CloseHandle(ctypes.c_void_p(held))
     assert t.read("queue.json") == before and not os.path.exists(t.path("queue.json.bad"))
-    assert a._save_queue() is True
-    assert [r["title"] for r in t.read("queue.json")["rows"]] == ["r0", "r1", "new"]
-    t.wait("the waiting one", lambda: t.rows() == {"new": "downloading", "r0": "done", "r1": "downloading"})
+    t.wait("the old list, by itself", lambda: len(t.rows()) == 6, 5)
+    t.wait("the waiting one", lambda: t.rows() == {"new 1": "done", "new 2": "downloading", "r0": "done", "r1": "paused",
+                                                   "r2": "paused", "r3": "downloading"}, 5)
     t.settle()
-    assert not a.save_lbl.winfo_ismapped()
-    assert a._save_queue() and len(t.read("queue.json")["rows"]) == 3, "read in twice"
+    assert not a.save_lbl.winfo_ismapped() and "again in the meantime" in t.row("r1").msg.cget("text")
+    assert a._save_queue()
+    assert [r["title"] for r in t.read("queue.json")["rows"]] == ["r0", "r1", "r2", "r3", "new 1", "new 2"]
+
+
+@check
+def opened_later_by_itself(t):
+    """The same with nobody touching the app: the list appears."""
+    import app
+    app.SAVE_AGAIN = 1
+    t.engine.JobProcess = Held
+    t.write("queue.json", {"version": 1, "rows": saved_rows(t, "done")})
+    real, app.QUEUE_PATH = app.QUEUE_PATH, t.data  # a folder can't be read as a file
+    t.start()
+    t.settle()
+    assert t.rows() == {}
+    app.QUEUE_PATH = real
+    t.wait("it", lambda: t.rows() == {"r0": "done"}, 5)
 
 
 @check
@@ -1993,6 +2058,95 @@ def fails_only_at_the_end(t):
     a._stop_everything = real
     a._quit_now()
     assert left == [1] and t.read("queue.json")["rows"][0]["status"] == "paused"
+
+
+def not_saved_at_quit(t, *titles):
+    """Quit with a list that can't be saved, and the question about it open."""
+    import app
+    app.QUIT_WAIT = 1
+    t.engine.JobProcess = Held
+    a = t.start()
+    left = []
+    t.app.os._exit = lambda code: left.append(1)
+    a.destroy = lambda: None
+    for title in titles:
+        t.add(title)
+    t.wait("them", lambda: list(t.rows().values()) == ["downloading"] * len(titles))
+    os.mkdir(t.path("queue.json.tmp"))
+    return a, left
+
+
+@check
+def keep_open_while_stopping(t):
+    """Keep it open while downloads still haven't stopped: they are shown as running, and when they do stop, one that
+    Quit wanted to stop goes on, and one that was cancelled or paused by hand doesn't."""
+    a, left = not_saved_at_quit(t, "V", "W")
+    real = Held.stop
+
+    def slow(self, pause=False):
+        self.paused, self.stopped = pause, True  # as asked, but it goes on for now
+    Held.stop = slow
+    a._cancel_row(t.row("W"))
+    a._quit_now()
+    a._quit_dialog.keep_btn.invoke()
+    assert not left and t.rows() == {"V": "downloading", "W": "downloading"}, t.rows()
+    assert len(a._busy_rows()) == 2, "Quit wouldn't mention them"
+    first = run("V")
+    for title in "VW":
+        run(title).go.set()
+    t.wait("V to go on", lambda: run("V") is not first and t.rows() == {"V": "downloading", "W": "cancelled"}, 5)
+    # again, and this time it is paused by hand after that
+    a._quit_now()
+    a._quit_dialog.keep_btn.invoke()
+    second = run("V")
+    a._pause_row(t.row("V"))
+    second.go.set()
+    t.wait("the pause", lambda: t.rows()["V"] == "paused", 5)
+    t.settle()
+    assert run("V") is second and t.rows()["V"] == "paused", "it went on although it was paused"
+    Held.stop = real
+
+
+@check
+def stopped_just_before_quit(t):
+    """A Pause that is through between the last look and Quit, and one that ends while the question is open: both keep
+    their true state."""
+    a, left = not_saved_at_quit(t, "V", "W")
+    look = a._poll_once
+
+    def last_look():
+        look()
+        a._poll_once = look
+        real(run("V"), pause=True)
+        time.sleep(0.4)  # its thread is done, the window doesn't know
+    a._poll_once = last_look
+    Held.stop, real = lambda self, pause=False: None, Held.stop
+    a._quit_now()
+    assert t.row("V").status == "paused", t.rows()
+    run("W").finished = {"status": "done", "detail": "Done"}
+    run("W").go.set()
+    time.sleep(0.3)
+    Held.stop = real
+    a._quit_dialog.keep_btn.invoke()
+    t.settle()
+    assert t.rows() == {"V": "paused", "W": "done"} and len(Held.runs) == 2, (t.rows(), len(Held.runs))
+
+
+@check
+def question_fails(t):
+    """The question about the unsaved list can't be shown: the app doesn't close by itself. A second Quit ends it."""
+    a, left = not_saved_at_quit(t, "V")
+
+    def broken(*_, **k):
+        raise RuntimeError("made to fail")
+    t.app.ConfirmDialog = broken
+    t.app.Row._paint, paint = broken, t.app.Row._paint
+    a._quit_now()
+    t.app.Row._paint = paint
+    assert not left, "closed with an unsaved list and no question"
+    t.wait("it to go on", lambda: len(Held.runs) == 2 and t.rows()["V"] == "downloading")
+    a._quit_now()
+    assert left == [1], "the window can't be closed any more"
 
 
 @check
@@ -2336,7 +2490,7 @@ def reopened(t):
     assert t.rows() == {"paused": "paused", "finishing": "queued", "waiting": "queued", "done": "done",
                         "failed": "error", "just finished": "done"}, t.rows()
     assert t.row("done").filepath == t.path("d.mp4") and t.row("failed").detail_text == "Private video"
-    assert a.paused[t.row("paused").job.id].files == [t.path("p.mp4")], "Cancel could not clean up any more"
+    assert t.row("paused").job.files == [t.path("p.mp4")], "Cancel could not clean up any more"
     t.wait("the waiting ones to start by themselves", lambda: len(Held.runs) == 2)
     assert {r.job.title for r in Held.runs} == {"finishing", "waiting"}, [r.job.title for r in Held.runs]
     o = a._collect_options()

@@ -6,6 +6,7 @@ GITHUB_REPO = "alistotleLB/YT-Downloader"
 GITHUB_URL = f"https://github.com/{GITHUB_REPO}"
 
 import dataclasses
+import glob
 import hashlib
 import uuid
 import json
@@ -1031,10 +1032,15 @@ def read_entry(e) -> dict:
     files = e.get("files") if isinstance(e.get("files"), list) and raw is None else []
     return {"opts": opts, "url": e["url"], "title": text("title"), "status": status, "detail": detail, "raw": raw,
             "note": text("note"), "size": text("size"), "filepath": text("filepath") or None,
-            "stage": text("stage") or None, "thumb": os.path.basename(text("thumb")),
+            "thumb": os.path.basename(text("thumb")),
             "key": text("key") if re.fullmatch("[0-9a-f]{32}", text("key")) else None,
             "progress": number("progress", 1) or 0.0, "duration": number("duration", 1e9),
             "files": [f for f in files if isinstance(f, str) and f]}
+
+
+def still_there(files) -> list:
+    """Those of a download's unfinished files that something is left of ("Title [ID code].f137.mp4" and its .part)."""
+    return [f for f in files if "]" in f and glob.glob(glob.escape(f[:f.rindex("]") + 1]) + "*")]
 
 
 class ListInUse(Exception):
@@ -1363,6 +1369,8 @@ class Row(ctk.CTkFrame):
             text, color = self.problem, RED
         elif s in ("error", "cancelled") and self.detail_text and self.detail_text != "Cancelled":
             text, color = self.detail_text, RED if s == "error" else MUTED
+        elif s == "paused" and self.note:
+            text = self.note
         elif s == "done":
             keep = [p for p in self.detail_text.split(" · ")
                     if any(w in p for w in ("Already", "already", "unavailable", " videos"))]
@@ -1942,7 +1950,7 @@ class App(ctk.CTk):
         self._probes: dict = {}  # token -> running lookup process
         self._probe_lock = threading.Lock()
         self.active: dict = {}  # job id -> engine.JobProcess, for the downloads running now
-        self.paused: dict = {}  # job id -> the stopped JobProcess of a paused download
+        self._go_on: set = set()  # job ids that Quit is still stopping although the app stays open: see _carry_on
         self._closing = False
         self._stopping: list = []  # threads that end a cancelled download; Quit waits for them
         self._first: dict = {}  # job id -> such a thread, which has to be done before this job starts
@@ -1951,7 +1959,8 @@ class App(ctk.CTk):
         self._list_in_use = False  # queue.json couldn't be read: it isn't replaced before that has worked
         self._reopened = threading.Event()  # cleared while the app is closing: no download starts
         self._reopened.set()
-        self._stopped: list = []  # (row, how) that Quit stopped, see _carry_on
+        self._stopped: list = []  # (row, what it was doing) that Quit stopped, see _carry_on
+        self._cant_ask = False  # the question about an unsaved list failed once
         self.report_callback_exception = self._tk_error
         threading.excepthook = lambda a: LOG.error("thread error:\n%s", "".join(
             traceback.format_exception(a.exc_type, a.exc_value, a.exc_traceback)))
@@ -1987,7 +1996,6 @@ class App(ctk.CTk):
             for r in list(self.rows.values()):
                 r.destroy()
             self.rows.clear()
-            self.paused.clear()
             while not self.jobq.empty():
                 self.jobq.get_nowait()
             self._list_in_use = not self._set_queue_aside()
@@ -1995,6 +2003,7 @@ class App(ctk.CTk):
             self._refresh_tabs()
         if self._list_in_use:
             self._show_saved(why_not_saved(ListInUse()))
+            self._queue_save = self.after(SAVE_AGAIN * 1000, self._save_queue)  # tries to read it first
         for _ in range(PARALLEL):  # two downloads at once; the rest wait their turn
             threading.Thread(target=self._worker, daemon=True).start()
         self.after(100, self._poll)
@@ -3103,37 +3112,58 @@ class App(ctk.CTk):
                     "lost: downloads you just added are gone, and finished ones may start again next time.")
             if self._stopped:
                 body += " If you keep the app open, your downloads go on."
-            for row, _how in self._stopped:
-                row.update_state(status=row.status)
+            for row, _was in self._stopped:
+                self._show_row(row, status=row.status)
             self._quit_dialog = ConfirmDialog(
                 self, "Your list isn't saved", body, "Keep it open",
                 "Quit anyway" if then is None else "Update anyway",
                 on_confirm=lambda: self._end(then), on_keep=self._carry_on)
-        except Exception:  # noqa: BLE001 - the window can always be closed
+        except Exception:  # noqa: BLE001 - never closes with an unsaved list nobody was asked about ...
             LOG.error("asking about the unsaved list failed:\n%s", traceback.format_exc())
-            if then is None:
+            if self._cant_ask and then is None:  # ... but a second Quit does: the window can always be closed
                 self._end()
-            else:  # an update nobody agreed to without a saved list
+            else:
+                self._cant_ask = True
                 self._carry_on()
 
     def _carry_on(self):
-        """The app stays open after all: what was stopped for Quit goes on."""
+        """The app stays open after all: what was stopped for Quit goes on. How each download ended is told by its own
+        last report, not guessed: one that is still stopping is shown as running until that report comes."""
         stopped, self._stopped = self._stopped, []
         self._closing = False
         self._reopened.set()
-        for row, how in stopped:
-            jid = row.job.id
-            if self.rows.get(jid) is not row or row.status not in ("queued", "paused"):
-                continue
-            if jid in self.active:  # it never stopped
-                self.paused.pop(jid, None)
-                self.active[jid].cleaned = False
-                self._did_not_stop(row, "downloading")
-            elif how == "paused":
-                self._retry_row(row, resume=True)
-            else:
-                self.jobq.put(row.job)
+        stopping = []
+        for row, was in stopped:
+            if row.job.id in self.active:
+                stopping.append(row)
+                if row.job.cancel.is_set():
+                    self._did_not_stop(row, was)
+                else:
+                    self._go_on.add(row.job.id)
+                    self._show_row(row, status=was)
+        try:
+            self._poll_once()  # the last reports of the others
+        except Exception:  # noqa: BLE001
+            LOG.error("last events failed:\n%s", traceback.format_exc())
+        for row, _was in stopped:
+            if row not in stopping:
+                self._start_again(row)
         self._refresh_tabs()
+
+    def _start_again(self, row: Row):
+        """After its last report: a download that only Quit had stopped."""
+        self._go_on.discard(row.job.id)
+        if self.rows.get(row.job.id) is row and not row.job.cancel.is_set() \
+                and row.status in ("paused", "queued", "cancelled"):
+            self._retry_row(row, resume=True)
+
+    @staticmethod
+    def _show_row(row: Row, **fields):
+        """A new state counts even if the row can't be drawn."""
+        try:
+            row.update_state(**fields)
+        except Exception:  # noqa: BLE001
+            LOG.error("a row can't be drawn:\n%s", traceback.format_exc())
 
     def _end(self, then=None):
         if then is not None:
@@ -3170,60 +3200,53 @@ class App(ctk.CTk):
             self._poll_once()  # what the downloads reported in the last moment, "done" above all
         except Exception:  # noqa: BLE001
             LOG.error("last events failed:\n%s", traceback.format_exc())
-        plan, waits = [], list(self._stopping)
+        self._go_on.clear()
+        self._stopped, plan, waits = [], [], list(self._stopping)
         for jid, proc in list(self.active.items()):
             row = self.rows.get(jid)
             if row is None or row.job.cancel.is_set():
-                how = "cancelled"  # a moment ago: it stays cancelled
+                after, pause = "cancelled", False  # a moment ago: it stays cancelled
             elif row.status == "processing" or not row.can_pause:
-                how = "again"
+                after, pause = "queued", False  # starts again
             else:
-                how = "paused"
-                proc.cleaned = True  # the worker thread must not remove its files while we quit
-            plan.append((jid, proc, row, how))
-            waits.append(threading.Thread(target=proc.stop, kwargs={"pause": how == "paused"}, daemon=True))
+                after, pause = "queued" if row.status in ("fetching", "queued") else "paused", True
+            if row is not None:
+                plan.append((row, proc, after))
+                self._stopped.append((row, "fetching" if row.status == "queued" else row.status))
+            waits.append(threading.Thread(target=proc.stop, kwargs={"pause": pause}, daemon=True))
             waits[-1].start()
         for t in waits:
             t.join(max(0, end - time.monotonic()))
         while self.active and time.monotonic() < end:  # their threads hear how it ended, and remove the files
             time.sleep(0.02)
-        for jid, proc, row, how in plan:
-            if jid in self.active:
-                LOG.warning("quit: job #%d didn't stop within %d s; its files are kept", jid, QUIT_WAIT)
-            if getattr(proc, "finished", None):  # completed in its last moment: not again next time
-                LOG.info("quit just after job #%d was finished", jid)  # its row hears of it below
-            elif how == "cancelled":
-                LOG.info("quit just after job #%d was cancelled", jid)
-            elif how == "again":
-                if jid not in self.active:
-                    proc.cleanup()
-                    row.job.files = []
-                row.status = "queued"
-                LOG.info("quit while job #%d was finishing: stopped, queued again", jid)
-            else:
-                self.paused[jid] = proc
-                row.status = "queued" if row.status in ("fetching", "queued") else "paused"
-                LOG.info("quit during job #%d: paused, unfinished files kept", jid)
         others = []
-        while True:  # what was completed in the last moment is finished, not made again next time
+        while True:  # the last reports count, also of a download that had just stopped by itself
             try:
                 ev = self.events.get_nowait()
             except queue.Empty:
                 break
             if ev[0] != "job":
                 others.append(ev)
-                continue
-            row = self.rows.get(ev[1])
-            if row is not None and ev[2].get("status") in ("done", "error"):
-                self.paused.pop(ev[1], None)
-                row.update_state(**{k: v for k, v in ev[2].items()
-                                    if k in ("status", "progress", "detail", "filepath", "size", "note")})
+            elif ev[1] in self.rows and (ev[2].get("status") in ("done", "error") or (
+                    ev[2].get("status") in ("paused", "cancelled") and self.rows[ev[1]].status in BUSY)):
+                self._last_report(self.rows[ev[1]], ev[2])
         for ev in others:  # in case the app stays open
             self.events.put(ev)
+        for row, proc, after in plan:
+            if row.job.id in self.active:
+                LOG.warning("quit: job #%d didn't stop within %d s; its files are kept", row.job.id, QUIT_WAIT)
+            if getattr(proc, "finished", None):  # completed in its last moment: not again next time
+                self._last_report(row, proc.finished)
+            elif row.status not in ("done", "error"):
+                row.status = after
+            LOG.info("quit during job #%d: %s", row.job.id, row.status)
         for row in self.rows.values():
-            if row.job.cancel.is_set() and row.status in BUSY:
+            if row.job.cancel.is_set() and row.status in (*BUSY, "cancelled"):
                 row.status, row.detail_text = "cancelled", "Cancelled"
-        self._stopped = [(row, how) for _jid, _proc, row, how in plan if row is not None]
+
+    def _last_report(self, row: Row, said: dict):
+        self._show_row(row, **{k: v for k, v in said.items()
+                               if k in ("status", "progress", "detail", "filepath", "size", "note")})
 
     # ------------------------------------------------------------ events --- #
     def _mode_changed(self):
@@ -3714,10 +3737,11 @@ class App(ctk.CTk):
         return (self._url_text(), self.title_var.get(), str(self._collect_options(use_versions=True)), self.part_on, str(self.parts),
                 self.time_vars["in"].get(), self.time_vars["out"].get())
 
-    def _same_in_list(self, url, opts):
+    def _same_in_list(self, url, opts, among=None):
         """The status of a row that makes the same file(s), if it is waiting, running or paused, also when it was
         added through another link to the same video. (Files of 1.9.0 and older have no code of their own: two such
-        downloads at once would even write into each other's unfinished files.)"""
+        downloads at once would even write into each other's unfinished files.) `among`: only these rows, finished
+        ones too, and what isn't sure counts as the same."""
         def sig(o):
             # Sound in any format or bitrate is made from the same downloaded file.
             what = () if o.mode == "audio" else (o.format_id or o.quality, o.codec if not o.format_id else "")
@@ -3732,11 +3756,13 @@ class App(ctk.CTk):
                 return False
             # One was added before the video's versions were known ("1080p"): it becomes the best one up to there.
             exact, wish = (o, opts) if o.format_id else (opts, o)
-            return exact.format_id == self._will_pick(video, wish) \
+            will = self._will_pick(video, wish)
+            return (exact.format_id == will or (will is None and among is not None)) \
                 and sig(dataclasses.replace(wish, format_id=exact.format_id)) == sig(exact)
         video = engine.same_video(url)
-        for r in self.rows.values():
-            if engine.same_video(r.job.url) == video and alike(r.job.opts) and (r.status in BUSY or r.status == "paused"):
+        for r in self.rows.values() if among is None else among:
+            if engine.same_video(r.job.url) == video and alike(r.job.opts) \
+                    and (r.status in BUSY or r.status == "paused" or (among is not None and r.status == "done")):
                 return {"queued": "waiting", "paused": "paused"}.get(r.status, "downloading")
         return None
 
@@ -3775,6 +3801,7 @@ class App(ctk.CTk):
 
     def _cancel_row(self, row: Row):
         row.job.cancel.set()
+        self._go_on.discard(row.job.id)
         proc = self.active.get(row.job.id)
         if proc is not None and row.status != "paused":
             # Running, even if the row hasn't heard of it yet. "Stopping…" until it is sure that it has stopped.
@@ -3790,7 +3817,7 @@ class App(ctk.CTk):
         """It goes on, so it counts as running again and can be cancelled once more."""
         row.job.cancel.clear()
         row.problem = "It couldn't be stopped. Please try again."
-        row.update_state(status=status or row.status)
+        self._show_row(row, status=status or row.status)
 
     def _stop_in_background(self, work, jid=None) -> threading.Thread:
         def run():
@@ -3804,12 +3831,14 @@ class App(ctk.CTk):
 
     def _remove_files(self, row: Row):
         """Remove the unfinished files of a row that isn't running, in the background."""
-        proc = self.paused.pop(row.job.id, None)
-        if proc is None and row.job.files:
-            proc = engine.JobProcess(row.job)
-        row.job.files = []
-        if proc is not None:
-            row.cleaning = self._stop_in_background(proc.cleanup)
+        job = row.job
+        if not job.files:
+            return
+
+        def work():  # the names are only forgotten when the files are gone: else it is tried again at the next start
+            engine.JobProcess(job).cleanup()
+            job.files = still_there(job.files)
+        row.cleaning = self._stop_in_background(work)
 
     def _pause_row(self, row: Row):
         """Stop the download but keep its unfinished files; Resume runs the same job again and yt-dlp
@@ -3817,23 +3846,23 @@ class App(ctk.CTk):
         proc = self.active.get(row.job.id)
         if proc is not None and row.status == "downloading" and row.can_pause:
             row.problem = ""
+            self._go_on.discard(row.job.id)
             row.update_state(detail="Pausing…")
             self._stop_in_background(lambda: proc.stop(pause=True), row.job.id)
 
     def _retry_row(self, row: Row, resume: bool = False):
         old = row.job
         if resume:  # same row, same place: continue the paused download
-            proc = self.paused.pop(old.id, None)
             opts = dataclasses.replace(old.opts, resumed=True)
             job = Job(self.next_id, old.url, opts, title=old.title, cancel=threading.Event(),
-                      files=list(proc.files if proc is not None else old.files))  # so Cancel can still remove them
+                      files=list(old.files))  # so Cancel can still remove them
             self.next_id += 1
             self.rows.pop(old.id, None)
-            row.job = job
+            row.job, row.note = job, ""
             self.rows[job.id] = row
-            row.update_state(status="queued", detail="Waiting in queue…")
-            self._refresh_tabs()
+            self._show_row(row, status="queued", detail="Waiting in queue…")
             self.jobq.put(job)
+            self._refresh_tabs()
             return
         if row.raw is not None:  # nobody knows what was to be downloaded: its link goes to the left panel
             self._set_url_text(old.url)
@@ -3936,13 +3965,12 @@ class App(ctk.CTk):
                 status = "queued"  # only while quitting can a running one get here; _stop_everything sets the rest
             # Unfinished files: of a paused run, one going on now, one that waits to be resumed, one that failed, or
             # one that was cancelled but couldn't be stopped (they are removed at the next start).
-            proc = self.paused.get(r.job.id) or self.active.get(r.job.id)
+            proc = self.active.get(r.job.id)
             files = (proc.files if proc else r.job.files) if status != "done" else []
             entry = {"key": r.key, "url": r.job.url, "title": r.job.title, "opts": dataclasses.asdict(r.job.opts),
                      "status": status, "progress": round(r.progress, 4), "size": r.size, "detail": r.detail_text,
                      "note": r.note, "filepath": r.filepath, "duration": r.duration,
-                     "files": list(files),
-                     "stage": proc.stage if (status == "paused" and proc) else None}
+                     "files": list(files)}
             if r.thumb_img is not None:
                 name = r.key + ".jpg"
                 path = os.path.join(THUMB_DIR, name)
@@ -4029,7 +4057,8 @@ class App(ctk.CTk):
             if not self._set_queue_aside():
                 return False
             entries = []
-        bad, keys, codes, adopted = [], set(), set(), False
+        bad, keys, codes, added = [], set(), set(), list(self.rows.values())
+        named = [f for e in entries if isinstance(e, dict) and isinstance(e.get("files"), list) for f in e["files"]]
         for e in within_limit(entries, lambda e: isinstance(e, dict) and e.get("status") in OVER)[0]:
             row = None
             try:
@@ -4044,12 +4073,12 @@ class App(ctk.CTk):
                 opts, status = v["opts"], v["status"]
                 job = Job(self.next_id, v["url"], opts, title=v["title"], cancel=threading.Event(), files=v["files"])
                 if v["raw"] is None and status != "done" and (status != "cancelled" or job.files):
-                    if opts.tag in codes:  # a copied entry: the files with that code are the first one's
-                        opts.tag, opts.resumed, job.files = engine.new_tag(), False, []
+                    if not opts.tag or opts.tag in codes:  # from 1.9.0 or older, or a copied entry
+                        others = list(named)
+                        for f in job.files:
+                            others.remove(f)  # (once: another row can name it too)
+                        engine.start_afresh(job, others)
                         v["progress"] = 0.0
-                    elif not opts.tag:  # from 1.9.0 or older
-                        engine.adopt_old_files(job)
-                        adopted = True
                     codes.add(opts.tag)
                 row = self._enqueue(job, thumb=img, duration=v["duration"], size=v["size"], start=False,
                                     key=None if v["key"] in keys else v["key"], refresh=False)
@@ -4057,17 +4086,14 @@ class App(ctk.CTk):
                 row.raw = v["raw"]
                 if late:  # older than everything added since
                     row.order += 10 ** 9
+                if status == "queued" and late and self._same_in_list(job.url, opts, among=added):
+                    status, v["note"] = "paused", "You added this download again in the meantime. Press Resume to get it twice."
                 if status == "queued":
                     self.jobq.put(job)
                     continue
                 row.update_state(status=status, detail=v["detail"], note=v["note"], filepath=v["filepath"],
                                  progress=v["progress"])
-                if status == "paused":
-                    proc = engine.JobProcess(job)
-                    proc.stage = v["stage"]
-                    proc.paused = True
-                    self.paused[job.id] = proc
-                elif status == "cancelled" and job.files:  # it couldn't be stopped before the app closed
+                if status == "cancelled":  # its files, if it couldn't be stopped or cleaned up before the app closed
                     self._remove_files(row)
             except Exception:  # noqa: BLE001 - one bad entry never loses the rest, and isn't lost itself
                 LOG.warning("a saved download could not be restored; kept in queue.json.bad:\n%s",
@@ -4081,8 +4107,6 @@ class App(ctk.CTk):
         if entries:
             LOG.info("restored %d download(s) from the last time", len(self.rows))
         self._refresh_tabs()
-        if adopted and not late:  # their files have other names now: the list has to know, whatever happens next
-            self._save_queue()
         return True
 
     def _row_picture(self, jid, url):
@@ -4123,7 +4147,7 @@ class App(ctk.CTk):
                 if k.get("status") in ("done", "error", "cancelled", "paused"):
                     LOG.info("job #%d %s: %s", _id, k["status"], k.get("detail"))
                     # What Try again and Resume go on with, or Remove and Cancel remove
-                    _job.files = list(_proc.files) if k["status"] in ("error", "paused") else []
+                    _job.files = {"done": [], "cancelled": still_there(_proc.files)}.get(k["status"], list(_proc.files))
                 self.events.put(("job", _id, k))
 
             try:
@@ -4133,8 +4157,6 @@ class App(ctk.CTk):
                 emit(status="error", detail=f"The download couldn't start ({e}).")
             finally:
                 self.active.pop(job.id, None)
-                if proc.paused and not proc.cleaned:
-                    self.paused[job.id] = proc  # its unfinished files, for Cancel or Quit to remove
                 if proc.cleaned:
                     LOG.info("job #%d: removed unfinished files", job.id)
 
@@ -4181,6 +4203,8 @@ class App(ctk.CTk):
                             self._row_picture(jid, thumb)
                         if row.status != before:
                             self._refresh_tabs()
+                        if jid in self._go_on and row.status not in ACTIVE:
+                            self._start_again(row)
                 elif kind == "stuck":  # Windows couldn't end a download
                     row = self.rows.get(ev[1])
                     if row is not None and row.status in ACTIVE:
