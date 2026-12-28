@@ -10,14 +10,19 @@
 ;             app to close, installs, then opens the new version. The progress page still shows.
 ;   /S        silent (tests). /D=<folder> must come last.
 ; Exit codes: 0 installed, 1 cancelled, 2 the app was still open or Windows stopped the unpacking,
-;             3 not installed (the old version, if there was one, is back in place).
+;             3 not installed (the old version, if there was one, is back in place), 4 installed, but a shortcut
+;             or the Installed apps entry is missing (the next start finishes that), 5 the app didn't open.
+; Uninstaller (seen only with _?=<folder>): 0 removed, 2 something was in use; the entry stays for another try.
 ;
 ; An install either finishes or leaves the old copy working:
 ;   1. the new version is unpacked into NEWDIR inside the install folder (same drive) and counted;
 ;   2. the old files move to OLDDIR and the new ones take their place, by renaming only. The exe leaves first
 ;      and arrives last, so an exe in its place always has all its own files next to it;
 ;   3. if a step fails, everything moves back. If the installer is killed in the middle, the next start of any
-;      installer finds the exe in OLDDIR but not in its place, and moves everything back first.
+;      installer finds the exe in OLDDIR but not in its place, and moves everything back first;
+;   4. shortcuts and the Installed apps entry come last. OLDDIR\pending, written just before the exe arrives,
+;      makes the next start finish them if this one is killed before that.
+; Both folders carry a file MINE; without it they aren't ours and are never emptied.
 ;
 ; Test builds: /DTESTNAME=<name> gives the installer its own name, Installed apps entry, shortcuts and install
 ; folder, so it can't touch a real copy, plus the switches /PAUSEAT= and /NEEDMB= below. /DSRC=<folder> packs
@@ -30,11 +35,12 @@ SetCompressor /SOLID lzma
 !include MUI2.nsh
 !include FileFunc.nsh
 !include LogicLib.nsh
+!include TextFunc.nsh
 
 !ifndef VERSION | ROOT | ART | OUT
   !error "build_exe.bat passes /DVERSION, /DROOT, /DART and /DOUT"
 !endif
-!include "${ART}\payload.nsh"  ; PAYLOAD_FILES and PAYLOAD_BYTES, counted by prepare.py
+!include "${ART}\payload.nsh"  ; EXE_BYTES, DENO_BYTES, LIB_FILES, LIB_BYTES, counted by prepare.py
 
 !ifdef TESTNAME
   !if "${TESTNAME}" == "YT Downloader"
@@ -55,9 +61,9 @@ SetCompressor /SOLID lzma
 !ifndef SRC
   !define SRC "${ROOT}\dist\YT Downloader"
 !endif
-; Nothing else may use these two names: the installer deletes them with everything in them.
 !define NEWDIR "$INSTDIR\_ytdl_new"
 !define OLDDIR "$INSTDIR\_ytdl_old"
+!define MINE "made by the installer"
 !define AUTHOR "Ali Chehade Farhat"
 !define URL "https://github.com/alistotleLB/YT-Downloader"
 
@@ -106,6 +112,10 @@ Var UNINST_IN
 Var EXE_IN
 Var STUCK       ; the file or folder Windows wouldn't move ("" = none)
 Var WHY         ; why it failed, a sentence for the user
+Var TELL        ; 1 = the last page has something to say, also while updating
+Var REGVERSION  ; what Register writes
+Var DESKTOPTOO  ; 1 = with a desktop shortcut
+Var DoneHeader
 Var LastTitle   ; words of the last page
 Var LastText
 Var StopTitle   ; the page's heading when Windows stops the unpacking
@@ -124,7 +134,7 @@ Var StillWorks  ; and what it says about the old version
 
 !define MUI_PAGE_HEADER_TEXT "Installing ${APP}"
 !define MUI_PAGE_HEADER_SUBTEXT "This takes about a minute."
-!define MUI_INSTFILESPAGE_FINISHHEADER_TEXT "${APP} is installed"
+!define MUI_INSTFILESPAGE_FINISHHEADER_TEXT "$DoneHeader"
 !define MUI_INSTFILESPAGE_FINISHHEADER_SUBTEXT " "
 !define MUI_INSTFILESPAGE_ABORTHEADER_TEXT "$StopTitle"
 !define MUI_INSTFILESPAGE_ABORTHEADER_SUBTEXT "$StillWorks"
@@ -147,8 +157,13 @@ Var StillWorks  ; and what it says about the old version
 !insertmacro MUI_UNPAGE_CONFIRM
 !define MUI_PAGE_HEADER_TEXT "Removing ${APP}"
 !define MUI_PAGE_HEADER_SUBTEXT " "
-!define MUI_UNINSTFILESPAGE_FINISHHEADER_TEXT "${APP} is removed"
-!define MUI_UNINSTFILESPAGE_FINISHHEADER_SUBTEXT "Thanks for using it."
+!define MUI_INSTFILESPAGE_FINISHHEADER_TEXT "${APP} is removed"
+!define MUI_INSTFILESPAGE_FINISHHEADER_SUBTEXT "Thanks for using it."
+; (Both pages read the same names, and the installer's page leaves these two set.)
+!undef MUI_INSTFILESPAGE_ABORTHEADER_TEXT
+!undef MUI_INSTFILESPAGE_ABORTHEADER_SUBTEXT
+!define MUI_INSTFILESPAGE_ABORTHEADER_TEXT "${APP} isn't removed completely"
+!define MUI_INSTFILESPAGE_ABORTHEADER_SUBTEXT "Some files are in use. Restart the PC, then remove it again from Installed apps."
 !insertmacro MUI_UNPAGE_INSTFILES
 
 !insertmacro MUI_LANGUAGE "English"
@@ -157,13 +172,16 @@ LangString ^ErrorWriting ${LANG_ENGLISH} "A file couldn't be written. Is the dis
 LangString ^ErrorDecompressing ${LANG_ENGLISH} "The new version couldn't be unpacked. The disk may be full, or the installer didn't download completely."
 
 ; ------------------------------------------------------------- functions --- ;
-; Test builds only: /PAUSEAT=<n> stops at that point, so the test can kill the installer right there.
+; Test builds only: /PAUSEAT=<n> stops at that point, so the test can kill the installer right there, or
+; let it go on by deleting <setup>.paused.
 !macro PAUSEPOINT N
   !ifdef TESTNAME
     ${If} $PAUSEAT == "${N}"
       FileOpen $R9 "$EXEPATH.paused" w
       FileClose $R9
-      Sleep 120000
+      ${Do}
+        Sleep 100
+      ${LoopWhile} ${FileExists} "$EXEPATH.paused"
     ${EndIf}
   !endif
 !macroend
@@ -195,6 +213,7 @@ FunctionEnd
 
 Function .onInit
   Call OneAtATime
+  StrCpy $DoneHeader "${APP} is installed"
   StrCpy $LastTitle "${APP} is ready"
   StrCpy $LastText "You'll find it in the Start menu and on your desktop.$\r$\n$\r$\nIt tells you when a new version is out and installs it for you.$\r$\n$\r$\nTo remove it, open Settings, then Apps, then Installed apps."
   ${GetParameters} $0
@@ -202,14 +221,17 @@ Function .onInit
     ${GetOptions} $0 "/PAUSEAT=" $PAUSEAT
     ${GetOptions} $0 "/NEEDMB=" $NEEDMB
   !endif
+  StrCpy $DESKTOPTOO 1
   ClearErrors
   ${GetOptions} $0 "/UPDATE" $1
   ${IfNot} ${Errors}
     StrCpy $UPDATING 1
+    StrCpy $DESKTOPTOO 0  ; an update keeps the desktop as the user left it
     SetAutoClose true
   ${EndIf}
   StrCpy $R8 5
   Call PutBackInterrupted  ; here already, so that the old version is back even if the user now cancels
+  Call FinishPending
 FunctionEnd
 
 Function SkipWhenUpdating
@@ -220,7 +242,7 @@ FunctionEnd
 
 Function SkipWhenUpdated
   ${If} $UPDATING == 1
-  ${AndIf} $FAILED != 1
+  ${AndIf} $TELL != 1
     Abort
   ${EndIf}
 FunctionEnd
@@ -235,7 +257,7 @@ FunctionEnd
 Function FinishShow
   System::Call 'uxtheme::SetWindowTheme(p $mui.FinishPage.Run, w " ", w " ")'
   SetCtlColors $mui.FinishPage.Run E8EBF4 0E1016
-  ${If} $FAILED == 1  ; nothing new to open; .onInstSuccess opens the old version after an update
+  ${If} $TELL == 1  ; .onInstSuccess opens the app after an update; otherwise a failed install has nothing to open
     SendMessage $mui.FinishPage.Run ${BM_SETCHECK} ${BST_UNCHECKED} 0
     ShowWindow $mui.FinishPage.Run ${SW_HIDE}
     ; The words get the checkbox's room too: twice the height.
@@ -255,7 +277,11 @@ FunctionEnd
 
 Function OpenApp
   SetOutPath "$INSTDIR"
+  ClearErrors
   Exec '"$INSTDIR\${EXE}"'
+  ${If} ${Errors}
+    SetErrorLevel 5
+  ${EndIf}
 FunctionEnd
 
 ; Also comes here after GiveUp: for Windows' own part of the installer that is a normal end.
@@ -276,6 +302,30 @@ Function .onInstFailed
     Call OpenApp
   ${EndIf}
 FunctionEnd
+
+; Empties one of the two folders, if it is ours. MINE goes last, so what is in use now is still ours next time.
+!macro CLEAR DIR
+  ${If} ${FileExists} "${DIR}\${MINE}"
+    Delete "${DIR}\pending"
+    Delete "${DIR}\${EXE}"  ; first: without it the rest never counts as a half swap
+    Delete "${DIR}\deno.exe"
+    Delete "${DIR}\${UNINST}"
+    RMDir /r "${DIR}\_internal"
+    ${IfNot} ${FileExists} "${DIR}\${EXE}"
+    ${AndIfNot} ${FileExists} "${DIR}\deno.exe"
+    ${AndIfNot} ${FileExists} "${DIR}\${UNINST}"
+    ${AndIfNot} ${FileExists} "${DIR}\_internal\*.*"
+      Delete "${DIR}\${MINE}"
+    ${EndIf}
+  ${EndIf}
+  RMDir "${DIR}"  ; only if it is empty
+!macroend
+
+!macro MAKE_MINE DIR
+  CreateDirectory "${DIR}"
+  FileOpen $R9 "${DIR}\${MINE}" w
+  FileClose $R9
+!macroend
 
 ; Wait (up to 30 s) until the app has closed: a running exe can't be replaced. The app's "Restart to
 ; update" starts the installer and then quits, so the wait is normally a second or two.
@@ -299,7 +349,7 @@ Function ${UN}WaitForApp
   ${EndIf}
   MessageBox MB_RETRYCANCEL|MB_ICONINFORMATION "${APP} is still open.$\r$\n$\r$\nClose it, then click Retry." /SD IDCANCEL IDRETRY again
   SetOutPath "$TEMP"
-  RMDir /r "${NEWDIR}"
+  !insertmacro CLEAR "${NEWDIR}"
   SetErrorLevel 2
   Quit
   again:
@@ -335,17 +385,36 @@ FunctionEnd
   ${EndIf}
 !macroend
 
+; Is the new version whole? The exe is still in NEWDIR; _internal and deno.exe are in $R4. $R3 = 1 when it is.
+Function CountParts
+  StrCpy $R3 0
+  ${GetSize} "${NEWDIR}" "/M=${EXE} /S=0B /G=0" $0 $1 $2
+  ${If} $0 != ${EXE_BYTES}
+    Return
+  ${EndIf}
+  ${GetSize} "$R4" "/M=deno.exe /S=0B /G=0" $0 $1 $2
+  ${If} $0 != ${DENO_BYTES}
+    Return
+  ${EndIf}
+  ${GetSize} "$R4\_internal" "/S=0B" $0 $1 $2
+  ${If} $0 == ${LIB_BYTES}
+  ${AndIf} $1 == ${LIB_FILES}
+    StrCpy $R3 1
+  ${EndIf}
+FunctionEnd
+
 ; Puts the new version in the old one's place. $STUCK is "" when it worked. PutBack undoes a half one.
+; Counts before the first rename and again before the last: a virus scanner may take a file away at any time.
 Function SwapIn
-  ${IfNot} ${FileExists} "${NEWDIR}\${EXE}"
-  ${OrIfNot} ${FileExists} "${NEWDIR}\_internal\*.*"
-  ${OrIfNot} ${FileExists} "${NEWDIR}\deno.exe"
+  StrCpy $STUCK "gone"
+  StrCpy $R4 "${NEWDIR}"
+  Call CountParts
+  ${If} $R3 != 1
   ${OrIfNot} ${FileExists} "${NEWDIR}\${UNINST}"
-    StrCpy $STUCK "gone"  ; a virus scanner took something away again: the old version stays
     Return
   ${EndIf}
   StrCpy $STUCK ""
-  CreateDirectory "${OLDDIR}"
+  !insertmacro MAKE_MINE "${OLDDIR}"
   !insertmacro PAUSEPOINT 1
   !insertmacro TAKE_OUT "${EXE}"
   !insertmacro PAUSEPOINT 2
@@ -359,6 +428,22 @@ Function SwapIn
   !insertmacro BRING_IN "deno.exe" $DENO_IN
   !insertmacro BRING_IN "${UNINST}" $UNINST_IN
   !insertmacro PAUSEPOINT 6
+  ${If} $STUCK == ""
+    StrCpy $R4 "$INSTDIR"
+    Call CountParts
+    ${If} $R3 != 1
+    ${OrIfNot} ${FileExists} "$INSTDIR\${UNINST}"
+      StrCpy $STUCK "gone"
+      Return
+    ${EndIf}
+    ClearErrors
+    FileOpen $R9 "${OLDDIR}\pending" w
+    FileWrite $R9 "${VERSION}$\n$DESKTOPTOO$\n"
+    FileClose $R9
+    ${If} ${Errors}
+      StrCpy $STUCK "${OLDDIR}\pending"
+    ${EndIf}
+  ${EndIf}
   !insertmacro BRING_IN "${EXE}" $EXE_IN
   !insertmacro PAUSEPOINT 7
 FunctionEnd
@@ -386,7 +471,7 @@ FunctionEnd
 Function PutBack
   ${Do}
     StrCpy $STUCK ""
-    CreateDirectory "${NEWDIR}"
+    !insertmacro MAKE_MINE "${NEWDIR}"
     !insertmacro RETURN_ONE "${UNINST}" $UNINST_IN
     !insertmacro RETURN_ONE "deno.exe" $DENO_IN
     !insertmacro RETURN_ONE "_internal" $LIB_IN
@@ -407,14 +492,73 @@ FunctionEnd
 Function PutBackInterrupted
   StrCpy $STUCK ""
   ${If} ${FileExists} "${OLDDIR}\${EXE}"
+  ${AndIf} ${FileExists} "${OLDDIR}\${MINE}"
   ${AndIfNot} ${FileExists} "$INSTDIR\${EXE}"
     Call PutBack
   ${EndIf}
 FunctionEnd
 
+; Shortcuts and the Installed apps entry, for $REGVERSION. $R3 = 1 when all of it worked.
+Function Register
+  StrCpy $R3 1
+  SetOutPath "$INSTDIR"
+  ${If} $DESKTOPTOO == 1
+    ClearErrors
+    CreateShortcut "$DESKTOP\${APP}.lnk" "$INSTDIR\${EXE}" "" "$INSTDIR\${EXE}" 0
+    ${If} ${Errors}  ; Windows can protect the desktop against new files; the Start menu is enough
+      StrCpy $LastText "You'll find it in the Start menu.$\r$\n$\r$\nIt tells you when a new version is out and installs it for you.$\r$\n$\r$\nTo remove it, open Settings, then Apps, then Installed apps."
+    ${EndIf}
+  ${EndIf}
+  ${GetSize} "$INSTDIR" "/S=0K /G=0" $0 $1 $2
+  ${GetSize} "$INSTDIR\_internal" "/S=0K" $3 $1 $2
+  IntOp $0 $0 + $3
+  ClearErrors
+  CreateShortcut "$SMPROGRAMS\${APP}.lnk" "$INSTDIR\${EXE}" "" "$INSTDIR\${EXE}" 0
+  WriteRegStr HKCU "${REGKEY}" "DisplayName" "${APP}"
+  WriteRegStr HKCU "${REGKEY}" "DisplayVersion" "$REGVERSION"
+  WriteRegStr HKCU "${REGKEY}" "Publisher" "${AUTHOR}"
+  WriteRegStr HKCU "${REGKEY}" "DisplayIcon" "$INSTDIR\${EXE}"
+  WriteRegStr HKCU "${REGKEY}" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKCU "${REGKEY}" "UninstallString" '"$INSTDIR\${UNINST}"'
+  WriteRegStr HKCU "${REGKEY}" "QuietUninstallString" '"$INSTDIR\${UNINST}" /S'
+  WriteRegStr HKCU "${REGKEY}" "URLInfoAbout" "${URL}"
+  WriteRegDWORD HKCU "${REGKEY}" "NoModify" 1
+  WriteRegDWORD HKCU "${REGKEY}" "NoRepair" 1
+  WriteRegDWORD HKCU "${REGKEY}" "EstimatedSize" $0
+  ${If} ${Errors}
+    StrCpy $R3 0
+  ${EndIf}
+FunctionEnd
+
+; An earlier run was killed after its new version was in place but before Register was done: do that now, with the
+; version it installed. (Without the exe in its place PutBackInterrupted has the say; with one still in NEWDIR
+; the swap was undone.)
+Function FinishPending
+  ${If} ${FileExists} "${OLDDIR}\pending"
+  ${AndIf} ${FileExists} "${OLDDIR}\${MINE}"
+  ${AndIf} ${FileExists} "$INSTDIR\${EXE}"
+  ${AndIfNot} ${FileExists} "${NEWDIR}\${EXE}"
+    Push $DESKTOPTOO
+    FileOpen $R9 "${OLDDIR}\pending" r
+    FileRead $R9 $REGVERSION
+    FileRead $R9 $DESKTOPTOO
+    FileClose $R9
+    ${TrimNewLines} $REGVERSION $REGVERSION
+    ${TrimNewLines} $DESKTOPTOO $DESKTOPTOO
+    ${If} $REGVERSION != ""
+      Call Register
+      ${If} $R3 == 1
+        Delete "${OLDDIR}\pending"
+      ${EndIf}
+    ${EndIf}
+    Pop $DESKTOPTOO
+  ${EndIf}
+FunctionEnd
+
 ; The two folders of the swap. Waits a little for a virus scanner that still looks at them; what can't be
-; deleted now goes next time. The old exe goes first: without it the rest never counts as a half swap.
+; deleted now goes next time. $R3 = 1 when both are gone.
 Function RemoveLeftovers
+  StrCpy $R3 0
   ${If} ${FileExists} "${OLDDIR}\${EXE}"
   ${AndIfNot} ${FileExists} "$INSTDIR\${EXE}"
     Return  ; never: that is the user's only copy
@@ -422,23 +566,39 @@ Function RemoveLeftovers
   SetOutPath "$TEMP"  ; a folder that is the current one can't be deleted
   StrCpy $R8 10
   ${Do}
+    !insertmacro CLEAR "${OLDDIR}"
+    !insertmacro CLEAR "${NEWDIR}"
     ${IfNot} ${FileExists} "${NEWDIR}\*.*"
     ${AndIfNot} ${FileExists} "${OLDDIR}\*.*"
+      StrCpy $R3 1
       ${ExitDo}
     ${EndIf}
-    Delete "${OLDDIR}\${EXE}"
-    RMDir /r "${OLDDIR}"
-    RMDir /r "${NEWDIR}"
     IntOp $R8 $R8 - 1
     ${If} $R8 < 1
       ${ExitDo}
     ${EndIf}
-    ${If} ${FileExists} "${NEWDIR}\*.*"
-    ${OrIf} ${FileExists} "${OLDDIR}\*.*"
-      Sleep 500
-    ${EndIf}
+    Sleep 500
   ${Loop}
   RMDir "$INSTDIR"  ; only if it is empty: a first install that didn't work
+FunctionEnd
+
+; Files that would be replaced or deleted but may be someone else's: only possible with /D=<some other folder>.
+; $WHY is "" when the folder is the app's: its exe or uninstaller is in it, or a stopped first install, or it is
+; the usual folder or the one in the Installed apps entry.
+Function CheckFolder
+  StrCpy $WHY ""
+  ReadRegStr $0 HKCU "${REGKEY}" "InstallLocation"
+  ${If} ${FileExists} "$INSTDIR\${EXE}"
+  ${OrIf} ${FileExists} "$INSTDIR\${UNINST}"
+  ${OrIf} ${FileExists} "${NEWDIR}\${MINE}"
+  ${OrIf} "$INSTDIR" == "$LOCALAPPDATA\Programs\${APP}"
+  ${OrIf} "$INSTDIR" == "$0"
+    Return
+  ${EndIf}
+  ${If} ${FileExists} "$INSTDIR\_internal"
+  ${OrIf} ${FileExists} "$INSTDIR\deno.exe"
+    StrCpy $WHY "The folder $INSTDIR already has other files with the same names. Move them away first."
+  ${EndIf}
 FunctionEnd
 
 Function LookAtOld
@@ -456,12 +616,14 @@ FunctionEnd
 ; The new version can't go in ($WHY): the old one back in its place, and the last page says so.
 Function GiveUp
   StrCpy $FAILED 1
+  StrCpy $TELL 1
   SetErrorLevel 3
   StrCpy $STUCK ""
   ${If} $STAGED == 1
     StrCpy $R8 60
     Call PutBack
   ${EndIf}
+  StrCpy $DoneHeader "The new version wasn't installed"
   ${If} $STUCK != ""  ; keep both folders: the next start puts them right
     StrCpy $OLDWORKS 0
     StrCpy $LastTitle "The update isn't finished"
@@ -486,6 +648,8 @@ FunctionEnd
 
 ; Room for the new version next to the old one, and for the installer's own copy in the temporary folder.
 ; $WHY is "" when there is enough, or when Windows doesn't say.
+!define /math PAYLOAD_BYTES ${EXE_BYTES} + ${DENO_BYTES}
+!define /redef /math PAYLOAD_BYTES ${PAYLOAD_BYTES} + ${LIB_BYTES}
 !define /math PAYLOAD_MB ${PAYLOAD_BYTES} / 1048576
 Function CheckRoom
   StrCpy $WHY ""
@@ -526,13 +690,30 @@ Section "Install"
     StrCpy $WHY "An earlier update was stopped halfway, and another program is holding on to its files."
     StrCpy $STAGED 0
     StrCpy $FAILED 1
+    StrCpy $TELL 1
+    StrCpy $DoneHeader "The new version wasn't installed"
     StrCpy $LastTitle "The update isn't finished"
     StrCpy $LastText "$WHY$\r$\n$\r$\nRestart the PC, then start this installer again: it repairs ${APP}.$\r$\n$\r$\nYour downloads, list and settings are safe."
     SetErrorLevel 3
     Return
   ${EndIf}
-  Call RemoveLeftovers
   Call LookAtOld
+  Call CheckFolder
+  ${If} $WHY != ""
+    Call GiveUp
+    Return
+  ${EndIf}
+  Call RemoveLeftovers
+  ${If} $R3 != 1  ; the swap would run into what is still there
+    ${If} ${FileExists} "${OLDDIR}\${MINE}"
+    ${OrIf} ${FileExists} "${NEWDIR}\${MINE}"
+      StrCpy $WHY "A part of ${APP} from before the last update is still in use. Restart the PC."
+    ${Else}
+      StrCpy $WHY "The folder $INSTDIR has other files where the update needs room. Move _ytdl_new and _ytdl_old away first."
+    ${EndIf}
+    Call GiveUp
+    Return
+  ${EndIf}
 
   Call CheckRoom
   ${If} $WHY != ""
@@ -542,6 +723,7 @@ Section "Install"
 
   ; "try": a file that can't be made is counted as an error instead of asking the user about it.
   SetOverwrite try
+  !insertmacro MAKE_MINE "${NEWDIR}"
   ClearErrors
   SetOutPath "${NEWDIR}"
   File "${SRC}\${EXE}"
@@ -553,17 +735,13 @@ Section "Install"
   ${EndIf}
   SetOverwrite on
   SetOutPath "$INSTDIR"
-  ${GetSize} "${NEWDIR}" "/S=0B" $0 $1 $2
+  StrCpy $R4 "${NEWDIR}"
+  Call CountParts
   ClearErrors
   WriteUninstaller "${NEWDIR}\${UNINST}"
   ${If} ${Errors}
   ${OrIf} $R6 == 1
-  ${OrIf} $0 != ${PAYLOAD_BYTES}
-  ${OrIf} $1 != ${PAYLOAD_FILES}
-  ${OrIfNot} ${FileExists} "${NEWDIR}\${EXE}"
-  ${OrIfNot} ${FileExists} "${NEWDIR}\deno.exe"
-  ${OrIfNot} ${FileExists} "${NEWDIR}\_internal\*.*"
-  ${OrIfNot} ${FileExists} "${NEWDIR}\${UNINST}"
+  ${OrIf} $R3 != 1
     StrCpy $WHY "Not all of the new files could be written. The disk may be full, or a virus scanner may have stopped one. Check both."
     Call GiveUp
     Return
@@ -601,40 +779,47 @@ Section "Install"
     Sleep 500
   ${Loop}
   StrCpy $STAGED 0
-  Call RemoveLeftovers
-  SetOutPath "$INSTDIR"
-
-  CreateShortcut "$SMPROGRAMS\${APP}.lnk" "$INSTDIR\${EXE}" "" "$INSTDIR\${EXE}" 0
-  ${If} $UPDATING != 1  ; an update keeps the desktop as the user left it
-    CreateShortcut "$DESKTOP\${APP}.lnk" "$INSTDIR\${EXE}" "" "$INSTDIR\${EXE}" 0
+  StrCpy $REGVERSION "${VERSION}"
+  Call Register
+  ${If} $R3 == 1
+    !insertmacro PAUSEPOINT 8
+    Call RemoveLeftovers
+  ${Else}  ; keep "pending": the next start tries again
+    SetErrorLevel 4
+    StrCpy $TELL 1
+    StrCpy $LastTitle "${APP} is installed"
+    StrCpy $LastText "Windows didn't allow a shortcut or the line in Installed apps. ${APP} itself works.$\r$\n$\r$\nStart this installer again later to finish that. Until then you can open it from this folder:$\r$\n$INSTDIR"
   ${EndIf}
-
-  WriteRegStr HKCU "${REGKEY}" "DisplayName" "${APP}"
-  WriteRegStr HKCU "${REGKEY}" "DisplayVersion" "${VERSION}"
-  WriteRegStr HKCU "${REGKEY}" "Publisher" "${AUTHOR}"
-  WriteRegStr HKCU "${REGKEY}" "DisplayIcon" "$INSTDIR\${EXE}"
-  WriteRegStr HKCU "${REGKEY}" "InstallLocation" "$INSTDIR"
-  WriteRegStr HKCU "${REGKEY}" "UninstallString" '"$INSTDIR\${UNINST}"'
-  WriteRegStr HKCU "${REGKEY}" "QuietUninstallString" '"$INSTDIR\${UNINST}" /S'
-  WriteRegStr HKCU "${REGKEY}" "URLInfoAbout" "${URL}"
-  WriteRegDWORD HKCU "${REGKEY}" "NoModify" 1
-  WriteRegDWORD HKCU "${REGKEY}" "NoRepair" 1
-  ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
-  WriteRegDWORD HKCU "${REGKEY}" "EstimatedSize" $0
 SectionEnd
 
 ; ------------------------------------------------------------ uninstall --- ;
 ; Removes only what the installer put there; settings in %APPDATA%\YT Downloader and downloads stay.
 Section "Uninstall"
   Call un.WaitForApp
-  Delete "$INSTDIR\${EXE}"
-  Delete "$INSTDIR\deno.exe"
-  RMDir /r "$INSTDIR\_internal"
-  RMDir /r "${NEWDIR}"
-  RMDir /r "${OLDDIR}"
-  Delete "$INSTDIR\${UNINST}"
-  RMDir "$INSTDIR"  ; only if nothing else is left in it
   Delete "$SMPROGRAMS\${APP}.lnk"
   Delete "$DESKTOP\${APP}.lnk"
+  SetOutPath "$TEMP"
+  StrCpy $R8 20
+  ${Do}
+    Delete "$INSTDIR\${EXE}"
+    Delete "$INSTDIR\deno.exe"
+    RMDir /r "$INSTDIR\_internal"
+    !insertmacro CLEAR "${NEWDIR}"
+    !insertmacro CLEAR "${OLDDIR}"
+    ${IfNot} ${FileExists} "$INSTDIR\${EXE}"
+    ${AndIfNot} ${FileExists} "$INSTDIR\deno.exe"
+    ${AndIfNot} ${FileExists} "$INSTDIR\_internal"
+    ${AndIfNot} ${FileExists} "${NEWDIR}\${MINE}"
+    ${AndIfNot} ${FileExists} "${OLDDIR}\${MINE}"
+      ${ExitDo}
+    ${EndIf}
+    IntOp $R8 $R8 - 1
+    ${If} $R8 < 1  ; the uninstaller and the entry stay, so that it can be tried again
+      Abort
+    ${EndIf}
+    Sleep 500
+  ${Loop}
+  Delete "$INSTDIR\${UNINST}"
+  RMDir "$INSTDIR"  ; only if nothing else is left in it
   DeleteRegKey HKCU "${REGKEY}"
 SectionEnd

@@ -1,6 +1,6 @@
 """The installer, end to end, without ever interrupting whoever is using the PC or touching a real copy.
 
-    .venv\\Scripts\\python.exe tests\\check_installer.py                 the quick checks, about 6 minutes
+    .venv\\Scripts\\python.exe tests\\check_installer.py                 the quick checks, about 8 minutes
     .venv\\Scripts\\python.exe tests\\check_installer.py --only <name>   one of them
     .venv\\Scripts\\python.exe tests\\check_installer.py --real          the built app (build_exe.bat first)
                                              [--from <folder>]        a built app somewhere else
@@ -20,7 +20,8 @@ unpacking, killed between any two renames) and check each time that the old vers
 Screens go to dist\\visual\\installer-*.png.
 
 Everything runs on a separate, invisible Windows desktop; the run fails if one of its windows ever becomes the
-foreground window. AppData for the app is a temporary folder.
+foreground window. Everything it starts has a temporary AppData and a temporary TEMP of its own and can't go
+online, so the app never looks for a real update or touches a downloaded one.
 """
 from __future__ import annotations
 
@@ -129,7 +130,9 @@ def real_copy() -> dict:
         if os.path.isfile(p):
             with open(p, "rb") as f:
                 links[p] = hashlib.md5(f.read()).hexdigest()
-    return {"files": files_in(os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", REAL)),
+    temp = tempfile.gettempdir()  # a downloaded update waits here
+    updates = {n: os.path.getsize(os.path.join(temp, n)) for n in os.listdir(temp) if n.startswith("YT-Downloader")}
+    return {"downloaded update": updates, "files": files_in(os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", REAL)),
             "entry": reg_values(UNINSTALL_KEYS + r"\YTDownloader"), "shortcuts": links}
 
 
@@ -141,6 +144,8 @@ def clean_up(tmp: str) -> None:
     for p in shortcuts(APP):
         if os.path.isfile(p):
             os.remove(p)
+        elif os.path.isdir(p):  # from the check "no_shortcut"
+            os.rmdir(p)
     try:
         winreg.DeleteKey(winreg.HKEY_CURRENT_USER, REGKEY)
     except OSError:
@@ -173,8 +178,12 @@ def outside() -> int:
     tmp = tempfile.mkdtemp(prefix=f"{TMP_PREFIX}{os.getpid()}_")
     appdata = os.path.join(tmp, "appdata")
     os.makedirs(appdata)
-    # The app's settings go to the temporary folder, not to the real AppData.
-    env = dict(os.environ, APPDATA=appdata, YTDL_STANDIN=os.path.join(tmp, "started.txt"))
+    temp = os.path.join(tmp, "temp")
+    os.makedirs(temp)
+    nowhere = "http://127.0.0.1:9"  # a proxy that isn't there: nothing gets online
+    env = dict({a: b for a, b in os.environ.items() if a.upper() not in ("NO_PROXY", "ALL_PROXY")},
+               APPDATA=appdata, TEMP=temp, TMP=temp, HTTP_PROXY=nowhere, HTTPS_PROXY=nowhere,
+               YTDL_STANDIN=os.path.join(tmp, "started.txt"))
     block = "".join(f"{a}={b}\0" for a, b in env.items()) + "\0"
     si = _SI()
     si.cb = ctypes.sizeof(_SI)
@@ -202,7 +211,7 @@ def outside() -> int:
             if hd and u.GetUserObjectInformationW(hd, 2, desk_name, 128, None) and desk_name.value == DESKTOP:
                 if not stolen:
                     stolen.append(time.time() - t0)
-        if time.time() - t0 > 900:
+        if time.time() - t0 > 1500:
             k.TerminateProcess(pi.hp, 1)
             print("Timed out")
             break
@@ -214,8 +223,14 @@ def outside() -> int:
     text = open(report, encoding="utf-8").read() if os.path.exists(report) else "(no report)"
     clean_up(tmp)
     print(text.rstrip())
-    bad = [what for what, now in real_copy().items() if now != before[what]]
-    print("Real copy: " + (f"FAILED, changed during the run: {', '.join(bad)}" if bad else "unchanged"))
+    after = real_copy()
+    bad = [what for what in before if after[what] != before[what]]
+    print("Real copy: " + ("FAILED, changed during the run (by this test, or by something else at the same time)"
+                           if bad else "unchanged"))
+    for what in bad:
+        a, b = before[what] or {}, after[what] or {}
+        print(f"  {what}: " + "; ".join(f"{n}: {a.get(n, 'not there')} -> {b.get(n, 'not there')}"
+                                        for n in sorted({*a, *b}) if a.get(n) != b.get(n))[:1000])
     if os.path.exists(tmp):
         print("Left behind:", tmp)
     print(f"{text.count('PASS  ')} passed, {text.count('FAILED  ')} failed  ({time.time() - t0:.1f} s)")
@@ -589,6 +604,7 @@ class Quick:
             code = self.run(self.V2, "/S", "/NEEDMB=99999999")  # repairs, then finds no room for the new version
             assert code == 3, f"point {point}: exit code {code}"
             self.is_whole(keeps)
+            self.entry_says(keeps)
         self.then_updates()
 
     def killed_in_the_repair(self):
@@ -612,6 +628,84 @@ class Quick:
         proc.wait(10)
         assert self.run(self.V1, "/S") == 0
         self.is_whole(self.V1)
+        self.uninstall_now()
+        # Killed right after the last rename: the next start makes the entry and shortcuts, with the right version.
+        self.fresh("first2", install=False)
+        proc = self.paused(self.V1, 7)
+        proc.kill()
+        proc.wait(10)
+        assert reg_values(REGKEY) is None
+        assert self.run(self.V2, "/S", "/NEEDMB=99999999") == 3
+        self.is_whole(self.V1)
+        self.entry_says(self.V1)
+        assert all(os.path.isfile(s) for s in shortcuts(APP)), "no shortcuts"
+
+    def file_taken_away(self):
+        """A virus scanner removes one new file after it was counted: never swapped in, or swapped back."""
+        self.fresh("taken")
+        for point, where in ((0, os.path.join("_ytdl_new", "_internal")), (6, "_internal")):
+            proc = self.paused(self.V2, point)
+            os.remove(os.path.join(self.target, where, "lib", "200.txt"))
+            os.remove(self.setups[self.V2] + ".paused")  # go on
+            assert proc.wait(60) == 3, f"point {point}: exit code {proc.returncode}"
+            self.is_whole(self.V1)
+            self.entry_says(self.V1)
+        self.then_updates()
+
+    def foreign_files(self):
+        """Folders with our names that we didn't make are never emptied, and never taken for ours."""
+        self.fresh("foreign")
+        mine = [os.path.join(self.target, d, "holiday.txt") for d in ("_ytdl_new", "_ytdl_old")]
+        for p in mine:
+            os.makedirs(os.path.dirname(p))
+            open(p, "w").close()
+        assert self.run(self.V2, "/S") == 3
+        assert all(os.path.isfile(p) for p in mine), "deleted files that aren't ours"
+        self.is_whole(self.V1, leftovers=True)
+        subprocess.run([os.path.join(self.target, UNINST), "/S"], timeout=60)
+        assert wait_until(lambda: reg_values(REGKEY) is None, 30)
+        assert all(os.path.isfile(p) for p in mine), "uninstalling deleted files that aren't ours"
+        self.fresh("foreign2", install=False)
+        os.makedirs(os.path.join(self.target, "_internal"))
+        for p in (os.path.join("_internal", "holiday.txt"), "deno.exe"):
+            open(os.path.join(self.target, p), "w").close()
+        assert self.run(self.V1, "/S") == 3
+        assert sorted(files_in(self.target)) == [os.path.join("_internal", "holiday.txt"), "deno.exe"]
+
+    def given_folder(self):
+        """/D= wins over the Installed apps entry: the copy that asked for the update gets it."""
+        self.fresh("given")
+        entry_copy, moved = self.target, os.path.join(self.tmp, "given", "Moved here", APP)
+        shutil.copytree(entry_copy, moved)
+        self.target, self.exe = moved, os.path.join(moved, EXE)
+        assert self.run(self.V2, "/S", "/UPDATE") == 0
+        self.opened_again(self.V2)
+        self.is_whole(self.V2)
+        self.entry_says(self.V2)
+        now = {n: h for n, h in content(entry_copy).items() if n != UNINST}
+        assert now == self.payload[self.V1], "the other copy was changed"
+
+    def no_shortcut(self):
+        """Windows refuses the shortcut: the user is told, the new version opens, the next start finishes it."""
+        self.fresh("shortcut")
+        lnk = shortcuts(APP)[0]
+        os.remove(lnk)
+        os.mkdir(lnk)  # a folder in its place
+        try:
+            proc = self.start(self.V2, "/UPDATE")
+            dlg, _ = wait_window(f"Install {APP}", 20)
+            wait_button(dlg, "Finish", 60)
+            grab(dlg, os.path.join(OUT, "installer-12-no-shortcut.png"))
+            assert "didn't allow a shortcut" in " ".join(texts_in(dlg)), texts_in(dlg)
+            press(dlg)
+            assert proc.wait(30) == 4, proc.returncode
+            self.opened_again(self.V2)
+        finally:
+            os.rmdir(lnk)
+        assert self.run(self.V1, "/S", "/NEEDMB=99999999") == 3
+        assert os.path.isfile(lnk), "not finished at the next start"
+        self.is_whole(self.V2)
+        self.entry_says(self.V2)
 
     def write_fails(self):
         """What a disk that fills up while unpacking looks like: Windows refuses to write on in a new file."""
@@ -663,7 +757,7 @@ class Quick:
         assert self.run(self.V2, "/S", "/UPDATE", "/NEEDMB=99999999") == 3
         self.opened_again(self.V1)
         self.is_whole(self.V1)
-        self.uninstall()
+        self.uninstall_now()
         self.fresh("room2", install=False)
         proc = self.start(self.V1, "/NEEDMB=99999999")
         dlg, _ = wait_window(f"Install {APP}", 20)
@@ -679,7 +773,8 @@ class Quick:
         assert not any(os.path.exists(s) for s in shortcuts(APP)) and not self.started()
 
     def deno_running(self):
-        """A leftover deno.exe doesn't stop the update; its file goes with the next one."""
+        """A leftover deno.exe doesn't stop the update. While it still runs at the next one, that one is refused
+        with the installed version untouched; afterwards everything works again."""
         self.fresh("deno")
         deno = os.path.join(self.target, "deno.exe")
         # A program of Windows plays deno: the stand-in keeps its own exe open, which a real program doesn't.
@@ -689,6 +784,11 @@ class Quick:
         assert processes_in(deno), "the deno stand-in didn't stay open"
         assert self.run(self.V2, "/S") == 0
         self.is_whole(self.V2, leftovers=True)
+        assert processes_in(self.target), "deno ended: this proves nothing"
+        code = self.run(self.V1, "/S")
+        assert code == 3, f"exit code {code}"
+        self.is_whole(self.V2, leftovers=True)
+        self.entry_says(self.V2)
         for pid in processes_in(self.target):
             subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True)
         assert self.run(self.V2, "/S") == 0
@@ -703,21 +803,45 @@ class Quick:
         first.wait(10)
         self.then_updates()
 
-    def uninstall(self):
-        """Removes everything of ours, also what a stopped update left, and nothing else."""
-        if not os.path.isdir(self.target) or "room" not in self.target:
-            self.fresh("remove")
-            self.paused(self.V2, 1).kill()
-            time.sleep(0.5)
-        open(os.path.join(self.target, "mine.txt"), "w").close()
-        subprocess.run([os.path.join(self.target, UNINST), "/S"], timeout=60)
-        assert wait_until(lambda: os.listdir(self.target) == ["mine.txt"], 30), os.listdir(self.target)
-        assert wait_until(lambda: reg_values(REGKEY) is None, 10), "Installed apps entry left behind"
+    def uninstall_now(self):
+        subprocess.run([os.path.join(self.target, UNINST), "/S"], timeout=60)  # ends at once, a copy does the work
+        assert wait_until(lambda: not os.path.exists(os.path.join(self.target, UNINST))
+                          and reg_values(REGKEY) is None, 30), "not removed"
         assert not any(os.path.exists(s) for s in shortcuts(APP)), "shortcut left behind"
 
+    def uninstall(self):
+        """Removes everything of ours, also what a stopped update left, and nothing else."""
+        self.fresh("remove")
+        self.paused(self.V2, 1).kill()
+        time.sleep(0.5)
+        open(os.path.join(self.target, "mine.txt"), "w").close()
+        self.uninstall_now()
+        assert wait_until(lambda: os.listdir(self.target) == ["mine.txt"], 10), os.listdir(self.target)
+
+    def uninstall_locked(self):
+        """A file in use: says so, fails, and can be tried again from Installed apps."""
+        self.fresh("remove2")
+        h = self.lock("_internal", "lib", "200.txt")
+        try:
+            proc = subprocess.Popen(f'"{os.path.join(self.target, UNINST)}" _?={self.target}')
+            dlg, _ = wait_window(f"Remove {APP}", 30)
+            wait_button(dlg, "Remove", 30)
+            press(dlg)
+            assert wait_until(lambda: "isn't removed completely" in " ".join(texts_in(dlg)), 40), texts_in(dlg)
+            time.sleep(0.4)
+            grab(dlg, os.path.join(OUT, "installer-13-remove-failed.png"))
+            press(dlg, 2 if u.IsWindowEnabled(u.GetDlgItem(dlg, 2)) else 1)
+            assert proc.wait(30) == 2, proc.returncode
+        finally:
+            k.CloseHandle(h)
+        self.entry_says(self.V1)
+        self.uninstall_now()
+        assert wait_until(lambda: not os.path.exists(self.target), 10), os.listdir(self.target)
+
     CHECKS = ("names", "install", "update_while_open", "locked", "locked_for_a_moment", "locked_page",
-              "killed_unpacking", "killed_in_the_swap", "killed_in_the_repair", "killed_first_install", "write_fails",
-              "no_room", "deno_running", "two_at_once", "uninstall")
+              "killed_unpacking", "killed_in_the_swap", "killed_in_the_repair", "killed_first_install",
+              "file_taken_away", "foreign_files", "given_folder", "no_shortcut", "write_fails", "no_room",
+              "deno_running", "two_at_once", "uninstall", "uninstall_locked")
 
 
 # --------------------------------------------------------------------------- #
@@ -773,7 +897,9 @@ def real_steps(tmp: str, note) -> list:
         settings = os.path.join(data, "settings.json")
         assert os.path.isfile(settings), f"settings not in AppData ({os.listdir(data) if os.path.isdir(data) else '-'})"
         assert not os.path.exists(os.path.join(target, "settings.json")), "settings were written next to the exe"
-        assert os.path.isfile(os.path.join(data, f"{REAL}.log")), "no log in AppData"
+        with open(os.path.join(data, f"{REAL}.log"), encoding="utf-8") as f:
+            log = f.read()
+        assert "app update check failed" in log, f"the test's app got online, or never looked:\n{log[-1500:]}"
         close_app()
 
     def update():
