@@ -960,32 +960,54 @@ def within_limit(items: list, over) -> tuple:
     return kept, dropped
 
 
-def read_entry(e) -> dict:
-    """One download from queue.json, read completely before a row is made of it. ValueError: it can't be told what
-    was to be downloaded, so it must not start."""
-    if not isinstance(e, dict) or not isinstance(e.get("url"), str) or not re.match(r"https?://[^\s/]", e["url"]):
-        raise ValueError("no link in it")
-    saved, opts = e.get("opts"), Options()
-    if not isinstance(saved, dict) or not saved.get("out_dir"):
-        raise ValueError("its settings are missing")
+def read_options(saved, over: bool) -> Options:
+    """The options of a saved download, exactly as they were. ValueError when anything in them isn't something the app
+    writes: then it can't be told what was to be downloaded. `over`: finished, so it never starts again."""
+    opts = Options()
+    if not isinstance(saved, dict):
+        raise ValueError("no settings")
+
+    def number(x):
+        return isinstance(x, (int, float)) and not isinstance(x, bool) and x == x
     for name, usual in dataclasses.asdict(opts).items():
         v = saved.get(name, usual)
-        if name == "height":
-            good = v is None or (isinstance(v, (int, float)) and not isinstance(v, bool))
-        else:
-            good = isinstance(v, str) or v is None if usual is None else type(v) is type(usual)
-        if not good:
-            raise ValueError(f"its settings can't be read ({name})")
+        if not (type(v) is type(usual) or (number(v) and (number(usual) or usual is None))
+                or (usual is None and isinstance(v, str))):
+            raise ValueError(name)
         setattr(opts, name, v)
-    if opts.mode not in ("video", "audio") or not all(isinstance(c, str) for c in opts.sub_langs) \
-            or (opts.mode == "audio" and opts.audio_format not in engine.AUDIO_FORMATS) \
-            or (opts.tag and parts_mod.own_tag(f" {opts.tag}]") != opts.tag):
-        raise ValueError("its settings can't be read")
     if opts.parts:
-        good = parts_mod.clean(opts.parts)
-        if len(good) != len(opts.parts) or opts.playlist:  # never download something else instead
-            raise ValueError("its parts can't be read")
-        opts.parts = good
+        for part in opts.parts:
+            if not (isinstance(part, list) and len(part) == 2 and all(number(x) for x in part)):
+                raise ValueError("parts")
+        if parts_mod.clean(opts.parts) != [[round(float(a), 3), round(float(b), 3)] for a, b in opts.parts]:
+            raise ValueError("parts")  # out of order, overlapping, too short, too many
+    wrong = [name for name, good in {
+        "out_dir": os.path.isabs(opts.out_dir),
+        "mode": opts.mode in ("video", "audio"),
+        "quality": opts.quality in engine.QUALITIES,
+        "codec": opts.codec in engine.CODECS,
+        "audio_format": opts.audio_format in engine.AUDIO_FORMATS,
+        "audio_bitrate": opts.audio_bitrate in engine.AUDIO_BITRATES,
+        "cookies": opts.cookies in engine.COOKIE_BROWSERS,
+        "sub_langs": all(isinstance(c, str) and c in engine.SUB_LANGS for c in opts.sub_langs),
+        "merge": opts.merge in (None, "mp4"),
+        "format_id": opts.format_id is None or re.fullmatch(r"[^\s/,()\[\]+]+(\+[^\s/,()\[\]+]+)?", str(opts.format_id)),
+        "height": opts.height is None or (number(opts.height) and 0 < opts.height < 100000),
+        "family": opts.family is None or isinstance(opts.family, str),
+        "tag": not opts.tag or parts_mod.own_tag(f" {opts.tag}]") == opts.tag,
+        "playlist": over or not opts.playlist or (PLAYLISTS and not opts.parts),
+    }.items() if not good]
+    if wrong:
+        raise ValueError(", ".join(wrong))
+    return opts
+
+
+def read_entry(e) -> dict:
+    """One download from queue.json, read completely before a row is made of it. ValueError when there is no link in
+    it. "raw" is the entry itself when its options can't be read: such a row only shows the link, never starts, and is
+    saved again as it was."""
+    if not isinstance(e, dict) or not isinstance(e.get("url"), str) or not re.match(r"https?://[^\s/]", e["url"]):
+        raise ValueError("no link in it")
 
     def text(name):
         return e[name] if isinstance(e.get(name), str) else ""
@@ -993,11 +1015,20 @@ def read_entry(e) -> dict:
     def number(name, most):
         v = e.get(name)
         return v if isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v <= most else None
-    status, detail = e.get("status"), text("detail")
-    if status not in ("queued", "paused") + OVER:
-        status, detail = "error", "The app couldn't read how far this download was. Press Try again to download it."
-    files = e.get("files") if isinstance(e.get("files"), list) else []
-    return {"opts": opts, "url": e["url"], "title": text("title"), "status": status, "detail": detail,
+    status, detail, raw = text("status"), text("detail"), None
+    try:
+        opts = read_options(e.get("opts"), over=status == "done")
+        if status not in ("queued", "paused") + OVER:
+            status = "error"
+            detail = "The app couldn't read how far this download was. Press Try again to download it."
+    except ValueError as why:
+        LOG.warning("a saved download can't be read (%s), so it isn't started", why)
+        opts, raw = Options(), e
+        if status not in ("done", "cancelled"):
+            status = "error"
+            detail = "The app can't read what you chose for this download. Press Try again to choose again."
+    files = e.get("files") if isinstance(e.get("files"), list) and raw is None else []
+    return {"opts": opts, "url": e["url"], "title": text("title"), "status": status, "detail": detail, "raw": raw,
             "note": text("note"), "size": text("size"), "filepath": text("filepath") or None,
             "stage": text("stage") or None, "thumb": os.path.basename(text("thumb")),
             "key": text("key") if re.fullmatch("[0-9a-f]{32}", text("key")) else None,
@@ -1005,7 +1036,13 @@ def read_entry(e) -> dict:
             "files": [f for f in files if isinstance(f, str) and f]}
 
 
+class ListInUse(Exception):
+    """queue.json can't be read right now, so it must not be replaced either."""
+
+
 def why_not_saved(e: Exception) -> str:
+    if isinstance(e, ListInUse):
+        return "another program is using the saved one"
     if isinstance(e, OSError) and (e.errno == 28 or getattr(e, "winerror", None) in (39, 112)):
         return "the disk is full"
     if isinstance(e, PermissionError):
@@ -1049,6 +1086,18 @@ def describe_options(o: Options) -> str:
     if o.parts:  # always made anew as MP4, whatever it is made from
         parts = ["MP4", next((p for p in parts if p.endswith("p")), ""), parts_mod.words(o.parts)]
     return " · ".join(p for p in parts if p)
+
+
+def describe_finished(o: Options, detail: str, filepath) -> str:
+    """The same line once it is finished: what was really delivered ("Done · 720p60 VP9 · 80 MB"), which can be
+    something else than what was asked for. "" when that isn't known."""
+    what = next((p.split() for p in (detail or "").split(" · ") if re.match(r"\d+p\d* \S", p)), None)
+    if o.mode == "audio" or o.playlist or not what:
+        return ""
+    size, kind = " ".join(what[:-1]), what[-1]
+    if o.parts:
+        return " · ".join(("MP4", size, parts_mod.words(o.parts)))
+    return " · ".join((["MP4"] if str(filepath or "").lower().endswith(".mp4") else []) + [kind, size])
 
 
 LEFT_W = 400  # the New download panel
@@ -1102,6 +1151,8 @@ class Row(ctk.CTkFrame):
         self.note = ""  # one sentence about a finished download, e.g. that a subtitle language doesn't exist
         self.progress = 0.0
         self.live = ""  # the line under the bar: speed and time left, or what it is doing
+        self.problem = ""  # why a running download goes on although it was cancelled or paused
+        self.raw = None  # its entry in queue.json, when that can't be understood (see read_entry)
         self._on_cancel, self._on_retry = on_cancel, on_retry
         self._on_pause, self._on_remove = on_pause, on_remove
         self.thumb_img, self.duration, self.size = thumb, duration, size
@@ -1178,6 +1229,11 @@ class Row(ctk.CTkFrame):
         self._paint()
 
     @property
+    def stopping(self) -> bool:
+        """Cancelled, but not known to have stopped yet."""
+        return self.status in ACTIVE and self.job.cancel is not None and self.job.cancel.is_set()
+
+    @property
     def can_pause(self) -> bool:
         """Parts of a video are cut while they arrive: stopped halfway, they start over."""
         return not self.job.opts.parts
@@ -1201,7 +1257,8 @@ class Row(ctk.CTkFrame):
             self._draw_pic()
 
     def _refresh_meta(self):
-        base = describe_options(self.job.opts)
+        base = describe_finished(self.job.opts, self.detail_text, self.filepath) if self.status == "done" else ""
+        base = base or (describe_options(self.job.opts) if self.raw is None else "")
         t = self._elide(" · ".join(x for x in (base, self.size) if x), 13)
         if t != self.meta.cget("text"):
             self.meta.configure(text=t)
@@ -1285,7 +1342,7 @@ class Row(ctk.CTkFrame):
                "cancelled": ("rotate-ccw", True),
                "fetching": ("x", True),
                "processing": ("x", True)}.get(s)
-        if act and act[1]:
+        if act and act[1] and not self.stopping:
             self.act.configure(image=icon(act[0], 20 if act[0] in ("pause", "play") else 22, TEXT), state="normal")
             self.act.grid()
         else:
@@ -1297,7 +1354,9 @@ class Row(ctk.CTkFrame):
         playlist, a skipped file or one with a note says so."""
         s = self.status
         text, color = "", SUB
-        if s in ("error", "cancelled") and self.detail_text and self.detail_text != "Cancelled":
+        if self.problem:
+            text, color = self.problem, RED
+        elif s in ("error", "cancelled") and self.detail_text and self.detail_text != "Cancelled":
             text, color = self.detail_text, RED if s == "error" else MUTED
         elif s == "done":
             keep = [p for p in self.detail_text.split(" · ")
@@ -1358,11 +1417,11 @@ class Row(ctk.CTkFrame):
     def _menu(self):
         s = self.status
         items = []
-        if s == "downloading" and self._on_pause and self.can_pause:
+        if s == "downloading" and self._on_pause and self.can_pause and not self.stopping:
             items.append(("Pause", lambda: self._on_pause(self)))
         if s == "paused":
             items.append(("Resume", lambda: self._on_retry(self, resume=True)))
-        if s in BUSY or s == "paused":
+        if (s in BUSY or s == "paused") and not self.stopping:
             items.append(("Cancel download", lambda: self._on_cancel(self)))
         if s == "done" and self.filepath:
             items.append(("Show in folder", lambda: reveal(self.filepath)))
@@ -1388,8 +1447,6 @@ class Row(ctk.CTkFrame):
             self.note = f["note"] or ""
         if "size" in f and f["size"]:
             self.size = f["size"]
-            if self.built:
-                self._refresh_meta()
         if "detail" in f:
             self.detail_text = f["detail"]
         if "status" in f:
@@ -1399,6 +1456,10 @@ class Row(ctk.CTkFrame):
             if self.status in ("fetching", "queued"):
                 self.progress = 0.0
         s = self.status
+        if s not in ACTIVE:
+            self.problem = ""
+        if self.built and (f.get("size") or f.get("status") == "done"):
+            self._refresh_meta()
         if "progress" in f and s in ("downloading", "paused", "done", "processing"):
             self.progress = max(0.0, min(1.0, f["progress"]))
         if s == "downloading":
@@ -1426,9 +1487,10 @@ class Row(ctk.CTkFrame):
         if s in ACTIVE or s == "paused":
             waits = s == "paused"
             pct = f"{self.progress * 100:.0f}%"
-            self.pct.configure(text={"downloading": pct, "fetching": "Starting…", "processing": "Finishing…",
-                                     "paused": f"Paused  ·  {pct}"}[s], text_color=SUB if waits else TEXT)
-            self.speed.configure(text=self.live, font=self._f12 if waits else self._f13,
+            text = {"downloading": pct, "fetching": "Starting…", "processing": "Finishing…",
+                    "paused": f"Paused  ·  {pct}"}[s]
+            self.pct.configure(text="Stopping…" if self.stopping else text, text_color=SUB if waits else TEXT)
+            self.speed.configure(text="" if self.stopping else self.live, font=self._f12 if waits else self._f13,
                                  text_color=AMBER if waits else SUB)
             if waits:
                 self.speed.configure(wraplength=self._st.cget("width") - 8)
@@ -1471,13 +1533,13 @@ def brand_window(win) -> None:
 class ConfirmDialog(ctk.CTkToplevel):
     """A yes/no question in the app's look. The safe choice is the default: Enter and Esc pick it."""
 
-    def __init__(self, master, title, body, keep_text, confirm_text, on_confirm):
+    def __init__(self, master, title, body, keep_text, confirm_text, on_confirm, on_keep=None):
         super().__init__(master, fg_color=CARD)
         self.title("YT Downloader")
         brand_window(self)
         self.resizable(False, False)
         self.transient(master)
-        self._on_confirm = on_confirm
+        self._on_confirm, self._on_keep = on_confirm, on_keep
         wrap = ctk.CTkFrame(self, fg_color="transparent")
         wrap.pack(fill="both", expand=True, padx=24, pady=(20, 18))
         ctk.CTkLabel(wrap, text=title, font=font(16, "bold"), text_color=TEXT, anchor="w").pack(fill="x")
@@ -1518,8 +1580,16 @@ class ConfirmDialog(ctk.CTkToplevel):
             self.grab_release()
         except Exception:  # noqa: BLE001
             pass
+        self._on_keep = None
         self.destroy()
         self._on_confirm()
+
+    def destroy(self):
+        """Closed in any other way than with the second button: the safe choice."""
+        keep, self._on_keep = self._on_keep, None
+        super().destroy()
+        if keep is not None:
+            keep()
 
 
 def _px_font(widget, size: int, weight: str = "normal") -> tuple:
@@ -1869,6 +1939,11 @@ class App(ctk.CTk):
         self._first: dict = {}  # job id -> such a thread, which has to be done before this job starts
         self._save_error = None  # why the list couldn't be saved the last time; None = it is saved
         self._unread: list = []  # damaged entries of queue.json that couldn't be set aside: they stay in it
+        self._list_in_use = False  # queue.json couldn't be read: it isn't replaced before that has worked
+        self._reopened = threading.Event()  # cleared while the app is closing: no download starts
+        self._reopened.set()
+        self._stopped: list = []  # (row, how) that Quit stopped, see _carry_on
+        self._starting_update = False
         self.report_callback_exception = self._tk_error
         threading.excepthook = lambda a: LOG.error("thread error:\n%s", "".join(
             traceback.format_exception(a.exc_type, a.exc_value, a.exc_traceback)))
@@ -1897,7 +1972,7 @@ class App(ctk.CTk):
 
         self._restored = False
         try:
-            self._restore_queue()
+            self._list_in_use = not self._restore_queue()
         except Exception:  # noqa: BLE001 - a saved list must never stop the app from opening
             LOG.error("the saved download list broke the start; set aside as queue.json.bad:\n%s",
                       traceback.format_exc())
@@ -1907,9 +1982,11 @@ class App(ctk.CTk):
             self.paused.clear()
             while not self.jobq.empty():
                 self.jobq.get_nowait()
-            self._set_queue_aside()
+            self._list_in_use = not self._set_queue_aside()
             self._restored = True
             self._refresh_tabs()
+        if self._list_in_use:
+            self._show_saved(why_not_saved(ListInUse()))
         for _ in range(PARALLEL):  # two downloads at once; the rest wait their turn
             threading.Thread(target=self._worker, daemon=True).start()
         self.after(100, self._poll)
@@ -2950,32 +3027,21 @@ class App(ctk.CTk):
     def _paused_rows(self) -> list:
         return [r for r in self.rows.values() if r.status == "paused"]
 
+    def _asking(self) -> bool:
+        dlg = getattr(self, "_quit_dialog", None)
+        return dlg is not None and bool(dlg.winfo_exists())
+
     def _on_close(self):
+        if self._asking():
+            raise_window(self._quit_dialog)
+            return
         if self._closing:
             return
         try:
-            dlg = getattr(self, "_quit_dialog", None)
-            if dlg is not None and dlg.winfo_exists():
-                raise_window(dlg)
-                return
-            self.leave_when_saved(self._ask_to_quit)
+            self._ask_to_quit()
         except Exception:  # noqa: BLE001 - the window can always be closed
             LOG.error("asking before Quit failed:\n%s", traceback.format_exc())
             self._quit_now()
-
-    def leave_when_saved(self, then, words="Quit anyway"):
-        """Run `then`, which ends the app. If the list can't be saved, ask first: Quit and Restart to update."""
-        if self._save_queue():
-            then()
-            return
-        why = f" ({self._save_error})" if self._save_error else ""
-        running = sum(1 for r in self._busy_rows() if r.status != "queued")
-        body = (f"Your Downloads list can't be saved right now{why}. If you leave now, the newest changes are lost: "
-                "downloads you just added are gone, and finished ones may start again next time.")
-        if running:
-            body += f" {running} download{'s are' if running > 1 else ' is'} still running."
-        self._quit_dialog = ConfirmDialog(self, "Your list isn't saved", body, "Keep it open", words,
-                                          on_confirm=self._quit_now if then == self._ask_to_quit else then)
 
     def _ask_to_quit(self):
         running = sum(1 for r in self._busy_rows() if r.status != "queued")
@@ -2990,22 +3056,98 @@ class App(ctk.CTk):
             return
         self._quit_now()
 
-    def _quit_now(self):
-        """Running downloads are paused (their unfinished files kept for next time); one that was merging
-        or converting is stopped, cleaned up and waits in the queue to start again. Then the list is saved.
-        Whatever goes wrong on the way, the app ends."""
+    def _quit_now(self, then=None):
+        """Stop the downloads, save the list, run `then`, end. Running downloads are paused (their unfinished files
+        kept for next time); one that was merging or converting is stopped, cleaned up and waits in the queue to start
+        again. `then` (the start of an update's installer) runs only once the list is safe, and returns True when it
+        has started it: otherwise the app stays open. Whatever else goes wrong on the way, Quit ends the app."""
+        if self._starting_update:  # `then` ends the app itself
+            self._end()
+            return
+        self._reopened.clear()
         self._closing = True
         try:
-            for step in (self._stop_everything, self._save_queue, self._persist, self.destroy):
+            self._stop_everything()
+        except Exception:  # noqa: BLE001 - nothing may stop Quit, least of all before the list is saved
+            LOG.error("quitting: stopping the downloads failed:\n%s", traceback.format_exc())
+        self.leave_when_saved(then)
+
+    def leave_when_saved(self, then=None, words=""):
+        """The one place that decides whether the app may end: when everything has stopped and the list, as it is then,
+        was saved. Otherwise it asks, and goes on with the downloads if the app is to stay open."""
+        if not self._closing:
+            self._quit_now(then)
+            return
+        try:
+            if self._save_queue():
+                self._end(then)
+                return
+            why = f" ({self._save_error})" if self._save_error else ""
+            body = (f"Your Downloads list can't be saved right now{why}. If you leave now, the newest changes are "
+                    "lost: downloads you just added are gone, and finished ones may start again next time.")
+            if self._stopped:
+                body += " If you keep the app open, your downloads go on."
+            for row, _how in self._stopped:
+                row.update_state(status=row.status)
+            self._quit_dialog = ConfirmDialog(
+                self, "Your list isn't saved", body, "Keep it open",
+                words or ("Update anyway" if then is not None else "Quit anyway"),
+                on_confirm=lambda: self._end(then), on_keep=self._carry_on)
+        except Exception:  # noqa: BLE001 - the window can always be closed
+            LOG.error("asking about the unsaved list failed:\n%s", traceback.format_exc())
+            self._end()
+
+    def _carry_on(self):
+        """The app stays open after all: what was stopped for Quit goes on."""
+        stopped, self._stopped = self._stopped, []
+        self._closing = False
+        self._reopened.set()
+        for row, how in stopped:
+            jid = row.job.id
+            if self.rows.get(jid) is not row or row.status not in ("queued", "paused"):
+                continue
+            if jid in self.active:  # it never stopped
+                self.paused.pop(jid, None)
+                self.active[jid].cleaned = False
+                self._did_not_stop(row, "downloading")
+            elif how == "paused":
+                self._retry_row(row, resume=True)
+            else:
+                self.jobq.put(row.job)
+        self._refresh_tabs()
+
+    def _end(self, then=None):
+        if then is not None:
+            self._starting_update = True
+            try:
+                stay = then() is not True
+            except Exception:  # noqa: BLE001 - said by whoever wrote `then`; the app is still here
+                LOG.error("starting the update failed:\n%s", traceback.format_exc())
+                stay = True
+            self._starting_update = False
+            if stay:
+                self._carry_on()
+                return
+        try:
+            for step in (self._end_lookups, self._persist, self.destroy):
                 try:
                     step()
-                except Exception:  # noqa: BLE001 - nothing may stop Quit, least of all before the list is saved
-                    LOG.error("quitting: %s failed:\n%s", step.__name__, traceback.format_exc())
+                except Exception:  # noqa: BLE001
+                    LOG.error("quitting: %s failed:\n%s", getattr(step, "__name__", step), traceback.format_exc())
         finally:
             os._exit(0)  # the worker threads are stopped; don't wait for them
 
+    def _end_lookups(self):
+        ends = [threading.Thread(target=self._kill_probes, kwargs={"wait": True}, daemon=True)]
+        if self.frames is not None:
+            ends.append(threading.Thread(target=self.frames.close, daemon=True))
+        for t in ends:
+            t.start()
+        for t in ends:
+            t.join(3)
+
     def _stop_everything(self):
-        """Stop all downloads and lookups at the same time, and wait for them at most QUIT_WAIT seconds together."""
+        """Stop all downloads at the same time, and wait for them at most QUIT_WAIT seconds together."""
         end = time.monotonic() + QUIT_WAIT
         try:
             self._poll_once()  # what the downloads reported in the last moment, "done" above all
@@ -3023,11 +3165,6 @@ class App(ctk.CTk):
                 proc.cleaned = True  # the worker thread must not remove its files while we quit
             plan.append((jid, proc, row, how))
             waits.append(threading.Thread(target=proc.stop, kwargs={"pause": how == "paused"}, daemon=True))
-            waits[-1].start()
-        waits.append(threading.Thread(target=self._kill_probes, kwargs={"wait": True}, daemon=True))
-        waits[-1].start()
-        if self.frames is not None:
-            waits.append(threading.Thread(target=self.frames.close, daemon=True))
             waits[-1].start()
         for t in waits:
             t.join(max(0, end - time.monotonic()))
@@ -3050,19 +3187,26 @@ class App(ctk.CTk):
                 self.paused[jid] = proc
                 row.status = "queued" if row.status in ("fetching", "queued") else "paused"
                 LOG.info("quit during job #%d: paused, unfinished files kept", jid)
+        others = []
         while True:  # what was completed in the last moment is finished, not made again next time
             try:
                 ev = self.events.get_nowait()
             except queue.Empty:
                 break
-            row = self.rows.get(ev[1]) if ev[0] == "job" else None
+            if ev[0] != "job":
+                others.append(ev)
+                continue
+            row = self.rows.get(ev[1])
             if row is not None and ev[2].get("status") in ("done", "error"):
                 self.paused.pop(ev[1], None)
                 row.update_state(**{k: v for k, v in ev[2].items()
                                     if k in ("status", "progress", "detail", "filepath", "size", "note")})
+        for ev in others:  # in case the app stays open
+            self.events.put(ev)
         for row in self.rows.values():
             if row.job.cancel.is_set() and row.status in BUSY:
                 row.status, row.detail_text = "cancelled", "Cancelled"
+        self._stopped = [(row, how) for _jid, _proc, row, how in plan if row is not None]
 
     # ------------------------------------------------------------ events --- #
     def _mode_changed(self):
@@ -3545,15 +3689,23 @@ class App(ctk.CTk):
                 return False
             # One was added before the video's versions were known ("1080p"): it becomes the best one up to there.
             exact, wish = (o, opts) if o.format_id else (opts, o)
-            cap = engine.QUALITIES.get(wish.quality)
-            fits = [vs[0]["height"] for vs in (self.versions or {}).values() if not cap or vs[0]["height"] <= cap]
-            same_file = dataclasses.replace(wish, format_id=exact.format_id)
-            return sig(same_file) == sig(exact) and (not fits or exact.height == max(fits))
+            return exact.format_id == self._will_pick(video, wish) \
+                and sig(dataclasses.replace(wish, format_id=exact.format_id)) == sig(exact)
         video = engine.same_video(url)
         for r in self.rows.values():
             if engine.same_video(r.job.url) == video and alike(r.job.opts) and (r.status in BUSY or r.status == "paused"):
                 return {"queued": "waiting", "paused": "paused"}.get(r.status, "downloading")
         return None
+
+    def _will_pick(self, video, o) -> Optional[str]:
+        """The streams yt-dlp will take for a choice like "1080p, H.264" of this video; None when that isn't sure."""
+        if not self.versions or not self.info_url or engine.same_video(self.info_url) != video \
+                or engine.CODECS.get(o.codec) != "h264":
+            return None
+        cap, found = engine.QUALITIES.get(o.quality), [v for vs in self.versions.values() for v in vs if not v["hdr"]]
+        fits = [v["height"] for v in found if not cap or v["height"] <= cap]
+        best = [v for v in found if fits and v["height"] == max(fits) and v["family"] == "H.264"]
+        return engine.format_selector(max(best, key=lambda v: v["fps"])) if best else None
 
     @staticmethod
     def _already(opts, status) -> str:
@@ -3581,21 +3733,21 @@ class App(ctk.CTk):
     def _cancel_row(self, row: Row):
         row.job.cancel.set()
         proc = self.active.get(row.job.id)
-        if row.status == "queued":
-            row.update_state(status="cancelled", detail="Cancelled")
-            # It may have started a moment ago, before the row heard of it; if not, a resumed download still
-            # has the unfinished files of its paused run.
-            if proc is not None:
-                row.cleaning = self._stop_in_background(proc.stop)
-            else:
-                self._remove_files(row)
-        elif row.status == "paused":
-            row.update_state(status="cancelled", detail="Cancelled")
-            self._remove_files(row)
-        elif proc is not None:
-            row.update_state(detail="Stopping…")
+        if proc is not None and row.status != "paused":
+            # Running, even if the row hasn't heard of it yet. "Stopping…" until it is sure that it has stopped.
+            row.problem = ""
+            row.update_state(status="fetching" if row.status == "queued" else row.status)
             self._stop_in_background(proc.stop, row.job.id)
+        elif row.status in ("queued", "paused"):
+            row.update_state(status="cancelled", detail="Cancelled")
+            self._remove_files(row)  # of its paused run
         self._refresh_tabs()
+
+    def _did_not_stop(self, row: Row, status=None):
+        """It goes on, so it counts as running again and can be cancelled once more."""
+        row.job.cancel.clear()
+        row.problem = "It couldn't be stopped. Please try again."
+        row.update_state(status=status or row.status)
 
     def _stop_in_background(self, work, jid=None) -> threading.Thread:
         def run():
@@ -3621,6 +3773,7 @@ class App(ctk.CTk):
         continues from them."""
         proc = self.active.get(row.job.id)
         if proc is not None and row.status == "downloading" and row.can_pause:
+            row.problem = ""
             row.update_state(detail="Pausing…")
             self._stop_in_background(lambda: proc.stop(pause=True), row.job.id)
 
@@ -3638,6 +3791,9 @@ class App(ctk.CTk):
             row.update_state(status="queued", detail="Waiting in queue…")
             self._refresh_tabs()
             self.jobq.put(job)
+            return
+        if row.raw is not None:  # nobody knows what was to be downloaded: its link goes to the left panel
+            self._set_url_text(old.url)
             return
         same = self._same_in_list(old.url, old.opts)
         if same is not None:  # added again in the meantime
@@ -3681,6 +3837,10 @@ class App(ctk.CTk):
             self.after_cancel(self._queue_save)
         self._queue_save = None
         try:
+            if self._list_in_use:  # its rows first, or this save would replace them
+                if not self._restore_queue(late=True):
+                    raise ListInUse()
+                self._list_in_use = False
             dropped, pictures = self._write_queue()
         except Exception as e:  # noqa: BLE001
             if self._save_error is None:  # once, not every few seconds
@@ -3711,8 +3871,11 @@ class App(ctk.CTk):
         if why is None:
             self.save_lbl.grid_remove()
             return
-        self.save_lbl.configure(text=f"⚠ Your list can't be saved right now{': ' + why if why else ''}.\n"
-                                     "The app keeps trying. Leave it open so that nothing gets lost.")
+        self.save_lbl.configure(text=(
+            "⚠ Your saved list can't be opened right now: another program is using it.\n"
+            "The app keeps trying. Your downloads appear here as soon as it works.") if self._list_in_use else (
+            f"⚠ Your list can't be saved right now{': ' + why if why else ''}.\n"
+            "The app keeps trying. Leave it open so that nothing gets lost."))
         self.save_lbl.grid()
 
     def _write_queue(self) -> tuple:
@@ -3721,12 +3884,17 @@ class App(ctk.CTk):
                                      lambda r: r.status in OVER)
         keep, out = set(), list(self._unread)
         for r in rows:
+            if r.raw is not None:
+                out.append(r.raw)
+                keep.add(os.path.basename(str(r.raw.get("thumb"))))
+                continue
             status = r.status
             if status in ("fetching", "downloading", "processing"):
                 status = "queued"  # only while quitting can a running one get here; _stop_everything sets the rest
-            # Unfinished files: of a paused run, one going on now, one that waits to be resumed, or one that failed.
+            # Unfinished files: of a paused run, one going on now, one that waits to be resumed, one that failed, or
+            # one that was cancelled but couldn't be stopped (they are removed at the next start).
             proc = self.paused.get(r.job.id) or self.active.get(r.job.id)
-            files = (proc.files if proc else r.job.files) if status in ("paused", "queued", "error") else []
+            files = (proc.files if proc else r.job.files) if status != "done" else []
             entry = {"key": r.key, "url": r.job.url, "title": r.job.title, "opts": dataclasses.asdict(r.job.opts),
                      "status": status, "progress": round(r.progress, 4), "size": r.size, "detail": r.detail_text,
                      "note": r.note, "filepath": r.filepath, "duration": r.duration,
@@ -3759,13 +3927,14 @@ class App(ctk.CTk):
         return dropped, keep
 
     @staticmethod
-    def _set_queue_aside():
+    def _set_queue_aside() -> bool:
         try:
             if os.path.exists(QUEUE_PATH + ".bad"):  # one from another time
                 os.replace(QUEUE_PATH + ".bad", QUEUE_PATH + ".bad.old")
             os.replace(QUEUE_PATH, QUEUE_PATH + ".bad")
         except OSError:
-            pass
+            return not os.path.exists(QUEUE_PATH)
+        return True
 
     def _set_entries_aside(self, bad: list):
         """Keep damaged entries, as they are, in queue.json.bad, next to those already in it."""
@@ -3788,23 +3957,36 @@ class App(ctk.CTk):
             LOG.warning("damaged entries stay in queue.json:\n%s", traceback.format_exc())
             self._unread = bad
 
-    def _restore_queue(self):
+    def _restore_queue(self, late=False) -> bool:
         """Bring back the list from the last time: finished, failed and paused rows as they were, waiting
-        ones back in the queue (they start by themselves)."""
+        ones back in the queue (they start by themselves). False when the file can't be read or set aside right now,
+        because another program has it open: it is left as it is. `late`: a later try, with new rows in the list."""
+        self._restored = True
+        for pause in (0.1, 0.3, None):
+            try:
+                with open(QUEUE_PATH, "rb") as f:
+                    text = f.read()
+                break
+            except FileNotFoundError:
+                text = b'{"rows": []}'
+                break
+            except OSError:
+                if pause is None:
+                    if not late:
+                        LOG.warning("download list can't be read right now:\n%s", traceback.format_exc())
+                    return False
+                time.sleep(0 if late else pause)
         try:
-            with open(QUEUE_PATH, encoding="utf-8") as f:
-                data = json.load(f)
-            entries = data.get("rows") or []
+            entries = json.loads(text.decode("utf-8")).get("rows") or []
             if not isinstance(entries, list):
                 raise ValueError("no list of downloads in it")
-        except FileNotFoundError:
-            entries = []
         except Exception:  # noqa: BLE001 - a damaged file: start with an empty list, keep the file
             LOG.warning("download list could not be read; set aside as queue.json.bad:\n%s",
                         traceback.format_exc())
-            self._set_queue_aside()
+            if not self._set_queue_aside():
+                return False
             entries = []
-        bad, keys = [], set()
+        bad, keys, codes, adopted = [], set(), set(), False
         for e in within_limit(entries, lambda e: isinstance(e, dict) and e.get("status") in OVER)[0]:
             row = None
             try:
@@ -3816,21 +3998,34 @@ class App(ctk.CTk):
                         img.load()
                     except Exception:  # noqa: BLE001 - picture gone: the row shows a dark box
                         img = None
-                job = Job(self.next_id, v["url"], v["opts"], title=v["title"], cancel=threading.Event(),
-                          files=v["files"])
+                opts, status = v["opts"], v["status"]
+                job = Job(self.next_id, v["url"], opts, title=v["title"], cancel=threading.Event(), files=v["files"])
+                if v["raw"] is None and status != "done" and (status != "cancelled" or job.files):
+                    if opts.tag in codes:  # a copied entry: the files with that code are the first one's
+                        opts.tag, opts.resumed, job.files = engine.new_tag(), False, []
+                        v["progress"] = 0.0
+                    elif not opts.tag:  # from 1.9.0 or older
+                        engine.adopt_old_files(job)
+                        adopted = True
+                    codes.add(opts.tag)
                 row = self._enqueue(job, thumb=img, duration=v["duration"], size=v["size"], start=False,
                                     key=None if v["key"] in keys else v["key"], refresh=False)
                 keys.add(row.key)
-                if v["status"] == "queued":
+                row.raw = v["raw"]
+                if late:  # older than everything added since
+                    row.order += 10 ** 9
+                if status == "queued":
                     self.jobq.put(job)
                     continue
-                row.update_state(status=v["status"], detail=v["detail"], note=v["note"], filepath=v["filepath"],
+                row.update_state(status=status, detail=v["detail"], note=v["note"], filepath=v["filepath"],
                                  progress=v["progress"])
-                if v["status"] == "paused":
+                if status == "paused":
                     proc = engine.JobProcess(job)
                     proc.stage = v["stage"]
                     proc.paused = True
                     self.paused[job.id] = proc
+                elif status == "cancelled" and job.files:  # it couldn't be stopped before the app closed
+                    self._remove_files(row)
             except Exception:  # noqa: BLE001 - one bad entry never loses the rest, and isn't lost itself
                 LOG.warning("a saved download could not be restored; kept in queue.json.bad:\n%s",
                             traceback.format_exc())
@@ -3840,10 +4035,12 @@ class App(ctk.CTk):
                     row.destroy()
         if bad:
             self._set_entries_aside(bad)
-        self._restored = True
         if entries:
             LOG.info("restored %d download(s) from the last time", len(self.rows))
         self._refresh_tabs()
+        if adopted and not late:  # their files have other names now: the list has to know, whatever happens next
+            self._save_queue()
+        return True
 
     def _row_picture(self, jid, url):
         """A row added before its lookup finished gets its picture once the download reports it."""
@@ -3864,14 +4061,16 @@ class App(ctk.CTk):
             first = self._first.pop(job.id, None)
             if first is not None:  # tried again right after Cancel, whose clean-up is still going on
                 first.join(engine.CLEANUP_WAIT + 10)
-            if job.cancel.is_set():
+            proc = None
+            while proc is None and not job.cancel.is_set():
+                proc = self.active[job.id] = engine.JobProcess(job)
+                if self._closing:  # Quit stopped a download, which freed this thread: the next one waits
+                    self.active.pop(job.id, None)
+                    proc = None
+                    self._reopened.wait()  # usually for ever: the app ends
+            if proc is None:
                 self.events.put(("job", job.id, {"status": "cancelled", "detail": "Cancelled"}))
                 continue
-            proc = engine.JobProcess(job)
-            self.active[job.id] = proc
-            if self._closing:  # Quit stopped a download, which freed this thread: the next one waits for next time
-                self.active.pop(job.id, None)
-                return
             LOG.info("job #%d start: %s (%s, format=%s%s)", job.id, job.url, job.opts.mode,
                      job.opts.format_id or job.opts.quality, ", resumed" if job.opts.resumed else "")
 
@@ -3942,9 +4141,10 @@ class App(ctk.CTk):
                 elif kind == "stuck":  # Windows couldn't end a download
                     row = self.rows.get(ev[1])
                     if row is not None and row.status in ACTIVE:
-                        row.update_state(detail="It didn't stop. Please try again.")
+                        self._did_not_stop(row)
+                        self._refresh_tabs()
                 elif kind == "second_start":  # the app was started again: this is its window
-                    if not self._closing:
+                    if not self._closing or self._asking():
                         try:
                             self._come_forward()
                         finally:

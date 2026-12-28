@@ -272,6 +272,28 @@ def added_before_it_was_read(t):
 
 
 @check
+def another_codec_is_another(t):
+    """"1080p, H.264" added before the lookup, then the 1080p VP9 version picked by hand: two different files."""
+    t.engine.JobProcess = Held
+    a = t.start()
+    job = t.engine.Job(a.next_id, URL, t.engine.Options(out_dir=a._collect_options().out_dir, quality="1080p"), title="",
+                       cancel=threading.Event())
+    a._enqueue(job)
+    both = info(1080)
+    vp9 = {**both["analysis"]["versions"][0], "vid": "248", "aid": "251", "family": "VP9", "merge": None}
+    both["analysis"]["versions"].append(vp9)
+    a._set_url_text(URL)
+    a._last_text = URL  # no lookup
+    a._show_info(URL, both, None)
+    a._pick_version(a.versions["1080p"][0])
+    a._download()
+    assert len(a.rows) == 1, "its H.264 version is what the first one makes"
+    a._pick_version(a.versions["1080p"][1])
+    a._download()
+    assert len(a.rows) == 2, a.p_state.cget("text")
+
+
+@check
 def nothing_that_small(t):
     """No version as small as the chosen resolution: the smallest there is, SDR before HDR."""
     a = t.start()
@@ -644,6 +666,75 @@ def question_before_update(t):
     t.row("cut").update_state(status="queued")
     said = asked()
     assert "resume" not in said and "parts" not in said and "are kept" in said, said
+
+
+def update_ready(t):
+    """The app with a download going on and an update that is ready; what it does is written to `did`."""
+    t.engine.JobProcess = Held
+    a = t.start()
+    row, did = t.add("V", files=[t.path("V.part")]), []
+    t.wait("it", lambda: row.status == "downloading")
+    t.write("setup.exe", "x")
+    a.app_dl = ("ready", "9.9.0", t.path("setup.exe"))
+    a._update_info = lambda: {}
+    t.app.appinfo.verify_installer = lambda *_: True
+
+    def popen(cmd, **k):
+        did.append((cmd[1], Held.now, [r["status"] for r in t.read("queue.json")["rows"]]))
+    t.app.subprocess.Popen = popen
+    t.app.os._exit = lambda code: did.append("left")
+    a.destroy = lambda: None
+    a.restart_to_update()
+    a._confirm_update = next(w for w in a.winfo_children() if isinstance(w, t.app.ConfirmDialog))
+    return a, row, did
+
+
+@check
+def update_stops_first(t):
+    """Restart to update: the downloads stop, the list is saved as it is then, and only then the installer starts."""
+    a, row, did = update_ready(t)
+    a._confirm_update.confirm_btn.invoke()
+    assert did == [("/UPDATE", 0, ["paused"]), "left"], did
+
+
+@check
+def update_not_saved(t):
+    """The list can't be saved at the end: no installer without "Update anyway", and otherwise all goes on."""
+    a, row, did = update_ready(t)
+    t.add("W"), t.add("X")
+    t.wait("the second", lambda: t.rows()["W"] == "downloading")
+    a._save_queue()
+    os.mkdir(t.path("queue.json.tmp"))
+    a._confirm_update.confirm_btn.invoke()
+    ask = a._quit_dialog
+    said = ask.body.cget("text")
+    assert did == [] and Held.now == 0 and "can't be saved" in said and "go on" in said, (did, Held.now, said)
+    assert ask.confirm_btn.cget("text") == "Update anyway"
+    a._on_close()
+    assert a._quit_dialog is ask, "asked twice"
+    ask.keep_btn.invoke()
+    t.wait("both to go on", lambda: list(t.rows().values()) == ["downloading", "downloading", "queued"])
+    assert run("V").job.files == [t.path("V.part")] and run("V").job.opts.resumed, "it started from zero"
+    run("W").go.set()
+    t.wait("the third", lambda: t.rows()["X"] == "downloading")
+    assert did == []
+    a.restart_to_update()
+    next(w for w in a.winfo_children() if isinstance(w, t.app.ConfirmDialog)).confirm_btn.invoke()
+    a._quit_dialog.confirm_btn.invoke()
+    assert len(did) == 2 and did[0][:2] == ("/UPDATE", 0) and did[1] == "left", did
+
+
+@check
+def update_does_not_start(t):
+    """The installer can't be started: the app is still there, and its downloads go on."""
+    a, row, did = update_ready(t)
+
+    def popen(cmd, **k):
+        raise OSError("made to fail")
+    t.app.subprocess.Popen = popen
+    a._confirm_update.confirm_btn.invoke()
+    t.wait("it to go on", lambda: row.status == "downloading")
+    assert did == [] and a.app_dl[0] == "failed" and not a._closing, (did, a.app_dl)
 
 
 @check
@@ -1269,6 +1360,7 @@ def failed_leaves_nothing(t):
     t.write("queue.json", {"version": 1, "rows": [{"key": "0" * 32, "url": URL, "title": "V", "opts": {
         "out_dir": t.data}, "status": "error", "detail": "x", "files": [part]}]})
     t.start()
+    part = part.replace("]", f" {t.row('V').job.opts.tag}]")  # a list of 1.9.0: the file gets the download's new code
     t.a._clear_finished()
     t.settle(0.3)
     assert t.rows() == {"V": "error"} and os.path.exists(part + ".part")
@@ -1295,22 +1387,66 @@ def try_again_after_cancel(t):
 
 @check
 def cannot_be_stopped(t):
-    """A download that Windows can't end says so, and can be cancelled once more."""
+    """A download that Windows can't end says so, still counts as running, and can be cancelled once more; also when it
+    started so recently that its row still says "queued"."""
     t.engine.JobProcess = Held
     a = t.start()
-    row = t.add("V")
+    real = Held.stop
+    for title, status in (("V", "downloading"), ("W", "queued")):
+        row = t.add(title)
+        if status == "queued":
+            end = time.time() + 10
+            while not any(r.job.title == title for r in Held.runs) and time.time() < end:
+                time.sleep(0.02)  # the window doesn't get to its events
+        else:
+            t.wait("it", lambda: row.status == status)
+        assert row.status == status
+        go = threading.Event()
+        Held.stop = lambda self, pause=False: not go.wait(10)
+        a._cancel_row(row)
+        t.settle()
+        assert row.status in t.app.ACTIVE and row.pct.cget("text") == "Stopping…", (row.status, row.pct.cget("text"))
+        go.set()
+        t.wait("the row to say so", lambda: "couldn't be stopped" in row.msg.cget("text"), 5)
+        assert row in a._busy_rows(), "Quit wouldn't mention it"
+        Held.stop = real
+        a._cancel_row(row)
+        t.wait("it to be cancelled", lambda: row.status == "cancelled", 5)
+        assert not row.msg.winfo_manager(), row.msg.cget("text")
+
+
+@check
+def cannot_be_stopped_at_quit(t):
+    """Cancelled, but it doesn't stop before the app ends: its unfinished files are remembered, and go next time."""
+    import app
+    app.QUIT_WAIT = 1
+    t.engine.JobProcess = Held
+    part = t.path("V [k3Lr9Q2vX0M p0123456789ab].f137.mp4")
+    open(part + ".part", "w").close()
+    a = t.start()
+    row = t.add("V", files=[part])
+    row.job.opts.tag = "p0123456789ab"
     t.wait("it", lambda: row.status == "downloading")
-    real, Held.stop = Held.stop, lambda self, pause=False: False
+    Held.stop = lambda self, pause=False: time.sleep(20)
     a._cancel_row(row)
-    t.wait("the row to say so", lambda: "didn't stop" in row.speed.cget("text"), 5)
-    Held.stop = real
-    a._cancel_row(row)
-    t.wait("it to be cancelled", lambda: row.status == "cancelled", 5)
+    a._quit_now()  # ends this process
+
+
+def goes_next_time(t):
+    saved = t.read("queue.json")["rows"]
+    assert [(r["status"], len(r["files"])) for r in saved] == [("cancelled", 1)], saved
+    t.start()
+    t.wait("its file to go", lambda: not os.path.exists(t.path("V [k3Lr9Q2vX0M p0123456789ab].f137.mp4.part")), 5)
+    assert t.rows() == {"V": "cancelled"}
+
+
+CHECKS["cannot_be_stopped_at_quit"] += (goes_next_time,)
 
 
 @check
 def resume_then_cancel(t):
-    """Cancel removes a paused download's unfinished file, also while it waits to go on."""
+    """Cancel removes a paused download's unfinished file, also while it waits to go on. (It is one of 1.9.0: it gets
+    a code of its own as the list is opened.)"""
     part = t.path("V - 1080p [k3Lr9Q2vX0M].f137.mp4")  # the video of URL
     other = t.path("Someone else.mp4.part")
     for p in (part + ".part", other):
@@ -1319,6 +1455,10 @@ def resume_then_cancel(t):
                                                    "status": "paused", "progress": 0.4, "files": [part]}]})
     real = t.engine.JobProcess
     t.start()
+    code = t.row("V").job.opts.tag
+    part = part.replace("]", f" {code}]")
+    assert code and os.path.exists(part + ".part"), os.listdir(t.data)
+    assert t.read("queue.json")["rows"][0]["files"] == [part], "a crash now would lose the unfinished file"
     t.engine.JobProcess = Held
     t.add("a"), t.add("b")  # both places taken
     t.wait("two running", lambda: len(Held.runs) == 2)
@@ -1359,35 +1499,52 @@ def cancel_as_it_starts(t):
 
 @check
 def damaged_entries(t):
-    """Damaged entries in a list that can be read otherwise: kept in queue.json.bad, never started."""
+    """Damaged entries in a list that can be read otherwise. Without a link: kept in queue.json.bad. With a link, but
+    options the app can't have written: shown as failed, never started, and saved again exactly as they were."""
     good = {"key": "0" * 32, "url": URL, "title": "good", "opts": {"out_dir": t.data}, "status": "done",
             "progress": 1, "detail": "Done"}
     opts = good["opts"]
-    bad = [{**good, "title": f"bad {i}", "status": "queued", **x} for i, x in enumerate((
-        {"url": 5}, {"url": None}, {"url": "C:/Users"}, {"opts": None}, {"opts": {}}, {"opts": {**opts, "mode": 3}},
-        {"opts": {**opts, "sub_langs": "en"}}, {"opts": {**opts, "tag": "*"}}, {"opts": {**opts, "playlist": "no"}},
-        {"opts": {**opts, "mode": "audio", "audio_format": "exe"}}))] + ["text", None, [1]]
+    bad = [{**good, "status": "queued", **x} for x in ({"url": 5}, {"url": None}, {"url": "C:/Users"})]
+    bad += ["text", None, [1]]
+    odd = [{**good, "key": f"{i:032x}", "title": f"odd {i}", "status": "queued", "opts": x} for i, x in enumerate((
+        None, {}, *({**opts, **x} for x in (
+            {"mode": 3}, {"mode": "both"}, {"sub_langs": "en"}, {"sub_langs": ["../x"]}, {"tag": "*"}, {"playlist": "no"},
+            {"playlist": True}, {"mode": "audio", "audio_format": "exe"}, {"quality": "9999p"}, {"codec": "x"},
+            {"audio_bitrate": "9"}, {"cookies": "nobody"}, {"merge": "exe"}, {"format_id": "best/[x]"}, {"height": -1},
+            {"parts": ["12"]}, {"parts": [[1, 2, 3]]}, {"parts": [["1", "5"]]}, {"parts": [[5, 1]]},
+            {"parts": [[-3, 5]]}, {"parts": [[1, 5], [3, 9]]}, {"parts": [[1, 1.2]]},
+            {"parts": [[20 * i, 20 * i + 5] for i in range(11)]}))), start=16)]
     fine = [{**good, "key": "1" * 32, "title": "waiting", "status": "queued", "files": [1, None], "size": 7,
-             "progress": "x", "duration": "long", "thumb": 3, "filepath": 9, "stage": [], "detail": None},
+             "progress": "x", "duration": "long", "thumb": 3, "filepath": 9, "stage": [], "detail": None,
+             "opts": {**opts, "parts": [[1, 5.5], [7, 12.345]], "format_id": "137+140", "height": 1080}},
             {**good, "key": "../../x", "title": "from the future", "status": "sleeping"},
-            {**good, "title": "same key"}]
+            {**good, "title": "same key"}, {**good, "key": "2" * 32, "title": "old playlist",
+                                            "opts": {**opts, "playlist": True}}]
     t.engine.JobProcess = Held
-    t.write("queue.json", {"version": 1, "rows": [good] + bad + fine})
+    t.write("queue.json", {"version": 1, "rows": [good] + bad + odd + fine})
     a = t.start()
     t.wait("the one that waits", lambda: Held.runs)
     t.settle(0.6)
     assert [r.job.title for r in Held.runs] == ["waiting"], [r.job.title for r in Held.runs]
-    assert t.rows() == {"good": "done", "waiting": "downloading", "from the future": "error", "same key": "done"}, \
-        t.rows()
+    assert t.rows() == {"good": "done", **{e["title"]: "error" for e in odd}, "waiting": "downloading",
+                        "from the future": "error", "same key": "done", "old playlist": "done"}, t.rows()
     assert t.row("waiting").job.files == [] and "Try again" in t.row("from the future").detail_text
-    assert len({r.key for r in a.rows.values()}) == 4 and all(len(r.key) == 32 for r in a.rows.values())
+    assert len({r.key for r in a.rows.values()}) == len(a.rows) and all(len(r.key) == 32 for r in a.rows.values())
     assert t.read("queue.json.bad")["rows"] == bad
-    assert a._save_queue() and len(t.read("queue.json")["rows"]) == 4
+    assert a._save_queue()
+    saved = t.read("queue.json")["rows"]
+    assert len(saved) == 5 + len(odd) and [e for e in saved if e["title"].startswith("odd")] == odd
+    n = len(a.rows)
+    a._retry_row(t.row("odd 20"))
+    assert len(a.rows) == n and a._url_text() == URL, "started with options nobody chose"
+    a._remove_row(t.row("odd 20"))
+    assert a._save_queue() and len(t.read("queue.json")["rows"]) == 4 + len(odd)
 
 
 def damaged_entries_again(t):
     """What can't be set aside stays in the list; a whole damaged file from before is kept too."""
     data = t.read("queue.json")
+    assert len([e for e in data["rows"] if e["title"].startswith("odd")]) > 20
     data["rows"].append({"url": 5})
     t.write("queue.json", data)
     t.write("queue.json.bad", "half a fi")
@@ -1410,6 +1567,54 @@ def saved_rows(t, *statuses):
     return [{"key": f"{i:032x}", "url": URL + str(i), "title": f"r{i}", "opts": {"out_dir": t.data}, "status": s,
              "progress": 1, "detail": "x", "files": [t.path(f"r{i}.mp4")] if s in ("paused", "error") else []}
             for i, s in enumerate(statuses)]
+
+
+@check
+def copied_entry(t):
+    """The same code twice in the list: the second download gets one of its own, starts from zero, and never touches
+    the first one's files."""
+    part = t.path("V [k3Lr9Q2vX0M p0123456789ab].f137.mp4")
+    open(part + ".part", "w").close()
+    row = {"url": URL, "status": "paused", "progress": 0.4, "files": [part],
+           "opts": {"out_dir": t.data, "tag": "p0123456789ab"}}
+    t.write("queue.json", {"version": 1, "rows": [{**row, "key": "1" * 32, "title": "first"},
+                                                  {**row, "key": "2" * 32, "title": "second"}]})
+    a = t.start()
+    first, second = t.row("first").job, t.row("second").job
+    assert first.opts.tag == "p0123456789ab" and first.files == [part]
+    assert second.opts.tag not in ("", first.opts.tag) and second.files == [], second
+    a._cancel_row(t.row("second"))
+    t.wait("its clean-up", lambda: not any(x.is_alive() for x in a._stopping))
+    assert os.path.exists(part + ".part"), "it removed the first one's file"
+    a._cancel_row(t.row("first"))
+    t.wait("the first one's clean-up", lambda: not os.path.exists(part + ".part"), 5)
+
+
+@check
+def list_in_use(t):
+    """Another program has queue.json open as the app starts: said so, never replaced, and there as soon as it can be
+    read."""
+    import ctypes
+    t.engine.JobProcess = Held
+    t.write("queue.json", {"version": 1, "rows": saved_rows(t, "done", "queued")})
+    before = t.read("queue.json")
+    k32 = ctypes.WinDLL("kernel32")
+    k32.CreateFileW.restype = ctypes.c_void_p
+    held = k32.CreateFileW(ctypes.c_wchar_p(t.path("queue.json")), 0x80000000, 0, None, 3, 0, None)  # shared with nobody
+    assert held not in (None, ctypes.c_void_p(-1).value)
+    a = t.start()
+    t.settle()
+    assert t.rows() == {} and a.save_lbl.winfo_ismapped() and "can't be opened" in a.save_lbl.cget("text")
+    t.add("new")
+    assert a._save_queue() is False
+    k32.CloseHandle(ctypes.c_void_p(held))
+    assert t.read("queue.json") == before and not os.path.exists(t.path("queue.json.bad"))
+    assert a._save_queue() is True
+    assert [r["title"] for r in t.read("queue.json")["rows"]] == ["r0", "r1", "new"]
+    t.wait("the waiting one", lambda: t.rows() == {"new": "downloading", "r0": "done", "r1": "downloading"})
+    t.settle()
+    assert not a.save_lbl.winfo_ismapped()
+    assert a._save_queue() and len(t.read("queue.json")["rows"]) == 3, "read in twice"
 
 
 @check
@@ -1447,28 +1652,52 @@ def saving_fails(t):
     assert a.save_lbl.winfo_ismapped() and "can't be saved" in a.save_lbl.cget("text")
     assert a._queue_save, "it isn't tried again"
     left = []
-    a._quit_now = lambda: left.append(1)
+    t.app.os._exit = lambda code: left.append(1)
+    a.destroy = lambda: None
     a._on_close()
+    a._quit_dialog.confirm_btn.invoke()  # it is still running: Quit
     ask = a._quit_dialog
     assert not left and "isn't saved" in ask.winfo_children()[0].winfo_children()[0].cget("text")
     a._on_close()
     assert a._quit_dialog is ask, "asked twice"
-    ask.keep_btn.invoke()
-    assert not left and not ask.winfo_exists()
-    a._on_close()
+    ask.destroy()  # Esc or its ×
+    t.wait("it to go on", lambda: t.rows()["V"] == "downloading")
+    assert not left
+    a._quit_now()
     a._quit_dialog.confirm_btn.invoke()
     assert left == [1], "Quit anyway asked again"
-    a.leave_when_saved(lambda: left.append(2), "Update anyway")
-    assert left == [1]
-    a._quit_dialog.confirm_btn.invoke()
-    assert left == [1, 2]
+    a._carry_on()
     assert t.read("queue.json") == before
     os.rmdir(t.path("queue.json.tmp"))
     assert a._save_queue() is True
     t.settle()
     assert not a.save_lbl.winfo_ismapped()
-    a.leave_when_saved(lambda: left.append(3))
-    assert left == [1, 2, 3], "nothing to ask"
+
+
+@check
+def fails_only_at_the_end(t):
+    """The list could be saved until Quit stopped the downloads: the last save is the one that counts."""
+    t.engine.JobProcess = Held
+    a = t.start()
+    t.add("V")
+    t.wait("it", lambda: t.rows()["V"] == "downloading")
+    assert a._save_queue()
+    left, real = [], a._stop_everything
+    t.app.os._exit = lambda code: left.append(1)
+    a.destroy = lambda: None
+
+    def stop():
+        real()
+        os.mkdir(t.path("queue.json.tmp"))
+    a._stop_everything = stop
+    a._quit_now()
+    assert not left and a._quit_dialog.winfo_exists(), "left without its last state"
+    os.rmdir(t.path("queue.json.tmp"))
+    a._quit_dialog.keep_btn.invoke()
+    t.wait("it to go on", lambda: t.rows()["V"] == "downloading")
+    a._stop_everything = real
+    a._quit_now()
+    assert left == [1] and t.read("queue.json")["rows"][0]["status"] == "paused"
 
 
 @check
@@ -1561,6 +1790,33 @@ def clear_only_finished(t):
     a.clear_btn.invoke()
     t.settle()
     assert t.rows() == {"r0": "error", "r2": "paused"} and not a.clear_btn.winfo_ismapped(), t.rows()
+
+
+@check
+def finished_says_what(t):
+    """A finished row names the version that was made, not the one that was asked for."""
+    t.engine.JobProcess = Held
+    a = t.start()
+    opts = t.engine.Options(out_dir=t.data, format_id="137+140", merge="mp4", height=1080, family="H.264")
+    row = a._enqueue(t.engine.Job(a.next_id, URL, opts, title="V", cancel=threading.Event()))
+    t.wait("it", lambda: row.status == "downloading")
+    assert "1080p" in row.meta.cget("text")
+    run("V").finished = {"status": "done", "detail": "Done · 720p60 VP9 · 80 MB", "size": "80 MB",
+                         "filepath": t.path("V.webm")}
+    run("V").go.set()
+    t.wait("the end", lambda: row.status == "done")
+    said = row.meta.cget("text")
+    assert "720p60" in said and "VP9" in said and "1080p" not in said and "MP4" not in said, said
+    assert a._save_queue()
+
+
+def finished_says_what_later(t):
+    t.start()
+    t.settle()
+    assert "720p60" in t.row("V").meta.cget("text")
+
+
+CHECKS["finished_says_what"] += (finished_says_what_later,)
 
 
 @check
@@ -1951,6 +2207,7 @@ CHECKS["quit_right_after_cancel"] += (stayed_cancelled,)
 def inside(name, step, root) -> None:
     sys.path[:0] = [root, HERE]
     data = os.environ["YTDL_TEST_DATA_DIR"]
+    leave = os._exit  # a check can put a stand-in there
     try:
         CHECKS[name][step](T(data))
         code = 0
@@ -1959,7 +2216,7 @@ def inside(name, step, root) -> None:
         code = 1
     sys.stdout.flush()
     sys.stderr.flush()
-    os._exit(code)
+    leave(code)
 
 
 def main(argv) -> int:
