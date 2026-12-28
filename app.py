@@ -4613,7 +4613,16 @@ class App(ctk.CTk):
             return
         v, path = self.app_dl[1], self.app_dl[2]
         info = self._update_info()
-        if not appinfo.verify_installer(path, info.get("digest"), info.get("size")):
+        digest, size = info.get("digest"), info.get("size")
+
+        def still_good() -> bool:
+            """Still the release that was accepted, and still that very file? If not, say so and stay open."""
+            if self.app_dl != ("ready", v, path) or self._update_info().get("digest") != digest:
+                self._set_state("The update wasn't installed: the release changed meanwhile. See About.", AMBER)
+                self.open_about()
+                return False
+            if appinfo.verify_installer(path, digest, size):
+                return True
             LOG.warning("the installer for %s is no longer the right file; removed", v)
             try:
                 os.remove(path)
@@ -4622,9 +4631,12 @@ class App(ctk.CTk):
             self.app_dl = ("failed", v, "damaged")
             self._render_engine()
             self.open_about()
-            return
+            return False
 
         def start() -> bool:
+            # Stopping the downloads and a question can take any time: look again right before starting it.
+            if not still_good():
+                return False
             try:
                 # /UPDATE: the installer skips its welcome page, waits for this window to close, installs over
                 # this copy and opens the new version. Started on its own so it outlives this process. One string,
@@ -4641,7 +4653,8 @@ class App(ctk.CTk):
             LOG.info("restarting to update to %s", v)
             return True
 
-        self._quit_now(then=start)  # downloads are stopped and the list saved first
+        if still_good():  # not stopping the downloads for a file that can't be used
+            self._quit_now(then=start)  # downloads are stopped and the list saved first
 
     def _engine_checked(self, latest, err):
         if self.engine_state == "updating":
@@ -4703,7 +4716,8 @@ class App(ctk.CTk):
             # run.bat holds the same lock: never two of us changing .venv at once.
             lock = appinfo.lock_setup(sys.prefix)
             if lock is None:
-                why = "another setup or update of YT Downloader is running. Try again when it's done."
+                why = ("another setup or update of YT Downloader is running, or its folder can't be written to. "
+                       "Try again when it's done.")
                 self.events.put(("update", False, why, None))
                 return
             try:
@@ -4715,17 +4729,20 @@ class App(ctk.CTk):
             no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             why = ""
             try:
-                if not all([engine.kill_tree(p) or p.poll() is not None for p in lookups]):  # or gone already
+                # Asked twice: the first answer can be "no" only because another thread was ending it too.
+                if not all([engine.kill_tree(p) or engine.kill_tree(p) for p in lookups]):
                     raise RuntimeError("a lookup didn't stop. Try again in a moment.")
-                # In a job object: pip can't go on after this app is gone. run.bat then repairs what's half done.
+                # Only in a job object: pip can't go on after this app is gone. run.bat then repairs what's half done.
                 pip = winjob.start([py, "-m", "pip", "install", "-U", "-q", "yt-dlp[default]", "deno"],
                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace",
                                    creationflags=no_window)
                 try:
+                    if pip.group is None:
+                        raise RuntimeError("this PC didn't let it start safely. run.bat also updates the engine.")
                     err = pip.communicate(timeout=300)[1]
-                except subprocess.TimeoutExpired:
-                    engine.kill_tree(pip)
-                    raise
+                finally:
+                    while not engine.kill_tree(pip):  # the lock and the closed gate stay until all of it is gone
+                        LOG.warning("engine update: pip hasn't stopped yet")
                 if pip.returncode != 0:
                     why = (err.strip().splitlines() or ["unknown reason"])[-1][:160]
             except Exception as e:  # noqa: BLE001

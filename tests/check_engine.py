@@ -2568,6 +2568,10 @@ def setup_problems_found():
     again = appinfo.lock_setup(venv)
     assert again
     appinfo.unlock_setup(again)
+    # A lock that can't be had for any other reason is no lock either.
+    venv = os.path.join(tempfile.mkdtemp(dir=TMP), ".venv")
+    os.mkdir(venv + ".lock")
+    assert appinfo.lock_setup(venv) is None
 
 
 # A small program that stands in for python.exe, py.exe, pythonw.exe, winget.exe, makensis.exe, deno.exe and
@@ -2762,6 +2766,21 @@ def run_bat_setup():
     free = appinfo.lock_setup(b.venv)
     assert free, "the lock stays after run.bat is done"
     appinfo.unlock_setup(free)
+
+    import subprocess  # a folder nothing can be written to: a working environment still starts, at once
+    b = _Bat(*files)
+    b.have_venv("full", "loads", stamp=old_day)
+    everyone = "*S-1-1-0"
+    subprocess.run(["icacls", b.app, "/deny", everyone + ":(OI)(CI)(WD,AD)"], capture_output=True, check=True)
+    try:
+        t0 = time.time()
+        code, out, asked = b.run("run.bat")
+        assert code == 0 and "pythonw " in asked and "-m pip" not in asked and time.time() - t0 < 30, (out, asked)
+        os.remove(os.path.join(b.state, "loads"))  # one that doesn't load: said, not set up
+        code, out, asked = b.run("run.bat", launches=False)
+        assert code == 1 and "can't be written" in out and "-m pip" not in asked, (code, out, asked)
+    finally:
+        subprocess.run(["icacls", b.app, "/remove:d", everyone], capture_output=True)
 
     b = _Bat(*files)  # setup that stopped halfway: python is there, the libraries are not
     b.have_venv()
