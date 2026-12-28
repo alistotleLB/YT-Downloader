@@ -2104,6 +2104,17 @@ def keep_open_while_stopping(t):
     t.wait("the pause", lambda: t.rows()["V"] == "paused", 5)
     t.settle()
     assert run("V") is second and t.rows()["V"] == "paused", "it went on although it was paused"
+    # and once more, paused by hand just before Quit
+    a._retry_row(t.row("V"), resume=True)
+    t.wait("it", lambda: t.rows()["V"] == "downloading")
+    third = run("V")
+    a._pause_row(t.row("V"))
+    a._quit_now()
+    a._quit_dialog.keep_btn.invoke()
+    third.go.set()
+    t.wait("the pause", lambda: t.rows()["V"] == "paused", 5)
+    t.settle()
+    assert run("V") is third and t.rows()["V"] == "paused", "it went on although it was paused"
     Held.stop = real
 
 
@@ -2470,6 +2481,7 @@ def quit_and_reopen(t):
     t.wait("two running", lambda: len(Held.runs) == 2)
     t.wait("their rows", lambda: t.rows()["finishing"] == "downloading")
     run("paused").files.append(t.path("p.mp4"))
+    t.row("paused").job.opts.tag = "p0123456789ab"  # as every new download has
     t.row("finishing").update_state(status="processing", detail="Merging")
     t.add("waiting")
     t.add("done"), t.add("failed")

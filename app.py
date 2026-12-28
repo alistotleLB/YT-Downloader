@@ -1959,7 +1959,7 @@ class App(ctk.CTk):
         self._list_in_use = False  # queue.json couldn't be read: it isn't replaced before that has worked
         self._reopened = threading.Event()  # cleared while the app is closing: no download starts
         self._reopened.set()
-        self._stopped: list = []  # (row, what it was doing) that Quit stopped, see _carry_on
+        self._stopped: list = []  # (row, what it was doing, goes on after all) that Quit stopped, see _carry_on
         self._cant_ask = False  # the question about an unsaved list failed once
         self.report_callback_exception = self._tk_error
         threading.excepthook = lambda a: LOG.error("thread error:\n%s", "".join(
@@ -3112,7 +3112,7 @@ class App(ctk.CTk):
                     "lost: downloads you just added are gone, and finished ones may start again next time.")
             if self._stopped:
                 body += " If you keep the app open, your downloads go on."
-            for row, _was in self._stopped:
+            for row, *_ in self._stopped:
                 self._show_row(row, status=row.status)
             self._quit_dialog = ConfirmDialog(
                 self, "Your list isn't saved", body, "Keep it open",
@@ -3133,20 +3133,20 @@ class App(ctk.CTk):
         self._closing = False
         self._reopened.set()
         stopping = []
-        for row, was in stopped:
+        for row, was, goes_on in stopped:
             if row.job.id in self.active:
                 stopping.append(row)
-                if row.job.cancel.is_set():
-                    self._did_not_stop(row, was)
-                else:
+                if goes_on:
                     self._go_on.add(row.job.id)
                     self._show_row(row, status=was)
+                else:
+                    self._did_not_stop(row, was)
         try:
             self._poll_once()  # the last reports of the others
         except Exception:  # noqa: BLE001
             LOG.error("last events failed:\n%s", traceback.format_exc())
-        for row, _was in stopped:
-            if row not in stopping:
+        for row, _was, goes_on in stopped:
+            if goes_on and row not in stopping:
                 self._start_again(row)
         self._refresh_tabs()
 
@@ -3200,7 +3200,7 @@ class App(ctk.CTk):
             self._poll_once()  # what the downloads reported in the last moment, "done" above all
         except Exception:  # noqa: BLE001
             LOG.error("last events failed:\n%s", traceback.format_exc())
-        self._go_on.clear()
+        going_on, self._go_on = self._go_on, set()
         self._stopped, plan, waits = [], [], list(self._stopping)
         for jid, proc in list(self.active.items()):
             row = self.rows.get(jid)
@@ -3212,7 +3212,8 @@ class App(ctk.CTk):
                 after, pause = "queued" if row.status in ("fetching", "queued") else "paused", True
             if row is not None:
                 plan.append((row, proc, after))
-                self._stopped.append((row, "fetching" if row.status == "queued" else row.status))
+                self._stopped.append((row, "fetching" if row.status == "queued" else row.status,
+                                      after != "cancelled" and (jid in going_on or not proc.paused)))  # not by hand
             waits.append(threading.Thread(target=proc.stop, kwargs={"pause": pause}, daemon=True))
             waits[-1].start()
         for t in waits:
