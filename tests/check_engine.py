@@ -1,7 +1,7 @@
 """Checks for engine.py. No window opens.
 
     .venv\\Scripts\\python.exe tests\\check_engine.py              all offline checks (no internet)
-    .venv\\Scripts\\python.exe tests\\check_engine.py --only names one check
+    .venv\\Scripts\\python.exe tests\\check_engine.py --only names one check (or a,b,c)
     .venv\\Scripts\\python.exe tests\\check_engine.py --live       also real downloads from YouTube and TikTok (needs internet)
 """
 from __future__ import annotations
@@ -37,6 +37,7 @@ def file_name(opts: Options, **info) -> str:
     base.update(info)
     o = engine.build_ydl_opts(opts)
     with yt_dlp.YoutubeDL({"outtmpl": o["outtmpl"], "quiet": True, "windowsfilenames": True}) as y:
+        engine.literal_names(y)
         return os.path.basename(y.prepare_filename(base)) if not opts.playlist else \
             os.path.relpath(y.prepare_filename(base), opts.out_dir)
 
@@ -64,6 +65,36 @@ def names():
     p = file_name(Options(out_dir="X:/out", playlist=True, title="Ignored"), playlist_title="L", playlist_index=1)
     assert p == os.path.join("L", "001 - Same title - 1080p [abc123].mp4"), p
     assert engine.safe_title("  ..  ") == "" and len(engine.safe_title("é" * 200).encode()) <= 150
+
+
+TAG = "p0123456789ab"
+
+
+@check
+def names_with_code():
+    """The download's own code is in every name on the way, also for parts, and only a real code counts."""
+    a = file_name(Options(out_dir="X:/out", tag=TAG))
+    assert a == f"Same title - 1080p [abc123 {TAG}].mp4", a
+    assert file_name(Options(out_dir="X:/out", tag=TAG, mode="audio"), ext="mp3") == f"Same title [abc123 {TAG}].mp3"
+    p = file_name(Options(out_dir="X:/out", tag=TAG, parts=[[2, 4]]))
+    assert p == f"Same title - 0m02s to 0m04s - 1080p [abc123 {TAG}].mp4", p
+    assert file_name(Options(out_dir="X:/out", tag="..")) == "Same title - 1080p [abc123].mp4"
+    assert engine.job_tag(Options(tag=engine.new_tag())) and engine.new_tag() != engine.new_tag()
+
+
+@check
+def names_literal():
+    """The folder and the user's title are taken as they are, whatever they contain."""
+    os.environ["YTDLCHECK"] = "REPLACED"
+    folder, title = "X:/50% off %YTDLCHECK% $YTDLCHECK ~ %(title)s $$YTDLCHECK", "$YTDLCHECK 100% %YTDLCHECK% ${YTDLCHECK} %(id)s"
+    for o in (Options(out_dir=folder, title=title, date_in_name=True), Options(out_dir=folder, title=title, tag=TAG),
+              Options(out_dir=folder, title=title, parts=[[1, 3]], tag=TAG, mode="audio"), Options(out_dir="~")):
+        ydl = engine.build_ydl_opts(o)
+        with yt_dlp.YoutubeDL({"outtmpl": ydl["outtmpl"], "quiet": True, "windowsfilenames": True}) as y:
+            engine.literal_names(y)
+            got = y.prepare_filename({"id": "abc", "title": "T $YTDLCHECK", "ext": "mp4", "upload_date": "20261203"})
+        assert got.startswith(o.out_dir.replace("/", os.sep) + os.sep) and "REPLACED" not in got, got
+        assert not o.title or title in os.path.basename(got), got
 
 
 @check
@@ -147,16 +178,17 @@ def names_date():
     assert au == "2025-01-01 - My cut [abc123].mp4", au
 
 
-def tidy(folder, base, info, audio=False, subs=()):
+def tidy(folder, base, info, audio=False, subs=(), tag=""):
     """Run the last download step on a file made in `folder`; returns the folder's sorted file names."""
     path = os.path.join(folder, base)
-    open(path, "w").close()
+    with open(path, "w") as fh:
+        fh.write("x")
     req = {}
     for lang in subs:
         sp = os.path.splitext(path)[0] + f".{lang}.srt"
         open(sp, "w").close()
         req[lang] = {"filepath": sp}
-    pp = engine.TidyNamePP(audio=audio)
+    pp = engine.TidyNamePP(audio=audio, tag=tag)
     _, out = pp.run({"filepath": path, "requested_subtitles": req, **info})
     assert out["filepath"] == pp.final[-1]
     return sorted(os.listdir(folder))
@@ -187,6 +219,19 @@ def tidy_names():
 
 
 @check
+def tidy_names_with_code():
+    f = tempfile.mkdtemp(dir=TMP)
+    size = {"height": 1080, "width": 1920}
+    assert tidy(f, f"T [live] - 1080p [x {TAG}].mp4", {"id": "x", **size}, subs=["en"], tag=TAG) == \
+        ["T [live] - 1080p.en.srt", "T [live] - 1080p.mp4"]
+    assert f"T [live] - 1080p (2).mp4" in tidy(f, f"T [live] - 1080p [x {TAG}].mp4", {"id": "x", **size}, tag=TAG)
+    assert "Dance - 1080p.mp4" in tidy(f, f"Dance - 1920p [7 {TAG}].mp4", {"id": "7", "height": 1920, "width": 1080},
+                                       tag=TAG)
+    # A file of an older version, without a code, still gets its tidy name.
+    assert "Old.mp4" in tidy(f, "Old [x].mp4", {"id": "x"})
+
+
+@check
 def tiktok_links():
     video = ("https://www.tiktok.com/@some.one/video/7312345678901234567?is_from_webapp=1",
              "https://vm.tiktok.com/ZMabc123/", "https://www.tiktok.com/t/ZTabc/", "https://m.tiktok.com/v/7312.html")
@@ -201,6 +246,67 @@ def tiktok_links():
     assert engine.tiktok_link_problem("https://www.youtube.com/@channel") is None
     assert engine.extract_url("look: tiktok.com/@a/video/1 !") == "https://tiktok.com/@a/video/1"
     assert engine.site_name("https://youtu.be/x") == "YouTube"
+
+
+@check
+def link_problems():
+    """Links to many videos are turned away before anything is looked up; every kind of link to one video passes."""
+    vid = "jNQXAC9IVRw"
+    for u in (f"https://www.youtube.com/watch?v={vid}", f"https://youtu.be/{vid}?t=3", f"https://m.youtube.com/shorts/{vid}",
+              f"https://www.youtube.com/live/{vid}?si=x", f"https://www.youtube.com/embed/{vid}",
+              f"https://www.youtube.com/watch?v={vid}&list=PL1", f"https://youtu.be/{vid}?list=PL1",
+              "https://www.youtube.com/@name/live", "https://www.youtube.com/clip/Ugkx", "https://example.com/@name",
+              "https://vm.tiktok.com/ZMabc123/", f"https://www.youtube.com/attribution_link?u=/watch"):
+        assert engine.link_problem(u) is None, (u, engine.link_problem(u))
+    lists = ["https://www.youtube.com/" + x for x in (
+        "@name", "@name/videos", "@name/shorts?view=0", "channel/UCabc", "channel/UCabc/streams", "c/Name", "user/name",
+        "SomeName", "results?search_query=cats", "hashtag/cats", "feed/subscriptions", "", "playlist?list=PL1")]
+    for u in (*lists, "https://www.tiktok.com/@some.one"):
+        assert engine.link_problem(u) == engine.MANY_VIDEOS, u
+    assert engine.link_problem("https://www.tiktok.com/@a/photo/7312") == engine.TIKTOK_PHOTO
+    assert engine.link_problem("https://www.youtube.com/playlist?list=PL1", playlists=True) is None
+    for call in (lambda: engine.fetch_info("https://www.youtube.com/@name"),):  # never goes online for it
+        try:
+            call()
+            raise AssertionError("looked up")
+        except engine.DownloadError as e:
+            assert engine.friendly_error(e) == engine.MANY_VIDEOS, e
+    ev = []
+    engine.run_job(Job(1, "https://www.youtube.com/@name", Options(out_dir=tempfile.mkdtemp(dir=TMP))),
+                   lambda **k: ev.append(k))
+    assert ev[-1]["status"] == "error" and ev[-1]["detail"] == engine.MANY_VIDEOS, ev
+
+
+@check
+def link_identity():
+    vid, f = "jNQXAC9IVRw", engine.same_video
+    for u in (f"https://www.youtube.com/watch?v={vid}", f"http://youtu.be/{vid}?si=abc", f"youtube.com/shorts/{vid}",
+              f"https://music.youtube.com/watch?list=PL1&v={vid}&t=4s", f"https://www.youtube-nocookie.com/embed/{vid}",
+              f" https://m.youtube.com/live/{vid}/ "):
+        assert f(u) == "youtube:" + vid, (u, f(u))
+    for u in ("https://www.tiktok.com/@some.one/video/7312345678901234567?is_from_webapp=1",
+              "https://m.tiktok.com/v/7312345678901234567.html", "https://www.tiktok.com/embed/v2/7312345678901234567"):
+        assert f(u) == "tiktok:7312345678901234567", (u, f(u))
+    for u in ("https://vm.tiktok.com/ZMabc123/", "https://example.com/watch?v=jNQXAC9IVRw", "https://youtu.be/short",
+              "https://[broken", ""):
+        assert f(u) == u, (u, f(u))
+    names_ = [engine.site_name(u) for u in ("https://youtu.be/x", "https://vm.tiktok.com/x", "https://www.vimeo.com/1",
+                                            "http://127.0.0.1:80/x", "https://[broken", "https://notyoutube.com/x")]
+    assert names_ == ["YouTube", "TikTok", "vimeo.com", "127.0.0.1", "the site", "notyoutube.com"], names_
+
+
+@check
+def link_in_long_text():
+    """Whatever is on the clipboard: finding a link in it takes no time."""
+    for text in ("a" * 100_000, "a." * 50_000, "a-" * 50_000, "youtube.com " * 9_000, "http" * 25_000):
+        t0 = time.perf_counter()
+        assert engine.extract_url(text) is None, text[:20]
+        spent = time.perf_counter() - t0
+        assert spent < 0.25, (text[:20], spent)  # (normally a few thousandths; the PC may be busy)
+    for text, url in (("see www.youtube.com/watch?v=1.", "https://www.youtube.com/watch?v=1"),
+                      ("a" * 90_000 + " m.youtube.com/shorts/1", "https://m.youtube.com/shorts/1"),
+                      ("(youtu.be/1)", "https://youtu.be/1"), ("x https://vimeo.com/1, y", "https://vimeo.com/1")):
+        assert engine.extract_url(text) == url, engine.extract_url(text)
 
 
 @check
@@ -248,6 +354,31 @@ def errors():
     assert "TikTok" in tt and "ERROR" not in tt, tt
 
 
+@check
+def errors_sign_in():
+    """Trouble with the browser's sign-in, in plain words that say what to do."""
+    def say(text):
+        got = engine.friendly_error(Exception("ERROR: " + text))
+        assert "Settings" in got and not any(x in got for x in ("DPAPI", "http", "Errno", "database", "ERROR")), got
+        return got
+    assert "Firefox" in say("Failed to decrypt with DPAPI. See  https://github.com/yt-dlp/yt-dlp/issues/10927  for more")
+    assert "Close it" in say("Could not copy Chrome cookie database. See  https://github.com/yt-dlp/yt-dlp/issues/7271")
+    assert "Close it" in say("[Errno 13] Permission denied: 'C:\\Users\\x\\Network\\Cookies'")
+    assert "couldn't find" in say('could not find firefox cookies database in "C:\\Users\\x"')
+    many = engine.friendly_error(Exception("ERROR: [TikTok] 7: Unable to download: HTTP Error 429: Too Many Requests"))
+    assert "too many requests" in many and "429" not in many, many
+    # YouTube's own question also names cookies: it keeps its own hint.
+    bot = engine.friendly_error(Exception("ERROR: [youtube] x: Sign in to confirm you're not a bot. Your IP is likely "
+                                          "being blocked. Use --cookies-from-browser for the authentication"))
+    assert engine.SIGN_IN_HINT in bot, bot
+
+    def s(p):  # yt-dlp reports the reason and then raises an error that doesn't name it
+        p["logger"].error('ERROR: could not find edge cookies database in "C:\\x"')
+        raise yt_dlp.cookies.CookieLoadError("failed to load cookies")
+    last = run_fake(s, cookies="edge")[-1]
+    assert last["status"] == "error" and "couldn't find" in last["detail"] and last["problems"], last
+
+
 # --------------------------------------------------------------------------- #
 # run_job against a stand-in for yt-dlp, to check how results are reported
 # --------------------------------------------------------------------------- #
@@ -284,9 +415,12 @@ def run_fake(script, **opt) -> list[dict]:
     return events
 
 
-def video(**kw):
+def video(size=10, **kw):
+    path = os.path.join(tempfile.mkdtemp(dir=TMP), "T.mp4")
+    with open(path, "wb") as f:
+        f.write(b"x" * size)
     i = {"_type": "video", "id": "x", "title": "T", "requested_downloads": [
-        {"filepath": "", "requested_formats": [{"vcodec": "avc1.640028", "height": 1080, "fps": 30},
+        {"filepath": path, "requested_formats": [{"vcodec": "avc1.640028", "height": 1080, "fps": 30},
                                                {"acodec": "mp4a.40.2", "abr": 128}]}]}
     i.update(kw)
     return i
@@ -296,6 +430,16 @@ def video(**kw):
 def result_single_ok():
     last = run_fake(lambda p: video())[-1]
     assert last["status"] == "done" and last["detail"].startswith("Done · 1080p H.264"), last
+
+
+@check
+def result_without_a_file():
+    """Done means that there is a file with something in it."""
+    gone = video()
+    os.remove(gone["requested_downloads"][0]["filepath"])
+    for info in (video(size=0), gone):
+        last = run_fake(lambda p: info)[-1]
+        assert last["status"] == "error" and "without a file" in last["detail"], last
 
 
 @check
@@ -349,6 +493,8 @@ def result_list_not_asked_for():
         return {"_type": "playlist", "entries": [{"_type": "url", "url": "u1"}, {"_type": "url", "url": "u2"}]}
     last = run_fake(s)[-1]
     assert last["status"] == "error" and last["detail"] == engine.MANY_VIDEOS, last
+    last = run_fake(lambda p: {"_type": "multi_video", "entries": [video()]})[-1]
+    assert last["status"] == "error" and last["detail"] == engine.MANY_VIDEOS, last
 
 
 @check
@@ -356,8 +502,8 @@ def result_subtitles_failed():
     def s(p):
         p["logger"].warning("Unable to download video subtitles for 'ar': HTTP Error 429: Too Many Requests")
         return video()
-    last = run_fake(s, subtitles=True)[-1]
-    assert last["status"] == "done" and last["detail"].endswith("subtitles unavailable"), last
+    last = run_fake(s, subtitles=True, sub_langs=["en", "ar"])[-1]
+    assert last["status"] == "done" and last["note"] == "Subtitles in Arabic couldn't be downloaded.", last
 
 
 @check
@@ -431,6 +577,46 @@ def cleanup_audio():
 
 
 @check
+def cleanup_by_code():
+    """Everything a stopped download left has its code; nothing without it is touched, whatever the list says."""
+    d = tempfile.mkdtemp(dir=TMP)
+    mine = [f"T - 1080p [abc {TAG}]" + e for e in (
+        ".f137.mp4", ".f140.m4a.part", ".f140.m4a.part.ytdl", ".temp.mp4", ".en.vtt", ".en.srt", ".ar.vtt.part", ".webm",
+        ".mp3", ".f137.mp4.src")]
+    keep = ["T - 1080p [abc].mp4", "T [abc].mp3", "T [abc].webm", "T - 1080p.mp4", "T - 1080p [abc pffffffffffff].f137.mp4",
+            f"about {TAG}.txt"]
+    touch(*(os.path.join(d, x) for x in mine + keep))
+    # Never started in this session, and with only half of its files known.
+    job = Job(1, "https://youtu.be/x", Options(out_dir=d, mode="audio", tag=TAG),
+              files=[os.path.join(d, mine[0]), os.path.join(d, "T [abc].mp3"), 5, "", None])
+    proc = engine.JobProcess(job)
+    proc.stage = "ExtractAudio"
+    proc.cleanup()
+    assert sorted(os.listdir(d)) == sorted(keep), os.listdir(d)
+
+
+@check
+def cleanup_damaged_list():
+    """File names in a damaged list never make the clean-up remove somebody else's files."""
+    d, other = tempfile.mkdtemp(dir=TMP), tempfile.mkdtemp(dir=TMP)
+    names_ = ["Holiday.f1.mp4", "Holiday.temp.mp4", "Holiday.mp4.part", "Song [zzzzzzzzzzz].mp3", "Song [zzzzzzzzzzz].webm",
+              "Other - 720p [zzzzzzzzzzz].f137.mp4", "V - 720p [jNQXAC9IVRw].mp4"]
+    touch(*(os.path.join(x, n) for x in (d, other) for n in names_), os.path.join(other, "V [jNQXAC9IVRw].f1.mp4"))
+    files = [os.path.join(x, n) for x in (d, other) for n in names_] + [
+        os.path.join(d, "..", os.path.basename(other), "V [jNQXAC9IVRw].f1.mp4"), "", 7, None, "V [jNQXAC9IVRw].f1.mp4",
+        os.path.join(d, "V - 720p [jNQXAC9IVRw].f137.mp4")]
+    before = [sorted(os.listdir(x)) for x in (d, other)]
+    for o in (Options(out_dir=d, mode="audio"), Options(out_dir=d), Options(out_dir=d, parts=[[1, 2]]), Options()):
+        proc = engine.JobProcess(Job(1, "https://youtu.be/jNQXAC9IVRw", o, files=list(files)))
+        proc.stage = "ExtractAudio"  # as a damaged list may say
+        proc.cleanup()
+        assert [sorted(os.listdir(x)) for x in (d, other)] == before, (o, os.listdir(d), os.listdir(other))
+    touch(os.path.join(d, "V - 720p [jNQXAC9IVRw].f137.mp4"))  # its own, from an older version
+    engine.JobProcess(Job(1, "https://youtu.be/jNQXAC9IVRw", Options(out_dir=d), files=files)).cleanup()
+    assert sorted(os.listdir(d)) == before[0], os.listdir(d)
+
+
+@check
 def cleanup_file_still_open():
     """A stopped ffmpeg lets go of its files a moment after Cancel: they must still be removed."""
     d = tempfile.mkdtemp(dir=TMP)
@@ -473,6 +659,15 @@ def local_server():
                        (["-f", "lavfi", "-i", "aevalsrc='0.5*sin(2*PI*(300+100*floor(t))*t)':d=20:s=44100",
                          "-c:a", "aac", "-b:a", "128k"], "tone.m4a")):
         subprocess.run([ff, "-y", *args, "-movflags", "+faststart", os.path.join(root, name)], **nw)
+    # An odd size, and sound that really ends after 5 seconds.
+    subprocess.run([ff, "-y", "-f", "lavfi", "-i", "testsrc=duration=8:size=321x181:rate=25,format=yuv444p", "-c:v",
+                    "libx264", os.path.join(root, "odd.mp4")], **nw)
+    subprocess.run([ff, "-y", "-i", os.path.join(root, "tone.m4a"), "-t", "5", "-c", "copy",
+                    os.path.join(root, "short.m4a")], **nw)
+    os.mkdir(os.path.join(root, "hls"))
+    subprocess.run([ff, "-y", "-f", "lavfi", "-i", "testsrc=duration=8:size=64x64:rate=25", "-f", "lavfi", "-i",
+                    "sine=duration=8", "-c:v", "libx264", "-g", "25", "-c:a", "aac", "-hls_time", "2",
+                    "-hls_playlist_type", "vod", os.path.join(root, "hls", "v.m3u8")], **nw)
     subprocess.run([ff, "-y", "-i", os.path.join(root, "grey.mp4"), "-i", os.path.join(root, "tone.m4a"), "-c",
                     "copy", "-movflags", "+faststart", os.path.join(root, "both.mp4")], **nw)
 
@@ -491,9 +686,11 @@ def local_server():
                 time.sleep(0.05)
 
         def translate_path(self, path):
-            return super().translate_path(path.replace("/slow/", "/").replace("/dying/", "/"))
+            return super().translate_path(path.replace("/slow/", "/").replace("/dying/", "/").replace("/secret/", "/"))
 
         def do_GET(self):  # with "Range: bytes=N-", so a paused download can continue (Resume)
+            if "/secret/" in self.path and "sid=1" not in (self.headers.get("Cookie") or ""):
+                return self.send_error(403)
             rng = self.headers.get("Range", "")
             if not rng.startswith("bytes="):
                 return super().do_GET()
@@ -503,6 +700,8 @@ def local_server():
             _SERVER.setdefault("asked", []).append((self.path, start, int(last) if last else None))
             path = self.translate_path(self.path)
             size = os.path.getsize(path)
+            if start >= size:
+                return self.send_error(416)
             end = min(int(last), size - 1) if last else size - 1
             self.send_response(206)
             self.send_header("Content-Type", "video/mp4")
@@ -556,6 +755,38 @@ def run_helper(url, opts, stop_when=None, pythonw=False, pause=False):
     return events, proc
 
 
+def run_info(info, ydl=None, **opt):
+    """run_job with yt-dlp's real downloading, for a site that answers with `info`. Returns (events, folder);
+    `ydl(y)` is called with the YoutubeDL object first."""
+    import copy
+    out = opt.pop("out_dir", None) or tempfile.mkdtemp(dir=TMP)
+    ev: list[dict] = []
+    real = yt_dlp.YoutubeDL.extract_info
+
+    def extract_info(self, url, download=True, **k):
+        if ydl:
+            ydl(self)
+        return self.process_ie_result({"id": "abc", "title": "T", "extractor": "t", "extractor_key": "T",
+                                       "webpage_url": "http://127.0.0.1/", **copy.deepcopy(info)}, download=download)
+    yt_dlp.YoutubeDL.extract_info = extract_info
+    try:
+        engine.run_job(Job(1, "https://example.com/v", Options(out_dir=out, **{"tag": TAG, **opt}),
+                           cancel=threading.Event()), lambda **k: ev.append(k))
+    finally:
+        yt_dlp.YoutubeDL.extract_info = real
+    return ev, out
+
+
+def two_streams(**kw):
+    """A video of 20 seconds with its picture and sound in two streams."""
+    u = local_server()["url"]
+    return {"duration": 20, "formats": [
+        {"format_id": "140", "url": u + "/tone.m4a", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2", "abr": 128,
+         "protocol": "http"},
+        {"format_id": "137", "url": u + "/grey.mp4", "ext": "mp4", "vcodec": "avc1.640028", "acodec": "none",
+         "height": 1080, "width": 1920, "fps": 25, "protocol": "http", "tbr": 500}], **kw}
+
+
 @check
 def helper_download():
     s = local_server()
@@ -568,6 +799,266 @@ def helper_download():
         assert len(files) == 1 and files[0].endswith(".mp4"), files
         assert files[0] == "clip.mp4", f"the finished file keeps no video ID: {files}"
         assert ev[-1]["filepath"] == os.path.join(out, files[0]), f"Done points to another file: {ev[-1]}"
+
+
+@check
+def progress_one_bar():
+    """Picture and sound arrive one after the other: one bar for both, which never goes back."""
+    real, engine.PROGRESS_EVERY = engine.PROGRESS_EVERY, 0
+    merge = yt_dlp.postprocessor.FFmpegMergerPP.run
+    try:
+        ev, out = run_info(two_streams())
+        # the same, with the picture already there from an earlier run
+        out2 = tempfile.mkdtemp(dir=TMP)
+        run_info(two_streams(), ydl=broken_merge, out_dir=out2)
+        yt_dlp.postprocessor.FFmpegMergerPP.run = merge
+        assert any(f.endswith(".f137.mp4") for f in os.listdir(out2)), os.listdir(out2)
+        again, _ = run_info(two_streams(), out_dir=out2)
+    finally:
+        engine.PROGRESS_EVERY = real
+        yt_dlp.postprocessor.FFmpegMergerPP.run = merge
+    assert ev[-1]["status"] == "done" and ev[-1]["detail"].startswith("Done · 1080p H.264"), ev[-1]
+    assert os.listdir(out) == ["T - 1080p.mp4"] and os.listdir(out2) == ["T - 1080p.mp4"], (os.listdir(out), os.listdir(out2))
+    down = [e for e in ev if e.get("status") == "downloading"]
+    bar = [e["progress"] for e in down]
+    assert bar == sorted(bar) and bar[-1] == 1 and bar.count(1) == 1, bar
+    words_ = [next(w for w in ("video", "audio") if w in e["detail"].split(" · ")) for e in down]
+    assert words_ == sorted(words_, reverse=True) and set(words_) == {"video", "audio"}, words_
+    assert all(e["detail"].startswith("1080p H.264 · ") for e in down), down[0]
+    first_sound = bar[words_.index("audio")]
+    assert 0.02 < first_sound < 0.9, first_sound
+    assert ev[-1]["progress"] == 1 and again[-1]["status"] == "done" and "Already" not in again[-1]["detail"], again[-1]
+
+
+class _Stop(yt_dlp.postprocessor.common.PostProcessor):
+    """A step after the download that fails, as on a full disk."""
+    def run(self, info):
+        raise yt_dlp.utils.PostProcessingError("stopped here")
+
+
+def broken_merge(y):
+    def run(self, info):
+        raise yt_dlp.utils.PostProcessingError("stopped here")
+    real = y.dl
+
+    def dl(name, info, *a, **k):  # once the download has begun, this object's merge step fails
+        yt_dlp.postprocessor.FFmpegMergerPP.run = run
+        return real(name, info, *a, **k)
+    y.dl = dl
+
+
+@check
+def failed_keeps_its_files():
+    """After a failure the unfinished files stay for Try again; removing the row takes them away, all of them."""
+    out = tempfile.mkdtemp(dir=TMP)
+    touch(os.path.join(out, "T [abc].mp4"))
+    # A late step fails: the merged file is kept, not handed over as finished, and the next try goes on from it.
+    ev, _ = run_info(two_streams(), ydl=lambda y: y.add_post_processor(_Stop(), when="post_process"), out_dir=out)
+    assert ev[-1]["status"] == "error" and f"T - 1080p [abc {TAG}].mp4" in os.listdir(out), (ev[-1], os.listdir(out))
+    local_server()["asked"] = []
+    ev, _ = run_info(two_streams(), out_dir=out)
+    assert ev[-1]["status"] == "done" and not _SERVER["asked"], (ev[-1], _SERVER["asked"])
+    os.remove(ev[-1]["filepath"])
+    assert os.listdir(out) == ["T [abc].mp4"], os.listdir(out)
+    # Joining picture and sound fails: both are kept.
+    merge = yt_dlp.postprocessor.FFmpegMergerPP.run
+    try:
+        ev, _ = run_info(two_streams(), ydl=broken_merge, out_dir=out)
+    finally:
+        yt_dlp.postprocessor.FFmpegMergerPP.run = merge
+    assert ev[-1]["status"] == "error" and "stopped here" in ev[-1]["detail"], ev[-1]
+    left = [f for f in os.listdir(out) if TAG in f]
+    assert {f.split("]")[1] for f in left} >= {".f137.mp4", ".f140.m4a"}, left
+    assert {e["file"] for e in ev if "file" in e} >= {os.path.join(out, f"T - 1080p [abc {TAG}].f{n}")
+                                                      for n in ("137.mp4", "140.m4a")}, ev
+    engine.JobProcess(Job(1, "https://example.com/v", Options(out_dir=out, tag=TAG))).cleanup()
+    assert os.listdir(out) == ["T [abc].mp4"], os.listdir(out)
+
+
+@check
+def helper_same_video_side_by_side():
+    """The same version of the same video twice at once: two complete files."""
+    s = local_server()
+    out, got = tempfile.mkdtemp(dir=TMP), [None, None]
+
+    def go(i):
+        time.sleep(i * 1.5)
+        got[i] = run_helper(s["url"] + "/slow/long.mp4", Options(out_dir=out, tag=engine.new_tag()))[0][-1]
+    ts = [threading.Thread(target=go, args=(i,)) for i in (0, 1)]
+    [t.start() for t in ts], [t.join() for t in ts]
+    assert [g["status"] for g in got] == ["done", "done"], got
+    assert sorted(os.listdir(out)) == ["long (2).mp4", "long.mp4"], os.listdir(out)
+    assert len({g["filepath"] for g in got}) == 2, got
+
+
+@check
+def helper_old_song_survives():
+    """A song an older version saved as "Title [id].mp3" is neither replaced nor removed."""
+    s = local_server()
+    out = tempfile.mkdtemp(dir=TMP)
+    old = os.path.join(out, "long [long].mp3")
+    with open(old, "w") as f:
+        f.write("my old song")
+
+    def converting(e, p):
+        return e.get("detail") == "Converting audio…"
+    for stop in (converting, None):
+        ev, _ = run_helper(s["url"] + "/long.mp4", Options(out_dir=out, mode="audio", tag=engine.new_tag()), stop_when=stop)
+        assert ev[-1]["status"] == ("cancelled" if stop else "done"), ev[-1]
+        with open(old) as f:
+            assert f.read() == "my old song"
+        assert sorted(os.listdir(out)) == (["long [long].mp3"] if stop else ["long [long].mp3", "long.mp3"]), os.listdir(out)
+
+
+@check
+def subtitles_are_a_note():
+    """Subtitles that are missing, can't be fetched or can't be converted: the video is finished and says so."""
+    s = local_server()
+    with open(os.path.join(s["root"], "good.vtt"), "w", encoding="utf-8") as f:
+        f.write("WEBVTT\n\n00:00:03.000 --> 00:00:03.500\nfirst\n")
+    with open(os.path.join(s["root"], "broken.vtt"), "wb") as f:
+        f.write(bytes(range(256)))
+
+    def subs(**langs):
+        return {k.replace("_", "-"): [{"url": f"{s['url']}/{v}", "ext": "vtt"}] for k, v in langs.items()}
+    ask = {"subtitles": True, "sub_langs": ["en", "ar", "fr"]}
+    ev, out = run_info(two_streams(subtitles=subs(en="good.vtt", fr="broken.vtt")), **ask)
+    assert ev[-1]["status"] == "done", ev[-1]
+    assert ev[-1]["note"] == ("Subtitles in Arabic aren't available for this video. "
+                              "Subtitles in French couldn't be downloaded."), ev[-1]
+    assert sorted(os.listdir(out)) == ["T - 1080p.en.srt", "T - 1080p.mp4"], os.listdir(out)
+    ev, out = run_info(two_streams(subtitles=subs(en="gone.vtt", fr="good.vtt", ar="good.vtt")), **ask)
+    assert ev[-1]["status"] == "done" and ev[-1]["note"] == "Subtitles in English couldn't be downloaded.", ev[-1]
+    assert sorted(os.listdir(out)) == ["T - 1080p.ar.srt", "T - 1080p.fr.srt", "T - 1080p.mp4"], os.listdir(out)
+    ev, out = run_info(two_streams(), **{**ask, "sub_langs": ["en"]})
+    assert ev[-1]["status"] == "done" and ev[-1]["note"] == "Subtitles in English aren't available for this video.", ev[-1]
+    ev, out = run_info(two_streams(subtitles=subs(en="good.vtt", ar="good.vtt", fr="good.vtt")), **ask)
+    assert ev[-1]["status"] == "done" and "note" not in ev[-1] and len(os.listdir(out)) == 4, (ev[-1], os.listdir(out))
+    # Parts of a video say the same.
+    ev, out = run_info(two_streams(subtitles=subs(en="good.vtt", fr="broken.vtt")), parts=[[2, 4]], **ask)
+    assert ev[-1]["status"] == "done" and "Arabic aren't" in ev[-1]["note"] and "French couldn't" in ev[-1]["note"], ev[-1]
+    assert sorted(os.listdir(out)) == ["T - 0m02s to 0m04s - 1080p.en.srt", "T - 0m02s to 0m04s - 1080p.mp4"], os.listdir(out)
+
+
+@check
+def another_version_is_a_note():
+    """The picked version has gone: the row says what it got instead."""
+    pick = {"format_id": "299+140", "merge": "mp4", "family": "H.264"}
+    ev, _ = run_info(two_streams(), height=1440, **pick)
+    assert ev[-1]["status"] == "done" and ev[-1]["note"] == "1440p wasn't available any more, so this is 1080p.", ev[-1]
+    ev, _ = run_info(two_streams(), height=1440, parts=[[2, 4]], **pick)
+    assert ev[-1]["note"] == "1440p wasn't available any more, so this is 1080p.", ev[-1]
+    ev, _ = run_info(two_streams(), height=1080, **{**pick, "family": "VP9"})
+    assert ev[-1]["note"] == "The VP9 version wasn't available any more, so this is H.264.", ev[-1]
+    for same in ({**pick, "height": 1080}, {**pick, "format_id": "137+140", "height": 1080}, {"quality": "360p"}):
+        ev, _ = run_info(two_streams(), **same)
+        assert ev[-1]["status"] == "done" and "note" not in ev[-1], (same, ev[-1])
+
+
+@check
+def lists_download_nothing():
+    """A link that turns out to be a list: not one of its videos is read or downloaded, nor its long list of links."""
+    one = {"id": "v1", "title": "One", "extractor": "t", "extractor_key": "T", "webpage_url": "http://127.0.0.1/1",
+           **two_streams()}
+    for kind in ("playlist", "multi_video"):
+        for more in ({}, {"parts": [[2, 4]]}, {"mode": "audio"}):
+            read = []
+
+            def entries():
+                for n in range(3):
+                    read.append(n)
+                    yield dict(one, id=f"v{n}")
+            local_server()["asked"] = []
+            real = yt_dlp.YoutubeDL.extract_info
+            yt_dlp.YoutubeDL.extract_info = lambda self, url, download=True, **k: self.process_ie_result(
+                {"_type": kind, "id": "L", "title": "Many", "extractor": "t", "extractor_key": "T",
+                 "webpage_url": "http://127.0.0.1/l", "entries": entries()}, download=download)
+            ev, out = [], tempfile.mkdtemp(dir=TMP)
+            try:
+                engine.run_job(Job(1, "https://example.com/v", Options(out_dir=out, tag=TAG, **more)),
+                               lambda **k: ev.append(k))
+                info = engine.fetch_info("https://example.com/v")
+            finally:
+                yt_dlp.YoutubeDL.extract_info = real
+            assert ev[-1]["status"] == "error" and ev[-1]["detail"] == engine.MANY_VIDEOS, ev[-1]
+            assert os.listdir(out) == [] and not _SERVER["asked"] and not read, (os.listdir(out), _SERVER["asked"], read)
+            assert info["is_playlist"] and info["title"] == "Many" and info["analysis"] is None, info
+
+
+def playlist_run():
+    """run_job for a playlist of two videos. Returns (events, folder)."""
+    one = {"extractor": "t", "extractor_key": "T", **two_streams()}
+    entries = [{**one, "id": f"v{n}", "title": f"V{n}", "webpage_url": f"http://127.0.0.1/{n}"} for n in (1, 2)]
+    ev, out, real = [], tempfile.mkdtemp(dir=TMP), yt_dlp.YoutubeDL.extract_info
+    yt_dlp.YoutubeDL.extract_info = lambda self, url, download=True, **k: self.process_ie_result(
+        {"_type": "playlist", "id": "L", "title": "List", "extractor": "t", "extractor_key": "T",
+         "webpage_url": "http://127.0.0.1/l", "entries": entries}, download=download)
+    try:
+        engine.run_job(Job(1, "https://example.com/l", Options(out_dir=out, playlist=True, tag=TAG)),
+                       lambda **k: ev.append(k))
+    finally:
+        yt_dlp.YoutubeDL.extract_info = real
+    return ev, out
+
+
+@check
+def playlist_ends_well():
+    """Every video of a playlist gets its tidy name, the bar never goes back, and the row leads to a file that exists."""
+    ev, out = playlist_run()
+    last = ev[-1]
+    assert last["status"] == "done" and "2 of 2" in last["detail"] and os.path.isfile(last["filepath"]), last
+    assert sorted(os.listdir(os.path.join(out, "List"))) == ["001 - V1 - 1080p.mp4", "002 - V2 - 1080p.mp4"]
+    bar = [e["progress"] for e in ev if e.get("status") == "downloading"]
+    assert bar and bar == sorted(bar), bar
+
+
+@check
+def resume_other_stream():
+    """Between Pause and Resume the site changes what it gives: the file starts again and is one whole stream."""
+    import shutil as sh
+    s = local_server()
+    name = os.path.join(s["root"], "swap.mp4")
+    for first, second in (("grey.mp4", "both.mp4"), ("both.mp4", "grey.mp4")):
+        sh.copyfile(os.path.join(s["root"], first), name)
+        with open(name, "rb") as f:
+            part = f.read()
+        part = part[:len(part) // 2]
+        out = tempfile.mkdtemp(dir=TMP)
+        fmt = {"url": s["url"] + "/swap.mp4", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a", "protocol": "http"}
+
+        def info(fid):
+            return {"formats": [{**fmt, "format_id": fid}]}
+
+        def half_way(y):  # breaks off at once, then the unfinished file is made to hold what a longer run would
+            def stop(d):
+                raise yt_dlp.utils.DownloadCancelled("paused")
+            y.add_progress_hook(stop)
+
+        def pause(fid):
+            run_info(info(fid), ydl=half_way, out_dir=out)
+            with open(os.path.join(out, next(x for x in os.listdir(out) if x.endswith(".part"))), "wb") as f:
+                f.write(part)
+        # the same stream: it goes on where it was
+        pause("a")
+        s["ranges"] = []
+        ev, _ = run_info(info("a"), out_dir=out)
+        assert ev[-1]["status"] == "done" and s["ranges"] == [len(part)], (ev[-1], s["ranges"])
+        os.remove(ev[-1]["filepath"])
+        # another file at the same address
+        pause("a")
+        sh.copyfile(os.path.join(s["root"], second), name)
+        want = os.path.getsize(name)
+        ev, _ = run_info(info("a"), out_dir=out)
+        assert ev[-1]["status"] == "done", ev[-1]
+        assert len(frames_of(ev[-1]["filepath"])) == 500, "a mix of two files"
+        assert abs(os.path.getsize(ev[-1]["filepath"]) - want) < 9000, (os.path.getsize(ev[-1]["filepath"]), want)
+        os.remove(ev[-1]["filepath"])
+        # another version under the same file name
+        pause("a")
+        s["ranges"] = []
+        ev, _ = run_info(info("b"), out_dir=out)
+        assert ev[-1]["status"] == "done" and not [x for x in s["ranges"] if x], (ev[-1], s["ranges"])
+        assert os.listdir(out) == ["T.mp4"], os.listdir(out)
 
 
 @check
@@ -584,18 +1075,19 @@ def helper_cancel_download():
 def helper_pause_resume():
     """Pause keeps the unfinished file; Resume asks the server for the rest and finishes as Done."""
     s = local_server()
-    out = tempfile.mkdtemp(dir=TMP)
-    ev, proc = run_helper(s["url"] + "/slow/long.mp4", Options(out_dir=out), pause=True,
-                          stop_when=lambda e, p: e.get("status") == "downloading" and e.get("progress", 0) > 0.05)
-    assert ev[-1]["status"] == "paused", ev[-1]
-    left = os.listdir(out)
-    assert any(f.endswith(".part") for f in left), f"Pause should keep the .part file: {left}"
-    s.pop("ranges", None)
-    ev, proc = run_helper(s["url"] + "/long.mp4", Options(out_dir=out, resumed=True))
-    assert ev[-1]["status"] == "done" and ev[-1]["detail"].startswith("Done"), ev[-1]
-    assert s.get("ranges") and s["ranges"][0] > 0, f"Resume started from the beginning: {s.get('ranges')}"
-    files = os.listdir(out)
-    assert len(files) == 1 and files[0].endswith(".mp4"), files
+    for tag in ("", engine.new_tag()):  # one saved by 1.9.0, and a new one
+        out = tempfile.mkdtemp(dir=TMP)
+        ev, proc = run_helper(s["url"] + "/slow/long.mp4", Options(out_dir=out, tag=tag), pause=True,
+                              stop_when=lambda e, p: e.get("status") == "downloading" and e.get("progress", 0) > 0.05)
+        assert ev[-1]["status"] == "paused", ev[-1]
+        left = os.listdir(out)
+        assert any(f.endswith(".part") for f in left), f"Pause should keep the .part file: {left}"
+        s.pop("ranges", None)
+        ev, proc = run_helper(s["url"] + "/slow/long.mp4", Options(out_dir=out, resumed=True, tag=tag))
+        assert ev[-1]["status"] == "done" and ev[-1]["detail"].startswith("Done"), ev[-1]
+        assert s.get("ranges") and s["ranges"][0] > 0, f"Resume started from the beginning: {s.get('ranges')}"
+        files = os.listdir(out)
+        assert files == ["long.mp4"], files
 
 
 @check
@@ -683,6 +1175,8 @@ def part_subtitles():
     out = engine.parts_mod.cut_srt(srt, [[10, 14], [29, 33]])
     assert out == ("1\n00:00:00,000 --> 00:00:01,500\nstarts early\nsecond line\n\n"
                    "2\n00:00:05,000 --> 00:00:06,000\nin part two\n"), out
+    short = engine.parts_mod.cut_srt(srt, [[10, 14], [29, 33]], [1.0, 1.5])  # both came out shorter
+    assert "00:00:00,000 --> 00:00:01,000" in short and "00:00:02,000 --> 00:00:02,500\nin part two" in short, short
     late = engine.parts_mod.cut_srt(srt, [[10, 14], [29, 33]], [4.2, 4])  # the first piece came out longer
     assert "00:00:05,200 --> 00:00:06,200\nin part two" in late, late
     assert engine.parts_mod.cut_srt(srt.replace("\n", "\r\n"), [[10, 14]]).count("-->") == 1
@@ -931,6 +1425,65 @@ def parts_sound_lost():
 
 
 @check
+def parts_too_short():
+    """A part that isn't all there is an error, also a short one, and so is a joined file that lost something."""
+    s = local_server()
+    ff, out, p = engine.find_ffmpeg(), tempfile.mkdtemp(dir=TMP), engine.parts_mod
+    info = {"title": "T", "duration": 60, "url": s["url"] + "/both.mp4", "vcodec": "avc1", "acodec": "mp4a", "fps": 25}
+
+    def fails(info, parts, **k):
+        try:
+            p.cut(ff, info, parts, os.path.join(out, "T"), **k)
+        except p.CutError as e:
+            assert os.listdir(out) == [], os.listdir(out)
+            return str(e)
+        raise AssertionError(f"reported as finished: {parts} {k}")
+    fails(info, [[19.5, 20.6]])  # the file ends at 20 although the site says 60
+    fails(info, [[19.5, 20.6]], audio=("mp3", "128"))
+    fails(info, [[2, 3], [18, 21]])
+    real = p.run_ffmpeg
+
+    def cut_off(cmd, on_time=None):  # ffmpeg ends "well", but the joined file is a second too short
+        return real([*cmd[:-1], "-t", "2.2", cmd[-1]] if "concat" in cmd else cmd, on_time)
+    p.run_ffmpeg = cut_off
+    try:
+        fails({**info, "duration": 20}, [[2, 3], [5, 7.2]])
+        fails({**info, "duration": 20}, [[2, 3], [5, 7.2]], audio=("m4a", "128"))
+    finally:
+        p.run_ffmpeg = real
+    # The real end of a video, a little before the length the site gives.
+    path = p.cut(ff, {**info, "duration": 21}, [[15, 21]], os.path.join(out, "T"))
+    assert len(frames_of(path)) == 125, len(frames_of(path))
+    # Sound that really ends before the picture is no fault.
+    path = p.cut(ff, {"title": "T", "duration": 20, "requested_formats": [
+        {"url": s["url"] + "/grey.mp4", "vcodec": "avc1", "acodec": "none", "fps": 25},
+        {"url": s["url"] + "/short.m4a", "vcodec": "none", "acodec": "mp4a"}]}, [[2, 9]], os.path.join(out, "T"))
+    assert len(frames_of(path)) == 175 and 2.8 < p.track_length(ff, path, "a") < 7.1
+
+
+@check
+def parts_odd_size():
+    """A video with an odd width and height can be cut too."""
+    s = local_server()
+    out = tempfile.mkdtemp(dir=TMP)
+    ev, _ = run_helper(s["url"] + "/odd.mp4", Options(out_dir=out, parts=[[1, 2], [3, 4.4]], tag=engine.new_tag()))
+    assert ev[-1]["status"] == "done", ev[-1]
+    import subprocess
+    said = subprocess.run([engine.find_ffmpeg(), "-i", ev[-1]["filepath"]], capture_output=True,
+                          creationflags=engine.NO_WINDOW).stderr.decode()
+    assert "320x180" in said, said
+
+
+@check
+def parts_video_got_shorter():
+    """The video is shorter now than the part that was chosen: an error that says so. Rounding is fine."""
+    ev, out = run_info(two_streams(), parts=[[2, 4], [15, 23]])
+    assert ev[-1]["status"] == "error" and "now 0:20 long" in ev[-1]["detail"] and os.listdir(out) == [], ev[-1]
+    ev, out = run_info(two_streams(), parts=[[17, 20.8]])
+    assert ev[-1]["status"] == "done" and len(frames_of(ev[-1]["filepath"])) == 75, ev[-1]
+
+
+@check
 def parts_cookies_scoped():
     from yt_dlp.cookies import YoutubeDLCookieJar
     from http.cookiejar import Cookie
@@ -942,8 +1495,56 @@ def parts_cookies_scoped():
     assert "sessionid=v; path=/; domain=.tiktok.com;" in all_ and "other" not in all_, all_
     assert "tt_chain_token" in few and "sessionid" not in few, few
     assert engine.parts_mod.cookies(jar, "https://nothing.test/") is None
-    args = engine.parts_mod.input_args({"url": "https://v16.tiktok.com/x", "http_headers": {"A": "b"}}, few)
-    assert args[args.index("-cookies") + 1] == few and "tt_chain" not in args[args.index("-headers") + 1]
+    args = engine.parts_mod.input_args({"url": "https://v16.tiktok.com/x", "http_headers": {"A": "b", "Cookie": "c=d"}})
+    assert "-cookies" not in args and "c=d" not in str(args) and "A: b" in str(args), args
+
+
+@check
+def parts_cookies_hidden():
+    """A stream that needs a sign-in is cut (also from an HLS playlist), and no program is started with the cookie."""
+    import urllib.request
+    s, p, ff = local_server(), engine.parts_mod, engine.find_ffmpeg()
+    base = s["url"] + "/secret"
+
+    def open_url(url, headers):
+        return urllib.request.urlopen(urllib.request.Request(url, headers={**headers, "Cookie": "sid=1"}), timeout=20)
+    seen, real = [], p.run_ffmpeg
+
+    def run_ffmpeg(cmd, on_time=None):
+        seen.append(cmd)
+        return real(cmd, on_time)
+    p.run_ffmpeg = run_ffmpeg
+    try:
+        for fmts in ([{"url": base + "/grey.mp4", "vcodec": "avc1", "acodec": "none", "fps": 25},
+                      {"url": base + "/tone.m4a", "vcodec": "none", "acodec": "mp4a"}],
+                     [{"url": base + "/hls/v.m3u8", "vcodec": "avc1", "acodec": "mp4a", "protocol": "m3u8_native",
+                       "fps": 25}]):
+            out = tempfile.mkdtemp(dir=TMP)
+            info = {"title": "T", "duration": 8, "requested_formats": fmts}
+            path = p.cut(ff, info, [[1, 2], [5, 7.2]], os.path.join(out, "T"), open_url=open_url,
+                         cookie_for=lambda u: "sid=1; path=/; domain=127.0.0.1;\r\n")
+            assert len(frames_of(path)) == 80, (fmts, len(frames_of(path)))
+            assert abs(p.track_length(ff, path, "a") - 3.2) < 0.1, p.track_length(ff, path, "a")
+            assert not [c for c in seen if "sid=1" in str(c)], seen
+            try:  # refused by the site: said as before
+                p.cut(ff, info, [[1, 2]], os.path.join(out, "T2"), cookie_for=lambda u: "x",
+                      open_url=lambda u, h: urllib.request.urlopen(urllib.request.Request(u, headers=h)))
+                raise AssertionError("no error")
+            except p.CutError as e:
+                assert "refused" in str(e) or "m3u8" in str(fmts), e
+    finally:
+        p.run_ffmpeg = real
+    # The small pictures of the timeline, read by the window itself.
+    started, start = [], p.winjob.start
+    p.winjob.start = lambda cmd, **k: started.append(cmd) or start(cmd, **k)
+    ready = threading.Event()
+    try:
+        f = p.Frames({"duration": 20, "small_stream": {
+            "url": base + "/grey.mp4", "http_headers": {}, "w": 64, "h": 64,
+            "cookie": "sid=1; path=/; domain=127.0.0.1;\r\n"}}, None, ff, ready.set)
+        assert ready.wait(30) and f.at(6) is not None and started and "sid=1" not in str(started), started
+    finally:
+        p.winjob.start = start
 
 
 @check
@@ -1023,7 +1624,7 @@ def parts_bad_subtitles():
                        lambda **k: ev.append(k))
     finally:
         Conv.run = real
-    assert ev[-1]["status"] == "done" and "subtitles unavailable" in ev[-1]["detail"], ev[-1]
+    assert ev[-1]["status"] == "done" and "English couldn't" in ev[-1]["note"], ev[-1]
     assert len(os.listdir(out)) == 1 and os.listdir(out)[0].endswith("0m04s.mp4"), os.listdir(out)
 
 
@@ -1211,6 +1812,123 @@ def helper_cancel_late_step():
     finally:
         engine.child_cmd = real
     assert ev[-1]["status"] == "cancelled" and os.listdir(out) == [], (ev[-1], os.listdir(out))
+
+
+def scripted(lines, then="", **opt):
+    """A JobProcess whose helper is a small script: it prints `lines` (dicts), then runs `then`, then waits."""
+    import json
+    code = (f"import os, time\nfor x in {[json.dumps(x) for x in lines]!r}: print(x, flush=True)\n{then}\n"
+            "print('{\"status\": \"processing\", \"detail\": \"now\"}', flush=True)\ntime.sleep(60)")
+    return engine.JobProcess(Job(1, "https://youtu.be/x", Options(tag=TAG, **opt), cancel=threading.Event())), \
+        lambda: [sys.executable, "-c", code]
+
+
+@check
+def stopped_at_the_rename():
+    """Stopped between the file getting its final name and the helper saying so: it is finished, with its subtitles.
+    Stopped just before: it isn't, and nothing is lost."""
+    for renamed in (True, False):
+        for how in ("pause", "stop", "cancel"):
+            out = tempfile.mkdtemp(dir=TMP)
+            stem = os.path.join(out, f"T [x {TAG}]")
+            moves = [[stem + ".mp4", os.path.join(out, "T.mp4")], [stem + ".en.srt", os.path.join(out, "T.en.srt")]]
+            touch(moves[0][0], moves[1][0], stem + ".f137.mp4.src", os.path.join(out, "T [x].mp4"))
+            end = {"status": "done", "progress": 1.0, "detail": "Done · 1080p", "filepath": moves[0][1], "size": "1 B"}
+            proc, cmd = scripted([{"moves": moves, "ending": end}],
+                                 f"os.rename(*{moves[0]!r})" if renamed else "", out_dir=out)
+            real, engine.child_cmd = engine.child_cmd, cmd
+            ev = []
+
+            def emit(**k):
+                ev.append(k)
+                if k.get("detail") == "now":
+                    if how == "cancel":
+                        proc.job.cancel.set()
+                    threading.Thread(target=proc.stop, args=(how == "pause",), daemon=True).start()
+            try:
+                proc.run(emit)
+            finally:
+                engine.child_cmd = real
+            left = sorted(os.listdir(out))
+            if renamed:
+                assert ev[-1] == end and proc.finished == end and not proc.paused, (how, ev[-1])
+                assert left == ["T [x].mp4", "T.en.srt", "T.mp4"], left
+                proc.cleaned = False
+                assert proc.cleanup() == [], "a finished file was removed"
+            elif how == "pause":
+                assert ev[-1]["status"] == "paused" and proc.finished is None and len(left) == 4, (ev[-1], left)
+            else:
+                assert ev[-1]["status"] == "cancelled" and left == ["T [x].mp4"], (ev[-1], left)
+
+
+@check
+def helper_tells_of_the_rename():
+    """The real helper announces the final names before it renames anything."""
+    ev, out = run_info(two_streams())
+    told = next(e for e in ev if "moves" in e)
+    assert told["moves"] == [[os.path.join(out, f"T - 1080p [abc {TAG}].mp4"), os.path.join(out, "T - 1080p.mp4")]], told
+    assert {**ev[-1], "problems": 0} == {**told["ending"], "problems": 0}, (ev[-1], told)
+
+
+@check
+def helpers_end_with_the_app():
+    """The app is ended from outside (as in a crash): its helper and that one's ffmpeg end too, also when the app
+    itself was started inside a job object. What it starts in the ordinary way (the update installer) goes on."""
+    import subprocess
+    out = tempfile.mkdtemp(dir=TMP)
+    root = os.path.dirname(os.path.abspath(engine.__file__))
+    busy = "import subprocess, sys; print(1, flush=True); subprocess.run([sys.argv[1], '-v', 'quiet', '-re', '-f', " \
+           "'lavfi', '-i', 'testsrc', '-f', 'null', '-'])"
+    code = (f"import sys, time; sys.path.insert(0, {root!r}); import engine\n"
+            f"engine.child_cmd = lambda: [sys.executable, '-c', {busy!r}, {engine.find_ffmpeg()!r}]\n"
+            "import subprocess\np = engine.start_helper([], stdout=subprocess.PIPE)\n"
+            "other = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+            "print(p.pid, p.group is not None, other.pid, flush=True)\ntime.sleep(120)")
+    app = engine.winjob.start([sys.executable, "-c", code], stdout=subprocess.PIPE, creationflags=engine.NO_WINDOW,
+                              cwd=out)
+    pid, grouped, other = app.stdout.readline().split()
+    assert grouped == b"True", "Windows refused the job object"
+    end = time.monotonic() + 20
+    while time.monotonic() < end and not any("ffmpeg" in x for x in procs.tree(int(pid)).values()):
+        time.sleep(0.1)
+    tree, installer, whole = procs.tree(int(pid)), procs.tree(int(other)), procs.tree(app.pid)
+    assert any("ffmpeg" in x for x in tree.values()), tree
+    for p, what in whole.items():
+        if p not in tree and p not in installer:  # only "the app" itself (python.exe from .venv and the real Python)
+            subprocess.run(["taskkill", "/F", "/PID", str(p)], capture_output=True)
+    left = procs.still_running(tree, 10)
+    for p in left:
+        subprocess.run(["taskkill", "/F", "/PID", str(p)], capture_output=True)
+    goes_on = procs.still_running(installer, 0)
+    app.group.end()  # the outer one: ends "the installer"
+    assert not left, f"went on without the app: {left}"
+    assert goes_on, "the installer ended with the app"
+
+
+@check
+def stop_says_whether_it_worked():
+    import subprocess
+    code = "import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); time.sleep(60)"
+    real_cmd, real_run = engine.child_cmd, engine.subprocess.run
+    engine.child_cmd = lambda: [sys.executable, "-c", code]
+    seen = {}
+    try:
+        for refused in (False, True):  # taskkill refuses: the job object still ends everything
+            p = engine.start_helper([], stdout=subprocess.DEVNULL)
+            end = time.monotonic() + 15
+            while len(seen.setdefault(refused, {})) < 3 and time.monotonic() < end:
+                seen[refused] = procs.tree(p.pid)
+                time.sleep(0.1)
+            if refused:
+                engine.subprocess.run = lambda *a, **k: subprocess.CompletedProcess(a, 1)
+            assert engine.kill_tree(p) is True and not procs.still_running(seen[refused]), refused
+            assert engine.kill_tree(p) is True, "stopped already"
+        engine.subprocess.run = lambda *a, **k: subprocess.CompletedProcess(a, 1)
+        p = real_popen = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])  # no job object
+        assert engine.kill_tree(p) is False and p.poll() is not None, "its children may still be there"
+    finally:
+        engine.child_cmd, engine.subprocess.run = real_cmd, real_run
+    assert engine.JobProcess(Job(1, "https://youtu.be/x", Options())).stop() is True
 
 
 # --------------------------------------------------------------------------- #
@@ -1767,7 +2485,11 @@ def live_tiktok():
 
 def main(argv):
     only = argv[argv.index("--only") + 1] if "--only" in argv else None
-    names_ = [only] if only else list(CHECKS)
+    names_ = only.split(",") if only else list(CHECKS)
+    unknown = [n for n in names_ if n not in CHECKS]
+    if unknown:
+        print("no such check:", ", ".join(unknown))
+        return 2
     failed = 0
     for n in names_:
         try:

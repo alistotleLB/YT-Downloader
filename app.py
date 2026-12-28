@@ -983,9 +983,6 @@ def read_entry(e) -> dict:
             "files": [f for f in files if isinstance(f, str) and f]}
 
 
-same_video = getattr(engine, "same_video", lambda url: url)
-
-
 def why_not_saved(e: Exception) -> str:
     if isinstance(e, OSError) and (e.errno == 28 or getattr(e, "winerror", None) in (39, 112)):
         return "the disk is full"
@@ -3089,14 +3086,13 @@ class App(ctk.CTk):
         """Run the lookup in its own process so it can never be blocked by a running download, and can be killed."""
         fd, out = tempfile.mkstemp(prefix="ytdl_probe_", suffix=".json")
         os.close(fd)
-        cmd = engine.child_cmd() + ["--probe", url, "1" if playlist else "0", cookies or "None", out]
+        args = ["--probe", url, "1" if playlist else "0", cookies or "None", out]
         try:
             # Start and register under one lock, so a newer lookup (or quitting) can't miss this one.
             with self._probe_lock:
                 if token != self.fetch_token or self._closing:
                     raise _Superseded()
-                proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                        stderr=subprocess.DEVNULL, cwd=APP_DIR, creationflags=engine.NO_WINDOW)
+                proc = engine.start_helper(args, stdout=subprocess.DEVNULL)
                 self._probes[token] = proc
             try:
                 proc.wait(timeout=LOOKUP_TIMEOUT)
@@ -3292,9 +3288,9 @@ class App(ctk.CTk):
             fits = [vs[0]["height"] for vs in (self.versions or {}).values() if not cap or vs[0]["height"] <= cap]
             same_file = dataclasses.replace(wish, format_id=exact.format_id)
             return sig(same_file) == sig(exact) and (not fits or exact.height == max(fits))
-        video = same_video(url)
+        video = engine.same_video(url)
         for r in self.rows.values():
-            if same_video(r.job.url) == video and alike(r.job.opts) and (r.status in BUSY or r.status == "paused"):
+            if engine.same_video(r.job.url) == video and alike(r.job.opts) and (r.status in BUSY or r.status == "paused"):
                 return {"queued": "waiting", "paused": "paused"}.get(r.status, "downloading")
         return None
 

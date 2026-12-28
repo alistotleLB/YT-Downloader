@@ -966,11 +966,7 @@ def same_video_twice(t):
 def same_video_other_link(t):
     """Another way to write the link to a video that is already waiting is the same download."""
     t.engine.JobProcess = Held
-    if not hasattr(t.engine, "same_video"):  # until the engine's half is joined
-        t.app_same = lambda url: url.split("v=")[-1].split("/")[-1].split("?")[0]
     t.start()
-    if hasattr(t, "app_same"):
-        t.app.same_video = t.app_same
     a = t.a
     for link, rows in (("https://youtu.be/k3Lr9Q2vX0M", 1), ("https://www.youtube.com/watch?v=k3Lr9Q2vX0M", 1),
                        ("https://youtu.be/k3Lr9Q2vX0M?si=abc", 1), ("https://youtu.be/another1234", 2)):
@@ -1093,7 +1089,7 @@ def cannot_be_stopped(t):
 @check
 def resume_then_cancel(t):
     """Cancel removes a paused download's unfinished file, also while it waits to go on."""
-    part = t.path("V - 1080p [k3Lr9Q2vX0M].f137.mp4")
+    part = t.path("V - 1080p [k3Lr9Q2vX0M].f137.mp4")  # the video of URL
     other = t.path("Someone else.mp4.part")
     for p in (part + ".part", other):
         open(p, "w").close()
