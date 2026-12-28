@@ -1,9 +1,11 @@
 """Get the installer ready to build: draws its pictures in the app's colours and prints the app's version.
 
-    .venv\\Scripts\\python.exe installer\\prepare.py <out folder>
+    .venv\\Scripts\\python.exe installer\\prepare.py <out folder> [<app folder>]
 
 Writes welcome.bmp (left side of the first and last pages) and header.bmp (top right of the other pages)
 into <out folder>, at twice the size Windows shows them so they stay sharp on high-DPI screens.
+Also writes payload.nsh: how many files and bytes the built app (dist\\YT Downloader, or <app folder>) has, so the
+installer can tell whether it unpacked all of it. Fails when the built app isn't complete.
 Prints APP_VERSION from app.py (the one place it's written) for build_exe.bat to hand to makensis.
 """
 from __future__ import annotations
@@ -62,10 +64,23 @@ def app_version() -> str:
     return m.group(1)
 
 
+def payload(app: str, path: str) -> None:
+    """Counts exactly what the .nsi packs: the exe, deno.exe and _internal."""
+    files = [os.path.join(app, "YT Downloader.exe"), os.path.join(app, "deno.exe")]
+    lib = [os.path.join(d, f) for d, _, names in os.walk(os.path.join(app, "_internal")) for f in names]
+    missing = [f for f in files if not os.path.isfile(f)] + ([] if lib else [os.path.join(app, "_internal")])
+    if missing:
+        raise SystemExit("The built app isn't complete, missing: " + ", ".join(missing))
+    files += lib
+    with open(path, "w", encoding="ascii") as f:
+        f.write(f"!define PAYLOAD_FILES {len(files)}\n!define PAYLOAD_BYTES {sum(map(os.path.getsize, files))}\n")
+
+
 def main(argv) -> int:
     out = argv[0] if argv else os.path.join(ROOT, "build", "installer")
     os.makedirs(out, exist_ok=True)
     v = app_version()
+    payload(argv[1] if len(argv) > 1 else os.path.join(ROOT, "dist", "YT Downloader"), os.path.join(out, "payload.nsh"))
     welcome(os.path.join(out, "welcome.bmp"), v)
     header(os.path.join(out, "header.bmp"))
     print(v)
