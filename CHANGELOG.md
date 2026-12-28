@@ -2,6 +2,13 @@
 
 What changed for you in each version. Newest first.
 
+## 1.9.1 (2026-12-28)
+- **Downloads never mix:** two versions of the same video can download at the same time, and each gets the right file. Cancel removes only what that download made.
+- **Updates that can't break the app:** an update either finishes completely or puts your old version back. If the app is still downloading, it tells you what will happen first.
+- **Long lists open quickly:** the Downloads list shows 30 at a time, with a button for older ones. "Clear finished" now keeps failed downloads, so you can still try them again.
+- **It tells you more:** a finished download says when subtitles were missing or when it had to take another version, and the app warns you if your list can't be saved.
+- General performance and stability improvements.
+
 ## 1.9.0 (2026-12-26)
 - **Download only a part:** click "Part of it" and drag the two yellow ends on the timeline, or type the start and end times. The picture follows along, and only that part is downloaded, cut exactly at your times.
 - **Several parts, one video:** add more parts on the same timeline and they are joined into one file, in the order they appear in the video. It works for sound too.

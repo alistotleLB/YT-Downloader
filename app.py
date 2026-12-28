@@ -1,7 +1,7 @@
 """YT Downloader — paste a link, pick a quality, download. Powered by yt-dlp."""
 from __future__ import annotations
 
-APP_VERSION = "1.9.0"  # the one place the version is written
+APP_VERSION = "1.9.1"  # the one place the version is written
 GITHUB_REPO = "alistotleLB/YT-Downloader"
 GITHUB_URL = f"https://github.com/{GITHUB_REPO}"
 
