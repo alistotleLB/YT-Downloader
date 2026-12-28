@@ -431,6 +431,38 @@ def quit_with_one_waiting(t):
 
 
 @check
+def question_before_update(t):
+    """Restart to update says what really happens to what is running: only ordinary downloads can be resumed."""
+    t.engine.JobProcess = Held
+    a = t.start()
+    t.add("plain")
+    job = t.engine.Job(a.next_id, URL + "cut", t.engine.Options(out_dir=t.data, parts=[[1, 5]]), title="cut",
+                       cancel=threading.Event())
+    a._enqueue(job)
+    t.add("finishing")
+    t.wait("two to run", lambda: list(t.rows().values()).count("downloading") == 2)
+    t.row("finishing").update_state(status="processing")
+    a.app_dl = ("ready", "9.9.0", t.path("setup.exe"))
+
+    def asked():
+        a.restart_to_update()
+        t.settle(0.3)
+        dlg = [w for w in a.winfo_children() if isinstance(w, t.app.ConfirmDialog)][-1]
+        said = dlg.body.cget("text")
+        dlg.destroy()
+        return said
+    said = asked()
+    assert "resume" in said and "parts of a video" in said and "being finished" in said, said
+    t.row("plain").update_state(status="queued")
+    t.row("finishing").update_state(status="queued")
+    said = asked()
+    assert "parts of a video" in said and "resume" not in said and "finished" not in said, said
+    t.row("cut").update_state(status="queued")
+    said = asked()
+    assert "resume" not in said and "parts" not in said and "are kept" in said, said
+
+
+@check
 def quit_as_it_finishes(t):
     """A part that is completed in the very moment of Quit is finished, not made again next time."""
     t.engine.JobProcess = Held
@@ -505,6 +537,255 @@ def part_pictures_late(t):
     assert a.timeline._base.getpixel((60, 20)) == (0x3A, 0x3D, 0x41), a.timeline._base.getpixel((60, 20))
 
 
+def installed_copy(t):
+    """An installed copy of the app with stand-ins for GitHub; installers are "downloaded" from local files into
+    the data folder, which stands in for the temp folder. answer[0]: what GitHub says the newest release is."""
+    import appinfo
+
+    a = t.start()
+    tempfile.tempdir = t.data
+    t.app.INSTALLED = True
+    answer, fetched = [None], []
+
+    def newest(repo, timeout=10):
+        if isinstance(answer[0], BaseException):
+            raise answer[0]
+        return dict(answer[0])
+    real = appinfo.download_file
+
+    def download(url, dest, progress=None, **k):
+        fetched.append(os.path.basename(dest))
+        return real(url, dest, progress, **k)
+
+    def no_changelog(repo, tag, timeout=10):
+        raise OSError("offline")
+    appinfo.latest_app_release_info, appinfo.download_file, appinfo.fetch_changelog = newest, download, no_changelog
+    a.open_about()
+    return a, answer, fetched
+
+
+def release(t, version, digest=None):
+    """A release as appinfo.parse_release gives it, with a made-up installer behind it."""
+    import hashlib
+    import pathlib
+
+    body = b"MZ" + version.encode() + b"\0" * 1_100_000
+    asset = t.path(f"asset-{version}.bin")
+    with open(asset, "wb") as f:
+        f.write(body)
+    return {"version": version, "tag": "v" + version, "setup_url": pathlib.Path(asset).as_uri(),
+            "page": "https://github.com/alistotleLB/YT-Downloader/releases/tag/v" + version,
+            "digest": digest or "sha256:" + hashlib.sha256(body).hexdigest(), "size": len(body),
+            "notes": [("Thing of " + version, "does it.")]}
+
+
+def check_for_update(t):
+    t.a.check_app()
+    t.wait("the answer", lambda: t.a.app_update[0] != "checking")
+    t.wait("the download", lambda: t.a.app_dl[0] != "downloading")
+    t.settle(0.2)
+
+
+def installers(t):
+    return sorted(n for n in os.listdir(t.data) if n.startswith("YT-Downloader-Setup-"))
+
+
+def update_fetched(t):
+    a, answer, fetched = installed_copy(t)
+    t.write("YT-Downloader-Setup-1.0.0.exe", "an old one")
+    t.write("YT-Downloader-Setup-1.2.0.exe.part", "half of one")
+    answer[0] = release(t, "9.0.0")
+    check_for_update(t)
+    assert a.app_dl[0] == "ready" and fetched == ["YT-Downloader-Setup-9.0.0.exe"], (a.app_dl, fetched)
+    assert installers(t) == ["YT-Downloader-Setup-9.0.0.exe"], installers(t)
+
+
+def update_reused(t):
+    a, answer, fetched = installed_copy(t)
+    answer[0] = release(t, "9.0.0")
+    check_for_update(t)
+    assert a.app_dl[0] == "ready" and fetched == [], ("downloaded again", a.app_dl, fetched)
+    assert "ready to install" in a.about.app_upd_lbl.cget("text")
+
+
+CHECKS["update_downloaded_once"] = (update_fetched, update_reused)
+
+
+@check
+def update_damaged(t):
+    """A download that isn't the file GitHub describes is deleted, said so, and only fetched again on request;
+    the file is checked once more before it is started."""
+    a, answer, fetched = installed_copy(t)
+    started = []
+
+    def popen(cmd, **k):
+        started.append(cmd)
+        raise OSError("a test starts nothing")
+    real_popen, t.app.subprocess.Popen = t.app.subprocess.Popen, popen
+    good = release(t, "9.0.0")
+    answer[0] = dict(good, digest="sha256:" + "0" * 64)
+    check_for_update(t)
+    said = a.about.app_upd_lbl.cget("text")
+    assert a.app_dl[0] == "failed" and "damaged" in said and installers(t) == [], (a.app_dl, said, installers(t))
+    assert a.about.app_upd_btn.winfo_manager() and a.about.app_upd_btn.cget("text") == "Try again"
+    check_for_update(t)
+    t.settle(0.5)
+    assert len(fetched) == 1, ("it kept downloading", fetched)
+    answer[0] = good
+    check_for_update(t)  # GitHub describes the file differently now: worth a new try
+    assert a.app_dl[0] == "ready" and len(fetched) == 2, (a.app_dl, fetched)
+
+    with open(a.app_dl[2], "r+b") as f:  # changed while it waited, same size
+        f.seek(5000)
+        f.write(b"x")
+    a._run_update()
+    t.settle(0.2)
+    assert started == [] and a.app_dl[0] == "failed" and installers(t) == [], (started, a.app_dl, installers(t))
+    assert "damaged" in a.about.app_upd_lbl.cget("text")
+    a.about.app_upd_btn.invoke()  # Try again
+    t.wait("the new download", lambda: a.app_dl[0] == "ready")
+    a._run_update()
+    assert len(started) == 1 and started[0][1] == "/UPDATE", started
+    t.app.subprocess.Popen = real_popen
+
+
+@check
+def update_follows_releases(t):
+    """"Ready to install" always belongs to the newest release: replaced by a newer one, gone when it is
+    withdrawn, kept when the check fails; a replaced download says nothing any more."""
+    import appinfo
+
+    a, answer, fetched = installed_copy(t)
+    answer[0] = release(t, "9.0.0")
+    check_for_update(t)
+    assert a.app_dl[:2] == ("ready", "9.0.0")
+    answer[0] = OSError("offline")
+    check_for_update(t)
+    assert a.app_dl[:2] == ("ready", "9.0.0") and "ready to install" in a.about.app_upd_lbl.cget("text")
+
+    answer[0] = release(t, "9.1.0")
+    check_for_update(t)
+    assert a.app_dl[:2] == ("ready", "9.1.0") and installers(t) == ["YT-Downloader-Setup-9.1.0.exe"], (
+        a.app_dl, installers(t))
+    a.show_update_notes()
+    t.settle(0.3)
+    dlg = [w for w in a.about.winfo_children() if isinstance(w, t.app.ConfirmDialog)][-1]
+    assert "Thing of 9.1.0" in dlg.body.cget("text") and "9.0.0" not in dlg.body.cget("text")
+    dlg.destroy()
+
+    for gone in (getattr(appinfo, "NoRelease", RuntimeError)(), release(t, t.app.APP_VERSION)):
+        answer[0] = release(t, "9.1.0")
+        check_for_update(t)
+        assert a.app_dl[:2] == ("ready", "9.1.0"), a.app_dl
+        answer[0] = gone  # the release was withdrawn, or the newest is the one installed
+        check_for_update(t)
+        said = a.about.app_upd_lbl.cget("text")
+        assert a.app_dl == ("idle",) and "ready" not in said and not a.app_upd_foot.winfo_manager(), (a.app_dl, said)
+    assert installers(t) == [], installers(t)
+
+    # A download still running when a newer release appears: it stops, and nothing late from it counts.
+    hold, late = threading.Event(), []
+    wrapped = appinfo.download_file
+
+    def slow(url, dest, progress=None, **k):
+        if "9.2.0" in dest:
+            hold.wait(30)
+            try:
+                if progress:
+                    progress(0.5)
+                late.append("went on")
+            except Exception:
+                late.append("stopped")
+                raise
+        return wrapped(url, dest, progress, **k)
+    appinfo.download_file = slow
+    answer[0] = release(t, "9.2.0")
+    a.check_app()
+    t.wait("the slow download", lambda: a.app_dl[:2] == ("downloading", "9.2.0"))
+    answer[0] = release(t, "9.3.0")
+    a.check_app()
+    t.wait("the newer one", lambda: a.app_dl[:2] == ("ready", "9.3.0"))
+    hold.set()
+    t.wait("the old one to end", lambda: late)
+    t.settle(0.5)
+    assert late == ["stopped"] and a.app_dl[:2] == ("ready", "9.3.0"), (late, a.app_dl)
+
+
+@check
+def whats_new_before_update(t):
+    """"See what's new" lists every version after this one, from the new version's own changelog, and scrolls."""
+    import appinfo
+
+    a, answer, fetched = installed_copy(t)
+    general = "- General performance and stability improvements.\n"
+    log = ("## 9.1.0\n- **Nine one:** a.\n" + general + "## 9.0.0\n- **Nine oh:** b.\n" + general
+           + f"## {t.app.APP_VERSION}\n- **Already here:** c.\n")
+    appinfo.fetch_changelog = lambda repo, tag, timeout=10: log
+
+    def dialog():
+        a.show_update_notes()
+        t.settle(0.5)
+        return [w for w in a.about.winfo_children() if isinstance(w, t.app.ConfirmDialog)][-1]
+    answer[0] = release(t, "9.1.0")
+    check_for_update(t)
+    d = dialog()
+    said = d.body.cget("text")
+    assert 0 <= said.find("Version 9.1.0") < said.find("Nine one") < said.find("Version 9.0.0") < said.find(
+        "Nine oh"), said
+    assert "Already here" not in said and said.count("General performance") == 1, said
+    assert said.rstrip().endswith("improvements.") and d.body._textbox.yview()[1] == 1.0, "a short list fits"
+    d.destroy()
+    log = "".join(f"## 9.2.{n}\n" + "".join(f"- **Item {n}.{i}:** " + "a long line of words " * 4 + "\n"
+                                             for i in range(8)) for n in range(9, -1, -1))
+    answer[0] = release(t, "9.2.9")
+    check_for_update(t)
+    d = dialog()
+    said = d.body.cget("text")
+    assert "Item 0.0" in said and "Item 9.4" in said and "Item 9.5" not in said, "every version, 5 items each"
+    assert d.body._textbox.yview()[1] < 0.5, "a long list scrolls"
+    assert d.winfo_height() < a.winfo_height(), "the dialog stays a dialog"
+
+
+def updated_from_older(t):
+    t.write("settings.json", {"version": 1, "tour_seen": True, "last_version_seen": "1.6.0"})
+    a = t.start()
+    t.wait("What's new", lambda: a.about is not None and a.about.winfo_exists())
+    said = a.about.notes._textbox.get("1.0", "end")
+    for v in ("1.9.0", "1.8.0", "1.7.0"):
+        assert f"Version {v}" in said, (v, said)
+    assert said.index("Version 1.9.0") < said.index("Version 1.8.0") < said.index("Version 1.7.0")
+    assert "Version 1.6.0" not in said and "Earlier versions" not in said, said
+    assert said.count("General performance") == 1 and said.rstrip().endswith("improvements."), said
+    a._persist()  # as at Quit
+    saved = t.read("settings.json")
+    assert saved["updated_from"] == "1.6.0" and saved["last_version_seen"] == t.app.APP_VERSION, saved
+
+
+def same_list_in_about(t):
+    a = t.start()
+    t.settle(1.2)
+    assert a.about is None, "What's new shows once"
+    a.open_about()
+    t.settle(0.3)
+    said = a.about.notes._textbox.get("1.0", "end")
+    assert 0 <= said.find("Version 1.9.0") < said.find("Version 1.7.0") < said.find("Earlier versions"), said
+    assert said.find("1.6.0") > said.find("Earlier versions") and said.count("General performance") == 1, said
+
+
+CHECKS["whats_new_after_update"] = (updated_from_older, same_list_in_about)
+
+
+@check
+def about_comes_forward_quietly(t):
+    """About raises itself the app's own way, which test runs switch off."""
+    a = t.start()
+    raised = []
+    t.app.raise_window = lambda win, focus=False: raised.append(win)
+    a.open_about()
+    t.settle(0.6)
+    assert a.about in raised, raised
+
+
 @check
 def part_quit(t):
     """A part that is running at Quit starts over next time, with nothing of it left on the disk."""
@@ -575,6 +856,67 @@ def two_at_once(t):
     assert Held.most == 2, f"{Held.most} downloads ran at once"
     order = [r.job.title for r in Held.runs]  # the first two start side by side, in either order
     assert sorted(order[:2]) == ["a", "b"] and order[2:] == ["c", "d", "e"], f"oldest first: {order}"
+
+
+@check
+def engine_update_holds_work(t):
+    """While the engine is updated, nothing that uses it starts: it starts by itself afterwards. Success only when
+    a fresh Python can load the engine."""
+    import appinfo
+    t.engine.JobProcess = Held
+    a = t.start()
+    sys.prefix = t.data  # stands in for run.bat's .venv
+    t.write(getattr(appinfo, "SETUP_MARK", "setup-done.txt"), "x")
+    pip_may_end, loads, looked_up = threading.Event(), [True], []
+    real_run = t.app.subprocess.run
+
+    def fake_run(cmd, *args, **k):
+        done = lambda code, out="", err="": t.app.subprocess.CompletedProcess(cmd, code, out, err)
+        if "pip" in cmd:
+            pip_may_end.wait(30)
+            return done(0)
+        if len(cmd) > 2 and "yt_dlp" in str(cmd[2]):
+            return done(0, "2099.1.1\n") if loads[0] else done(1, "", "ModuleNotFoundError: yt_dlp")
+        return real_run(cmd, *args, **k)
+    t.app.subprocess.run = fake_run
+
+    def probe(token, url, playlist, cookies):
+        looked_up.append(url)
+        return info(720)
+    a._probe = probe
+    running = t.app.subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
+                                     creationflags=0x08000000)
+    a._probes[0] = running  # a lookup that is under way
+    a._set_url_text(URL)
+    a._last_text = URL
+    a._update_engine()
+    assert not os.path.exists(t.path("setup-done.txt")), "quit now, and run.bat would trust a half update"
+    t.add("one")
+    t.settle(0.5)
+    assert not Held.runs, "a download started during the update"
+    t.wait("the running lookup to be stopped", lambda: running.poll() is not None, 10)
+    t.settle(0.3)
+    assert "Updating the engine" in a.p_state.cget("text"), "the download's line says why it waits"
+    a._start_fetch()
+    t.settle(1.0)
+    assert not Held.runs and not looked_up, ("started during the update", len(Held.runs), looked_up)
+    assert t.rows() == {"one": "queued"}
+    assert "engine update" in a.p_state.cget("text"), a.p_state.cget("text")
+    pip_may_end.set()
+    t.wait("the download", lambda: len(Held.runs) == 1)
+    t.wait("the lookup", lambda: looked_up == [URL])
+    t.wait("success", lambda: a.engine_state == "updated")
+    Held.runs[0].go.set()
+    t.wait("it to finish", lambda: t.rows()["one"] == "done")
+
+    # pip says fine, but the engine can't be loaded: said so, and run.bat is told to repair it.
+    loads[0] = False
+    a._update_engine()
+    t.wait("the failure", lambda: a.engine_state in ("failed", "updated"))
+    assert a.engine_state == "failed" and "no longer loads" in a.engine_detail()[0], (a.engine_state,
+                                                                                    a.engine_detail())
+    t.add("two")
+    t.wait("work to go on", lambda: len(Held.runs) == 2)
 
 
 @check

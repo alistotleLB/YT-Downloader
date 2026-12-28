@@ -4,11 +4,13 @@ Python 3 + [CustomTkinter](https://github.com/TomSchimansky/CustomTkinter) aroun
 
 ## Run from source
 
-Double-click `run.bat`. The first time it creates a private `.venv` and installs everything from `requirements.txt` (yt-dlp, ffmpeg via imageio-ffmpeg, the Deno JavaScript runtime YouTube needs). After that, it checks for a newer yt-dlp once a day before starting. If Python is missing it offers to install it with winget.
+Double-click `run.bat`. The first time it creates a private `.venv` and installs everything from `requirements.txt` (yt-dlp, ffmpeg via imageio-ffmpeg, the Deno JavaScript runtime YouTube needs). After that, it checks for a newer yt-dlp once a day before starting. It needs 64-bit Python 3.11 or newer; if there is none it offers to install it with winget.
+
+`.venv\setup-done.txt` (a copy of `requirements.txt`) is written only when everything is installed and loads. Without it, or when `requirements.txt` changes, the next start checks the environment (`appinfo.py setup-check`) and completes or remakes it; a complete one is left alone, so this also works without internet.
 
 ## Build the Windows app
 
-Run `build_exe.bat` (after `run.bat` has created `.venv`; needs [NSIS](https://nsis.sourceforge.io): `winget install NSIS.NSIS`). It updates the engine, bundles everything with PyInstaller into `dist\YT Downloader\`, copies `deno.exe` next to the exe and checks it starts, then builds into `dist\release\`:
+Run `build_exe.bat` (after `run.bat` has created `.venv`; needs [NSIS](https://nsis.sourceforge.io): `winget install NSIS.NSIS`). It updates the engine (yt-dlp and deno, newest), uses the one PyInstaller version named in the script, stops if the window libraries differ from `requirements.txt`, writes the exact versions of everything that went in to `dist\release\versions.txt`, bundles everything with PyInstaller into `dist\YT Downloader\`, copies `deno.exe` next to the exe and checks it starts, then builds into `dist\release\`:
 
 - `YT-Downloader-Setup.exe`, the installer (`installer\YT Downloader.nsi`; its pictures are drawn by `installer\prepare.py` in the app's colours). Per-user, no admin, into `%LOCALAPPDATA%\Programs\YT Downloader`, with Start menu and desktop shortcuts and an Installed apps entry. `/UPDATE` is what the app's "Restart to update" uses.
 - `YT-Downloader-Windows.zip`, the portable copy (the folder inside).
@@ -22,12 +24,12 @@ None of them takes the keyboard or comes to the front: the screenshot test's win
 ```powershell
 .venv\Scripts\python.exe tests\check_engine.py
 ```
-Offline checks of file names, options, error wording, clean-up, the download helper process, What's new and first-run logic. `--only <name>` runs one; `--live` adds real downloads from YouTube and TikTok.
+Offline checks of file names, options, error wording, clean-up, the download helper process, What's new and first-run logic, the app's own update, and `run.bat` and `build_exe.bat` with stand-ins for Python, pip, winget and NSIS. `--only <name>` runs one; `--live` adds real downloads from YouTube and TikTok.
 
 ```powershell
 .venv\Scripts\python.exe tests\check_app.py
 ```
-Runs the real window with stand-in downloads (nothing goes online) and checks the queue, Cancel and Resume, the remembered list, settings and lookups. `--only <name>` runs one.
+Runs the real window with stand-in downloads (nothing goes online) and checks the queue, Cancel and Resume, the remembered list, settings, lookups, the app and engine updates and What's new. `--only <name>` runs one.
 
 ```powershell
 .venv\Scripts\python.exe tests\visual.py
@@ -43,4 +45,4 @@ Runs the real installer on the hidden desktop: installs like a person would (int
 
 1. Raise `APP_VERSION` in `app.py` (the only place it's written) and add a `CHANGELOG.md` section in the same shape as the others: `## X.Y.Z (date)` and at most five `- **Name:** what it does for you` lines. The app's What's new is built from it.
 2. Run `check_engine.py --live`, `check_app.py`, `visual.py` and `build_exe.bat`, then `tests\visual.py --exe --quiet` and `tests\check_installer.py`.
-3. Write `docs\releases\X.Y.Z.md` (its "## What's new" items are what the app shows before updating), tag `vX.Y.Z` and publish a GitHub release with both files from `dist\release\`. Installed copies find `YT-Downloader-Setup.exe` on the latest release, download it in the background and offer "Restart to update"; keep that exact file name.
+3. Write `docs\releases\X.Y.Z.md` (its "## What's new" items are what the app shows before updating), tag `vX.Y.Z` (exactly that shape, on a commit whose `CHANGELOG.md` has the X.Y.Z section: before updating, the app reads What's new from that file) and publish a GitHub release with both files from `dist\release\`. Installed copies check the download against the size and SHA-256 GitHub lists for the file. Installed copies find `YT-Downloader-Setup.exe` on the latest release, download it in the background and offer "Restart to update"; keep that exact file name.

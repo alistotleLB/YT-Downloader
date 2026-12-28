@@ -58,6 +58,7 @@ PARALLEL = 2  # downloads running at the same time
 # video link with list= downloads that one video. The playlist code stays; set True to bring it back.
 PLAYLISTS = False
 NO_PLAYLISTS = "Downloading playlists is not supported yet."
+HELD_DOWNLOAD = "Updating the engine. Your download starts when that's done."
 
 # --------------------------------------------------------------------------- #
 # Look & feel
@@ -1395,6 +1396,69 @@ def _px_font(widget, size: int, weight: str = "normal") -> tuple:
     return (FONT, -round(size * scale), weight)
 
 
+class _NotesBox(ctk.CTkTextbox):
+    """A box of notes that scrolls; like a label, cget("text") gives what it says."""
+
+    def cget(self, what):
+        return self.get("1.0", "end-1c") if what == "text" else super().cget(what)
+
+
+def _insert_notes(box, sections, general: bool, headings: bool) -> None:
+    """What's new, as appinfo.changes_between returns it, with a heading per version when there are several."""
+    tb = box._textbox
+    tb.tag_configure("b", font=_px_font(box, 13, "bold"))
+    tb.tag_configure("h", font=_px_font(box, 13, "bold"), foreground=MUTED, spacing1=6, spacing3=4)
+    tb.tag_configure("gap", font=_px_font(box, 6))
+    for v, items in sections:
+        if headings:
+            box.insert("end", f"Version {v}\n", "h")
+        for name, text in items:
+            if name:
+                box.insert("end", name + ": ", "b")
+            box.insert("end", text + "\n")
+            box.insert("end", "\n", "gap")
+    if general:
+        box.insert("end", appinfo.GENERAL + "\n")
+
+
+class WhatsNewDialog(ConfirmDialog):
+    """A ConfirmDialog whose text is the list of changes: as tall as it needs, and scrolling when that is a lot."""
+
+    TALLEST = 320
+
+    def __init__(self, master, title, sections, general, headings, keep_text, confirm_text, on_confirm):
+        super().__init__(master, title, "", keep_text, confirm_text, on_confirm)
+        wrap = self.body.master
+        self.body.destroy()
+        self.body = _NotesBox(wrap, width=420, height=self.TALLEST, fg_color=CARD, text_color=TEXT, font=font(13),
+                              wrap="word", border_width=0, border_spacing=0, corner_radius=0)
+        self.body.pack(fill="x", pady=(10, 18), before=self.keep_btn.master)
+        _insert_notes(self.body, sections, general, headings)
+        tb = self.body._textbox
+        while tb.get("end-2c") == "\n":  # no empty lines under the last one
+            tb.delete("end-2c")
+        self.body.configure(state="disabled")
+        self._fit(master)
+
+    def _fit(self, master):
+        """As tall as the text, once the window has laid it out (its height depends on the real width)."""
+        if not self.winfo_exists():
+            return
+        tb = self.body._textbox
+        scale = ctk.ScalingTracker.get_widget_scaling(self.body)
+        wide = self.body.winfo_width()
+        if wide < 420 * scale - 2 or tb.winfo_width() < wide - 40 * scale:
+            self.after(15, self._fit, master)
+            return
+        px = tb.count("1.0", "end", "update", "ypixels")
+        px = px[0] if isinstance(px, tuple) else px
+        self.body.configure(height=min(self.TALLEST, round(px / scale) + 6))
+        self.update_idletasks()
+        x = master.winfo_rootx() + (master.winfo_width() - self.winfo_reqwidth()) // 2
+        y = master.winfo_rooty() + (master.winfo_height() - self.winfo_reqheight()) // 3
+        self.geometry(f"+{max(0, x)}+{max(0, y)}")
+
+
 class AboutWindow(ctk.CTkToplevel):
     """About, engine status and What's new in one window. Left: who and what; right: engine, then changes.
     Opened from the footer, or by itself (whats_new=True) the first time a new version starts."""
@@ -1493,12 +1557,23 @@ class AboutWindow(ctk.CTkToplevel):
         wn.grid(row=1, column=0, sticky="nsew", pady=(12, 0))
         wn.grid_columnconfigure(0, weight=1)
         wn.grid_rowconfigure(1, weight=1)
-        ctk.CTkLabel(wn, text=f"What's new in {APP_VERSION}", font=font(15, "bold"), text_color=TEXT,
-                     anchor="w").grid(row=0, column=0, sticky="w", padx=18, pady=(14, 0))
-        self.notes = ctk.CTkTextbox(wn, fg_color=CARD, text_color=TEXT, font=font(13), wrap="word",
-                                    border_width=0, activate_scrollbars=True)
+        # Every version since the one the user had before the last update (settings "updated_from").
+        since = app.settings.get("updated_from")
+        if not (appinfo.looks_like_version(since) and appinfo.is_newer(APP_VERSION, since)):
+            since = None
+        changelog = appinfo.read_changelog(APP_DIR)
+        recent, general = appinfo.changes_between(changelog, since, APP_VERSION)
+        several = bool(recent) and (len(recent) > 1 or recent[0][0] != APP_VERSION)
+        ctk.CTkLabel(wn, text=f"What's new since {since}" if several else f"What's new in {APP_VERSION}",
+                     font=font(15, "bold"), text_color=TEXT, anchor="w").grid(
+            row=0, column=0, sticky="w", padx=18, pady=(14, 0))
+        self.notes = _NotesBox(wn, fg_color=CARD, text_color=TEXT, font=font(13), wrap="word",
+                               border_width=0, activate_scrollbars=True)
         self.notes.grid(row=1, column=0, sticky="nsew", padx=(10, 6), pady=(2, 10))
-        self._fill_notes()
+        _insert_notes(self.notes, recent, general, several)
+        if not whats_new:
+            self._earlier_notes(changelog, since or APP_VERSION)
+        self.notes.configure(state="disabled")
 
         self.close_btn = ctk.CTkButton(self, text="Got it" if whats_new else "Close", width=110, height=34,
                                        corner_radius=10, font=font(13, "bold"), fg_color=ACCENT,
@@ -1513,24 +1588,15 @@ class AboutWindow(ctk.CTkToplevel):
         x = app.winfo_rootx() + (app.winfo_width() - w) // 2
         y = app.winfo_rooty() + (app.winfo_height() - h) // 3
         self.geometry(f"{w}x{h}+{max(0, x)}+{max(0, y)}")
-        self.after(150, self.lift)
+        self.after(150, lambda: raise_window(self))
 
-    def _fill_notes(self):
-        tb = self.notes._textbox
-        tb.tag_configure("b", font=_px_font(self, 13, "bold"))
-        tb.tag_configure("h", font=_px_font(self, 13, "bold"), foreground=MUTED, spacing1=6)
-        tb.tag_configure("gap", font=_px_font(self, 6))
-        sections = appinfo.changelog_sections(appinfo.read_changelog(APP_DIR))
-        current = [s for s in sections if s[0] == APP_VERSION]
-        older = [s for s in sections if s[0] != APP_VERSION]
-        if not current:
-            self.notes.insert("end", "General performance and stability improvements.\n")
-        for _v, _d, items in current:
-            for name, text in items:
-                if name:
-                    self.notes.insert("end", name + ": ", "b")
-                self.notes.insert("end", text + "\n")
-                self.notes.insert("end", "\n", "gap")
+    def _earlier_notes(self, changelog, upto):
+        """About also keeps the older versions, below what's new."""
+        older = []
+        for v, d, items in appinfo.changelog_sections(changelog):
+            kept = [(n, t) for n, t in items if not appinfo.is_general(n, t)]
+            if kept and v != APP_VERSION and not appinfo.is_newer(v, upto):
+                older.append((v, d, kept))
         if older:
             self.notes.insert("end", "\nEarlier versions\n", "h")
         for v, d, items in older:
@@ -1538,7 +1604,6 @@ class AboutWindow(ctk.CTkToplevel):
             for name, text in items:
                 self.notes.insert("end", (f"{name}: " if name else "") + text + "\n")
             self.notes.insert("end", "\n", "gap")
-        self.notes.configure(state="disabled")
 
     def _tour(self):
         self.destroy()
@@ -1555,12 +1620,15 @@ class AboutWindow(ctk.CTkToplevel):
         elif INSTALLED and dl[0] == "ready":
             text, color, notes = f"Version {dl[1]} is ready to install.", AMBER, True
             button = ("Restart to update", a.restart_to_update)
+        elif (INSTALLED and dl[0] == "failed" and upd[0] != "current" and a._update_info().get("setup_url")):
+            if dl[2] == "damaged":
+                text, color = f"The download of version {dl[1]} was damaged, so it wasn't used.", AMBER
+            else:
+                text, color = f"Couldn't download version {dl[1]}. Check your internet connection.", RED
+            button, notes = ("Try again", a._download_update), True
         elif upd[0] == "available":
             page = upd[2]
-            if INSTALLED and dl[0] == "failed" and a.app_release.get("setup_url"):
-                text, color = f"Couldn't download version {upd[1]}. Check your internet connection.", RED
-                button = ("Try again", a._download_update)
-            elif INSTALLED and a.app_release.get("setup_url"):
+            if INSTALLED and a.app_release.get("setup_url"):
                 text, color = f"Version {upd[1]} is out.", AMBER
             elif INSTALLED:
                 text, color = f"Version {upd[1]} is out.", AMBER
@@ -2539,7 +2607,7 @@ class App(ctk.CTk):
             "audio_format": o.audio_format, "audio_bitrate": o.audio_bitrate, "playlist": o.playlist,
             "subtitles": bool(self.sub_var.get()), "sub_langs": self._sub_langs(), "cookies": o.cookies,
             "date_in_name": o.date_in_name,
-            **{k: self.settings[k] for k in ("tour_seen", "last_version_seen") if k in self.settings},
+            **{k: self.settings[k] for k in ("tour_seen", "last_version_seen", "updated_from") if k in self.settings},
         })
 
     def _busy_rows(self) -> list:
@@ -2777,6 +2845,8 @@ class App(ctk.CTk):
             self._reset_preview()
             self._set_state("⚠ " + problem, AMBER)
             return
+        if not self.engine_free.is_set():  # being updated: looked up when that's done
+            return self._hold_lookup()
         self.fetch_token += 1
         token = self.fetch_token
         try:
@@ -3258,6 +3328,7 @@ class App(ctk.CTk):
     def _worker(self):
         while True:
             job: Job = self.jobq.get()
+            self._wait_for_engine()  # not while its files are being replaced
             if job.cancel.is_set():
                 self.events.put(("job", job.id, {"status": "cancelled", "detail": "Cancelled"}))
                 continue
@@ -3357,13 +3428,16 @@ class App(ctk.CTk):
                     _, latest, err = ev
                     self._engine_checked(latest, err)
                 elif kind == "app_latest":
-                    _, version, page, err, setup_url, notes = ev
-                    self._app_checked(version, page, err, setup_url, notes)
+                    if ev[1] == self._app_seq:  # an earlier check's late answer is out of date
+                        self._app_checked(*ev[2:])
                 elif kind == "app_dl":
-                    self._app_dl_event(*ev[1:])
+                    if ev[1] == self._dl_token:  # nothing from a download that was replaced or dropped
+                        self._app_dl_event(*ev[2:])
                 elif kind == "update":
                     _, ok, why, version = ev
                     self._engine_updated(ok, why, version)
+                elif kind == "engine_held":
+                    self._set_state(HELD_DOWNLOAD, ACCENT)
             except Exception:  # noqa: BLE001
                 LOG.error("event %r failed:\n%s", ev[0], traceback.format_exc())
 
@@ -3374,6 +3448,8 @@ class App(ctk.CTk):
         last = self.settings.get("last_version_seen")
         changed = False
         if not isinstance(last, str) or appinfo.is_newer(APP_VERSION, last):
+            if screen == "whats_new":  # it lists everything since this one (1.4.0 had no such field yet)
+                self.settings["updated_from"] = last if isinstance(last, str) else "1.4.0"
             self.settings["last_version_seen"] = APP_VERSION
             changed = True
         if screen == "tour":
@@ -3494,7 +3570,7 @@ class App(ctk.CTk):
                 return f"Version {latest} is out. It comes with the next YT Downloader update.", MUTED
             return f"Version {latest} is out. Updating keeps downloads working.", MUTED
         if st == "updating":
-            return "Downloading and installing. This can take a minute.", MUTED
+            return "Downloading and installing. This can take a minute; new downloads wait for it.", MUTED
         if st == "updated":
             return f"Now using {self.engine_installed}. New lookups and downloads use it straight away.", MUTED
         if st == "offline":
@@ -3535,59 +3611,105 @@ class App(ctk.CTk):
 
         threading.Thread(target=work, daemon=True).start()
 
+    # What belongs to the app's own update (class values: there is one window).
+    app_dl_release: dict = {}  # the release the download in app_dl belongs to, as app_release
+    _app_seq = 0  # the newest check: earlier answers are ignored
+    _dl_token = 0  # the newest download: earlier ones stop and are ignored
+
     def check_app(self):
         """Is a newer YT Downloader published on GitHub? (in the background)"""
         self.app_update = ("checking",)
+        self._app_seq += 1
+        seq = self._app_seq
 
         def work():
             try:
                 r = appinfo.latest_app_release_info(GITHUB_REPO)
-                self.events.put(("app_latest", r["version"], r["page"], None, r["setup_url"], r["notes"]))
-            except Exception as e:  # noqa: BLE001 - offline, no release yet, odd answer: "couldn't check"
-                self.events.put(("app_latest", None, None, str(e), None, None))
+            except appinfo.NoRelease:
+                r = {"version": "", "page": None, "setup_url": None, "notes": None}
+            except Exception as e:  # noqa: BLE001 - offline, odd answer: "couldn't check"
+                self.events.put(("app_latest", seq, None, None, str(e)))
+                return
+            newer = bool(r["version"]) and appinfo.is_newer(r["version"], APP_VERSION)
+            if INSTALLED:  # earlier updates' installers, about 90 MB each
+                temp = tempfile.gettempdir()
+                appinfo.remove_old_installers(temp, appinfo.installer_path(temp, r["version"]) if newer else None)
+            if newer:
+                r["changes"] = appinfo.release_changes(GITHUB_REPO, r, APP_VERSION)
+            self.events.put(("app_latest", seq, r["version"], r["page"], None, r["setup_url"], r["notes"], r))
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _app_checked(self, version, page, err, setup_url=None, notes=None):
+    def _app_checked(self, version, page, err, setup_url=None, notes=None, more=None):
+        """The newest release. version None: couldn't check, and what is ready stays; "": there is no release.
+        more: what else is known of it (digest, size, changes)."""
         if version is None:
             LOG.info("app update check failed: %s", err)
             self.app_update = ("offline",)
-        elif appinfo.is_newer(version, APP_VERSION):
+        elif version and appinfo.is_newer(version, APP_VERSION):
             self.app_update = ("available", version, page)
-            self.app_release = {"setup_url": setup_url, "notes": list(notes or [])}
-            if INSTALLED and setup_url and not (self.app_dl[0] in ("downloading", "ready")
-                                                and self.app_dl[1] == version):
+            self.app_release = {**(more or {}), "version": version, "setup_url": setup_url,
+                                "notes": list(notes or [])}
+            dl = self.app_dl
+            same = (dl[0] != "idle" and dl[1] == version
+                    and self.app_dl_release.get("digest") == self.app_release.get("digest"))
+            if dl[0] != "idle" and dl[1] != version:
+                self._drop_download()  # it belongs to an older release
+            if same and setup_url:
+                self.app_dl_release = dict(self.app_release)
+            # A damaged download isn't fetched again by itself, only with "Try again".
+            done = same and (dl[0] in ("downloading", "ready") or (dl[0] == "failed" and dl[2] == "damaged"))
+            if INSTALLED and setup_url and not done:
                 self._download_update()
-        else:
+        else:  # nothing newer than this copy (any more)
             self.app_update = ("current",)
+            self.app_release = {}
+            self._drop_download()
         self._render_engine()
 
     # ------------------------------------------- app updates (installed) --- #
+    def _drop_download(self):
+        self._dl_token += 1
+        self.app_dl, self.app_dl_release = ("idle",), {}
+
     def _download_update(self):
-        """Fetch the new version's installer in the background; About then offers "Restart to update"."""
-        if self.app_update[0] != "available" or not self.app_release.get("setup_url"):
+        """Fetch the newest release's installer in the background; About then offers "Restart to update"."""
+        release = dict(self.app_release)
+        v, url = release.get("version"), release.get("setup_url")
+        digest, size = release.get("digest"), release.get("size")
+        if not v or not url or (self.app_dl[0] == "downloading" and self.app_dl[1] == v
+                                and self.app_dl_release.get("digest") == digest):
             return
-        if self.app_dl[0] == "downloading":
-            return
-        v, url = self.app_update[1], self.app_release["setup_url"]
-        dest = os.path.join(tempfile.gettempdir(), f"YT-Downloader-Setup-{v}.exe")
-        self.app_dl = ("downloading", v, None)
+        self._dl_token += 1
+        token = self._dl_token
+        dest = appinfo.installer_path(tempfile.gettempdir(), v)
+        self.app_dl, self.app_dl_release = ("downloading", v, None), release
         self._render_engine()
-        LOG.info("downloading app update %s", v)
         last = [0.0]
 
         def progress(frac):
+            if token != self._dl_token:
+                raise appinfo.Superseded()
             now = time.time()
             if now - last[0] >= 0.25:
                 last[0] = now
-                self.events.put(("app_dl", "downloading", v, frac))
+                self.events.put(("app_dl", token, "downloading", v, frac))
 
         def work():
             try:
-                appinfo.download_file(url, dest, progress)
-                self.events.put(("app_dl", "ready", v, dest))
+                if appinfo.verify_installer(dest, digest, size):  # fetched at an earlier start
+                    LOG.info("app update %s is already downloaded", v)
+                else:
+                    LOG.info("downloading app update %s", v)
+                    appinfo.download_file(url, dest, progress, digest=digest, size=size)
+                self.events.put(("app_dl", token, "ready", v, dest))
+            except appinfo.Superseded:
+                LOG.info("app update %s: stopped, a newer download took over", v)
+            except appinfo.Damaged as e:
+                LOG.warning("app update %s is damaged: %s", v, e)
+                self.events.put(("app_dl", token, "failed", v, "damaged"))
             except Exception as e:  # noqa: BLE001
-                self.events.put(("app_dl", "failed", v, str(e)))
+                self.events.put(("app_dl", token, "failed", v, str(e)))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -3599,37 +3721,78 @@ class App(ctk.CTk):
         self.app_dl = (state, version, value)
         self._render_engine()
 
+    def _update_info(self) -> dict:
+        """The release that goes with what About shows: the download's own, otherwise the newest checked."""
+        if self.app_dl[0] != "idle" and self.app_dl_release.get("version") == self.app_dl[1]:
+            return self.app_dl_release
+        return self.app_release
+
     def show_update_notes(self):
-        """ "See what's new" before updating: the new version's items, or its release page if it has none."""
-        notes = self.app_release.get("notes") or []
+        """ "See what's new" before updating: every version after this one, or the release page if unknown."""
+        info = self._update_info()
         v = self.app_dl[1] if self.app_dl[0] != "idle" else (self.app_update + (None, None))[1]
-        if not notes:
-            page = self.app_update[2] if self.app_update[0] == "available" else f"{GITHUB_URL}/releases/latest"
+        page = info.get("page") or (self.app_update[2] if self.app_update[0] == "available"
+                                    else f"{GITHUB_URL}/releases/latest")
+        sections, general = info.get("changes") or ([(v, info["notes"])] if info.get("notes") else [], False)
+        if not sections and not general:
             webbrowser.open(page)
             return
-        body = "\n\n".join((f"{n}: {t}" if n else t) for n, t in notes)
+        several = len(sections) > 1 or bool(sections and sections[0][0] != v)
         ready = self.app_dl[0] == "ready"
-        ConfirmDialog(self.about if self.about is not None and self.about.winfo_exists() else self,
-                      f"What's new in {v}", body, "Later" if ready else "Close",
-                      "Restart to update" if ready else "Release page",
-                      on_confirm=self.restart_to_update if ready else
-                      (lambda: webbrowser.open(self.app_update[2] if self.app_update[0] == "available"
-                                               else f"{GITHUB_URL}/releases/latest")))
+        WhatsNewDialog(self.about if self.about is not None and self.about.winfo_exists() else self,
+                       f"What's new since {APP_VERSION}" if several else f"What's new in {v}",
+                       sections, general, several, "Later" if ready else "Close",
+                       "Restart to update" if ready else "Release page",
+                       on_confirm=self.restart_to_update if ready else (lambda: webbrowser.open(page)))
 
     def restart_to_update(self):
         if self.app_dl[0] != "ready":
             return
-        busy = self._busy_rows()
-        if busy or self.active:
-            ConfirmDialog(self, "Update while downloading?",
-                          "Running downloads are paused, and you can resume them when YT Downloader opens again by "
-                          "itself in about a minute. Your list and the downloads waiting in it are kept.",
-                          "Keep downloading", "Update now", on_confirm=self._run_update)
+        # Whatever must be settled before the app may close for the update goes here, before the question.
+        waiting = self._busy_rows()
+        if waiting:
+            running = [r for r in waiting if r.status != "queued"]
+            ConfirmDialog(self, "Update while downloading?" if running else "Restart to update?",
+                          self._update_warning(running), "Keep downloading" if running else "Not now",
+                          "Update now", on_confirm=self._run_update)
             return
         self._run_update()
 
+    @staticmethod
+    def _update_warning(running) -> str:
+        """What closing for the update really does to the downloads running now (see _quit_now)."""
+        paused = sum(1 for r in running if r.can_pause and r.status == "downloading")
+        parts = sum(1 for r in running if not r.can_pause)
+        finishing = sum(1 for r in running if r.can_pause and r.status == "processing")
+        said = []
+        if paused:
+            said.append("Your running download is paused, and you can resume it." if paused == 1 else
+                        f"Your {paused} running downloads are paused, and you can resume them.")
+        if parts:
+            said.append("The download of parts of a video starts again from the beginning." if parts == 1 else
+                        "Downloads of parts of a video start again from the beginning.")
+        if finishing:
+            said.append("A download that is just being finished starts again from the beginning." if finishing == 1
+                        else "Downloads that are just being finished start again from the beginning.")
+        end = ("YT Downloader opens again by itself in about a minute. Your list and the downloads waiting in it "
+               "are kept.")
+        return " ".join(said) + "\n\n" + end if said else end
+
     def _run_update(self):
-        path = self.app_dl[2]
+        if self.app_dl[0] != "ready":  # replaced or withdrawn while the question was open
+            return
+        v, path = self.app_dl[1], self.app_dl[2]
+        info = self._update_info()
+        if not appinfo.verify_installer(path, info.get("digest"), info.get("size")):
+            LOG.warning("the installer for %s is no longer the right file; removed", v)
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            self.app_dl = ("failed", v, "damaged")
+            self._render_engine()
+            self.open_about()
+            return
         try:
             # /UPDATE: the installer skips its welcome page, waits for this window to close, installs over
             # this copy and opens the new version. Started on its own so it outlives this process.
@@ -3638,10 +3801,10 @@ class App(ctk.CTk):
                              | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
         except OSError as e:
             LOG.warning("could not start the installer: %s", e)
-            self.app_dl = ("failed", self.app_dl[1], str(e))
+            self.app_dl = ("failed", v, str(e))
             self._render_engine()
             return
-        LOG.info("restarting to update to %s", self.app_dl[1])
+        LOG.info("restarting to update to %s", v)
         self._quit_now()
 
     def _engine_checked(self, latest, err):
@@ -3654,6 +3817,30 @@ class App(ctk.CTk):
         self.engine_latest = latest
         self._set_engine("available" if appinfo.is_newer(latest, self.engine_installed) else "current")
 
+    # Cleared while the engine is updated: its files are being replaced, so no helper may start meanwhile.
+    engine_free = threading.Event()
+    engine_free.set()
+    _held_lookup = False
+
+    def _wait_for_engine(self):
+        """For a worker: hold its download until the engine update is over."""
+        if not self.engine_free.is_set():
+            self.events.put(("engine_held",))
+            self.engine_free.wait()
+
+    def _hold_lookup(self):
+        self._held_lookup = True
+        self._reset_preview("Updating the engine…")
+        self._set_state("The video is looked up when the engine update is done.", ACCENT)
+
+    def _release_engine(self):
+        self.engine_free.set()
+        if self.p_state.cget("text") == HELD_DOWNLOAD:
+            self._set_state("")
+        if self._held_lookup:
+            self._held_lookup = False
+            self._start_fetch()
+
     def _update_engine(self):
         if getattr(sys, "frozen", False) or self.engine_state == "updating":
             return
@@ -3662,27 +3849,44 @@ class App(ctk.CTk):
             self._render_engine()
             return
         self._set_engine("updating")
+        lookups = list(self._probes.values())
+        self.engine_free.clear()
+        url = engine.extract_url(self._url_text())
+        if url and url != self.info_url:  # being looked up, or about to be: stopped, and done again afterwards
+            self._start_fetch()
         py = sys.executable
+        # run.bat then looks the environment over at its next start, also if this is stopped halfway.
+        appinfo.forget_setup(sys.prefix)
 
         def work():
             no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            why = ""
             try:
+                for proc in lookups:
+                    proc.wait(15)
                 r = subprocess.run([py, "-m", "pip", "install", "-U", "-q", "yt-dlp[default]", "deno"],
                                    capture_output=True, text=True, timeout=300, creationflags=no_window)
                 if r.returncode != 0:
                     why = (r.stderr.strip().splitlines() or ["unknown reason"])[-1][:160]
-                    self.events.put(("update", False, why, None))
-                    return
-                # This window still has the old engine loaded; ask a fresh Python which version is installed now.
-                v = subprocess.run([py, "-c", "import yt_dlp; print(yt_dlp.version.__version__)"],
-                                   capture_output=True, text=True, timeout=60, creationflags=no_window)
-                self.events.put(("update", True, "", v.stdout.strip() or None))
             except Exception as e:  # noqa: BLE001
-                self.events.put(("update", False, str(e), None))
+                why = str(e)
+            try:
+                # This window still has the old engine loaded; a fresh Python must really load the one that is
+                # there now and say its version, also after a failed install.
+                v = subprocess.run([py, "-c", "import yt_dlp; yt_dlp.YoutubeDL; print(yt_dlp.version.__version__)"],
+                                   capture_output=True, text=True, timeout=60, creationflags=no_window)
+                version = v.stdout.strip() if v.returncode == 0 else ""
+            except Exception:  # noqa: BLE001
+                version = ""
+            if not version[:1].isdigit():
+                why = ("the engine no longer loads. Press Update engine again; if that doesn't help, close the "
+                       "app and start it with run.bat, which repairs it.")
+            self.events.put(("update", not why, why, version or None))
 
         threading.Thread(target=work, daemon=True).start()
 
     def _engine_updated(self, ok, why, version):
+        self._release_engine()
         if not ok:
             LOG.warning("engine update failed: %s", why)
             self._set_engine("failed", (f"The update didn't work: {why}", RED))
