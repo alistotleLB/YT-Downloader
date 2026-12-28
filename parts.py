@@ -260,7 +260,7 @@ def cut(ffmpeg: str, info: dict, parts: list, stem: str, audio: Optional[tuple] 
     Each part is re-encoded into its own temporary file (that is what makes the cut exact, and gives all parts
     the same shape), with uncompressed sound so there is no gap or click where two parts meet; then they are
     joined without touching the picture again. Everything on the way is named stem + '.temp.…', the names
-    engine.cleanup_partials removes after Cancel. With `open_url(url, headers)`, YouTube's streams are read
+    engine.cleanup_tag removes after Cancel. With `open_url(url, headers)`, YouTube's streams are read
     ahead through it, and streams that need the cookies of `cookie_for(url)` come through it too (see ahead.py).
     Every piece and the joined file are measured before the file gets its name."""
     fmts = info.get("requested_formats") or [info]

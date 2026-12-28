@@ -1100,7 +1100,7 @@ def cut_parts(opts: Options, info: dict, ydl, tidy: "TidyNamePP", emit, subs_pp:
     try:
         return _cut_parts(opts, info, ydl, tidy, emit, chosen, ff, stem, subs_pp or SubtitlesPP(ydl))
     except BaseException:
-        cleanup_partials([f"{stem}.{ext}"], owned=True)
+        cleanup_tag([os.path.dirname(stem)], parts_mod.own_tag(stem))
         raise
 
 
@@ -1229,11 +1229,8 @@ def _keep_streams_apart(ydl, tag: str, st: dict, tell: Callable[[str], None]) ->
         note = name + ".src"
         now = {"stream": _identity(info), "size": info.get("filesize"), "total": None}
         old = _read_note(note)
-        if "adopted" in old:
-            same = old["adopted"] == now["stream"][0]
-        else:
-            same = old.get("stream") == now["stream"] and (
-                not old.get("size") or not now["size"] or old["size"] == now["size"])
+        same = old.get("stream") == now["stream"] and (
+            not old.get("size") or not now["size"] or old["size"] == now["size"])
         if same and not (os.path.isfile(name) and not os.path.getsize(name)):
             now["total"] = old.get("total")
         else:
@@ -1554,9 +1551,6 @@ def kill_tree(proc: subprocess.Popen) -> bool:
     return killed
 
 
-_STREAM_RE = re.compile(r"\.f[\w-]+\.\w+$")  # "Title [id].f137.mp4": one stream, before merging
-
-
 CLEANUP_WAIT = 3.0  # seconds to keep trying to remove files that are still open
 
 
@@ -1607,82 +1601,39 @@ def cleanup_tag(folders, tag: str, keep=()) -> list[str]:
     return removed
 
 
-def cleanup_partials(files, owned: bool = False) -> list[str]:
-    """Remove the unfinished pieces of a stopped download that has no code of its own (1.9.0 and older; the others:
-    cleanup_tag). Only names derived from the files this job itself was downloading are touched; finished downloads
-    are never removed. `owned`: a job that makes parts of a video; its names carry a code until they are finished,
-    so all of them go."""
-    removed: list[str] = []
-    give_up = time.monotonic() + CLEANUP_WAIT
-
-    def rm(path: str) -> None:
-        _remove(path, give_up, removed)
-
-    for f in dict.fromkeys(files or []):
-        e = glob.escape(f)
-        if owned:
-            mine = os.path.splitext(f)[0]
-            if parts_mod.own_tag(mine):
-                for p in glob.glob(glob.escape(mine) + ".*"):
-                    rm(p)
+def _remove_old_files(job: Job, others=(), wait: float = 0.0) -> list[str]:
+    """Remove the unfinished files of a download without a code (1.9.0 or older): only those its row names, and none
+    that another row (`others`: their files) names too. The names come from queue.json, which may be damaged: only
+    names such a download makes count, in its own folder and (where the link tells) of its own video. What looks
+    finished always stays: it may be a file from long ago."""
+    def path(f):
+        return os.path.normcase(os.path.abspath(f))
+    o, removed, give_up = job.opts, [], time.monotonic() + wait
+    vid = "" if o.playlist else same_video(job.url)
+    vid = re.escape(vid.split(":", 1)[1]) if vid.startswith(("youtube:", "tiktok:")) else r"[^\[\]]+"
+    # Parts of a video had a code in their names before the other downloads did.
+    ours = re.compile(r" \[" + vid + (" p[0-9a-f]{12}" if o.parts else "") + r"\](\.f[\w-]+)?(?:\.[\w-]+)?\.\w+$")
+    taken = {path(f) for f in others if isinstance(f, str)}
+    for f in dict.fromkeys(x for x in job.files if isinstance(x, str)):
+        m = ours.search(f)
+        if not m or not _inside(f, o.out_dir) or path(f) in taken:
             continue
-        for p in [f + ".part", f + ".ytdl", *glob.glob(e + ".part-Frag*")]:
-            rm(p)
-        if f.lower().endswith(SUB_EXTS):
-            continue
-        stem = _STREAM_RE.sub("", f) if _STREAM_RE.search(f) else os.path.splitext(f)[0]
-        if _STREAM_RE.search(f):
-            rm(f)  # a single stream waiting to be merged
-        for p in glob.glob(glob.escape(stem) + ".temp.*"):
-            rm(p)  # merge / metadata output being written
+        if o.parts:
+            mine = [p for p in glob.glob(glob.escape(os.path.splitext(f)[0]) + ".*") if path(p) != path(f)]
+        else:
+            mine = [f + ".part", f + ".ytdl", *glob.glob(glob.escape(f) + ".part-Frag*")] + ([f] if m.group(1) else [])
+        for p in mine:
+            _remove(p, give_up, removed)
     return removed
 
 
-def _old_files(job: Job) -> list:
-    """The files of a download without a code of its own (1.9.0 or older) that its row knows. The names come from
-    queue.json, which may be damaged: only names such a download makes count, in its own folder and (where the link
-    tells) of its own video."""
-    vid = "" if job.opts.playlist else same_video(job.url)
-    vid = re.escape(vid.split(":", 1)[1]) if vid.startswith(("youtube:", "tiktok:")) else r"[^\[\]]+"
-    ours = re.compile(r" \[" + vid + r"(?: p[0-9a-f]{12})?\]\.[^\[\]\\/]+$")
-    return [f for f in dict.fromkeys(x for x in job.files if isinstance(x, str))
-            if _inside(f, job.opts.out_dir) and ours.search(f)]
-
-
-def adopt_old_files(job: Job) -> bool:
-    """Give a download saved by 1.9.0 or older (no code) a code of its own, and its unfinished files with it:
-    "Title [ID].f137.mp4.part" becomes "Title [ID code].f137.mp4.part", so that it goes on from there. For a job that
-    isn't running; save the list afterwards. False: it had a code already.
-    A complete "Title [ID].mp3" (or .mp4, .srt, ...) stays as it is: it may be a finished one from long ago. What
-    can't be renamed stays too, and that stream starts again."""
-    o = job.opts
-    if job_tag(o):
-        return False
-    files = _old_files(job)
-    codes = [c for c in (parts_mod.own_tag(os.path.splitext(f)[0]) for f in files) if c]
-    o.tag = codes[-1] if o.parts and codes else new_tag()  # parts had a code in their names before
-    if o.parts:
-        return True
-    new = {}
-    for f in files:
-        at = f.rindex("]")
-        stem, name = f[:at], f"{f[:at]} {o.tag}{f[at:]}"
-        new[f] = name
-        stream = re.match(r"\]\.f([\w-]+)\.\w+$", f[at:])
-        old = [f + ".part", f + ".ytdl", *glob.glob(glob.escape(f) + ".part-Frag*"),
-               *glob.glob(glob.escape(stem) + "].temp.*")] + ([f] if stream else [])
-        for path in old:
-            try:
-                os.rename(path, stem + " " + o.tag + path[at:])
-            except OSError:  # not there, or in use
-                pass
-        if stream:
-            try:  # all that is known about it; see _keep_streams_apart
-                _write_note(name + ".src", {"adopted": stream.group(1)})
-            except OSError:
-                pass
-    job.files = [new.get(f, f) for f in job.files]
-    return True
+def start_afresh(job: Job, others=()) -> None:
+    """Let a job that isn't running begin again from nothing, under a new code: one saved by 1.9.0 or older, which had
+    none, or a second one with the same code. What an old one left unfinished is removed where that is safe
+    (`others`: the files of all other rows); what is in use stays. Nothing is waited for."""
+    if not job_tag(job.opts):  # otherwise the files with that code are the other one's
+        _remove_old_files(job, others)
+    job.opts.tag, job.opts.resumed, job.files = new_tag(), False, []
 
 
 class JobProcess:
@@ -1704,8 +1655,9 @@ class JobProcess:
 
     def run(self, emit: Emit) -> None:
         spec, final, gone = None, None, True
-        if adopt_old_files(self.job):  # the app has done that already when it opened; never run without a code
-            self.files = list(self.job.files)
+        if not job_tag(self.job.opts):  # (the app does that already when it opens) never run without a code
+            start_afresh(self.job)
+            self.files = []
         if self.job.opts.parts and self.files:  # an earlier run that was cut short: this one starts over
             self._sweep()
             self.files = []
@@ -1806,10 +1758,7 @@ class JobProcess:
         o, tag = self.job.opts, job_tag(self.job.opts)
         if tag:
             return cleanup_tag(_folders(o, self.files), tag, keep=keep)
-        files = [f for f in _old_files(Job(0, self.job.url, o, files=self.files)) if f not in keep]
-        if o.parts:
-            return cleanup_partials(files, owned=True)
-        return cleanup_partials(files)
+        return _remove_old_files(Job(0, self.job.url, o, files=self.files), wait=CLEANUP_WAIT)
 
 
 def _event_stream():

@@ -587,25 +587,15 @@ def touch(*paths):
 
 @check
 def cleanup_merge():
+    """A download of an older version, without a code: its unfinished files go, whatever looks finished stays."""
     d = tempfile.mkdtemp(dir=TMP)
     base = os.path.join(d, "Clip [x] - 1080p [abc]")
-    finished = os.path.join(d, "Other video - 720p [zzz].mp4")
-    same_video_done = os.path.join(d, "Clip [x] - 720p [abc].mp4")
-    touch(base + ".f137.mp4", base + ".f140.m4a.part", base + ".f140.m4a.ytdl", base + ".temp.mp4",
-          base + ".f137.mp4.part-Frag3", finished, same_video_done)
-    removed = engine.cleanup_partials([base + ".f137.mp4", base + ".f140.m4a"])
-    assert sorted(os.listdir(d)) == sorted([os.path.basename(finished), os.path.basename(same_video_done)]), \
-        (os.listdir(d), removed)
-
-
-@check
-def cleanup_audio():
-    """A song of an older version without a code: what looks finished stays, whatever its row was doing."""
-    d = tempfile.mkdtemp(dir=TMP)
-    src = os.path.join(d, "Song [abc].webm")
-    touch(src, src + ".part", os.path.join(d, "Song [abc].mp3"), os.path.join(d, "Song [abc] - 1080p [abc].mp4"))
-    engine.cleanup_partials([src])
-    assert sorted(os.listdir(d)) == ["Song [abc] - 1080p [abc].mp4", "Song [abc].mp3", "Song [abc].webm"], os.listdir(d)
+    keep = ["Other video - 720p [zzz].mp4", "Clip [x] - 720p [abc].mp4", "Song [abc].webm", "Song [abc].mp3"]
+    touch(base + ".f137.mp4", base + ".f140.m4a.part", base + ".f140.m4a.ytdl", base + ".f137.mp4.part-Frag3",
+          os.path.join(d, "Song [abc].webm.part"), *(os.path.join(d, f) for f in keep))
+    files = [base + ".f137.mp4", base + ".f140.m4a", *(os.path.join(d, f) for f in keep)]
+    engine.JobProcess(Job(1, "https://example.com/v", Options(out_dir=d), files=files)).cleanup()
+    assert sorted(os.listdir(d)) == sorted(keep), os.listdir(d)
 
 
 @check
@@ -628,55 +618,36 @@ def cleanup_by_code():
 
 
 @check
-def adopt_old_files():
-    """A download saved by 1.9.0 or older gets a code, and so do its unfinished files. Finished files and other
-    downloads' files keep their names."""
+def start_afresh():
+    """A download saved by 1.9.0 or older begins again under a new code. Its unfinished files go, but nothing that
+    looks finished, nothing of another video and nothing that another row names too."""
     d, vid = tempfile.mkdtemp(dir=TMP), "jNQXAC9IVRw"
     mine = [f"V - 1080p [{vid}]" + e for e in (".f137.mp4", ".f140.m4a.part", ".f140.m4a.ytdl", ".f140.m4a.part-Frag3",
-                                               ".temp.mp4", ".en.vtt.part")]
+                                               ".en.vtt.part")]
     keep = [f"V [{vid}].mp3", f"V - 1080p [{vid}].mp4", f"V - 1080p [{vid}].en.srt", "V - 1080p [zzzzzzzzzzz].f137.mp4",
-            f"Other [{vid}].f137.mp4.part"]
+            f"Other [{vid}].f137.mp4.part", f"Shared [{vid}].f137.mp4", f"Shared [{vid}].f137.mp4.part",
+            f"New [{vid} {TAG}].f137.mp4"]
     touch(*(os.path.join(d, x) for x in mine + keep))
+    shared = os.path.join(d, f"Shared [{vid}].f137.mp4")
     listed = [os.path.join(d, x) for x in (f"V - 1080p [{vid}].f137.mp4", f"V - 1080p [{vid}].f140.m4a",
-                                           f"V - 1080p [{vid}].en.vtt", *keep[:4])]
-    job = Job(1, f"https://youtu.be/{vid}", Options(out_dir=d), files=list(listed) + [7])
-    assert engine.adopt_old_files(job) is True and engine.job_tag(job.opts), job.opts.tag
-    tag = job.opts.tag
-    got = [x for x in os.listdir(d) if not x.endswith(".src")]
-    assert sorted(got) == sorted([x.replace(f"{vid}]", f"{vid} {tag}]") for x in mine] + keep), got
-    assert job.files[0].endswith(f"[{vid} {tag}].f137.mp4") and len(job.files) == len(listed) + 1, job.files
-    assert engine.adopt_old_files(job) is False and job.opts.tag == tag
-    engine.JobProcess(job).cleanup()
+                                           f"V - 1080p [{vid}].en.vtt", *keep[:4], keep[-1])] + [shared, 7]
+    job = Job(1, f"https://youtu.be/{vid}", Options(out_dir=d, resumed=True), files=list(listed))
+    engine.start_afresh(job, [shared.upper(), None])
+    assert engine.job_tag(job.opts) and job.files == [] and not job.opts.resumed, job
     assert sorted(os.listdir(d)) == sorted(keep), os.listdir(d)
-    # Parts of a video already had a code: that one stays, so that its leftovers can still be removed.
+    # Parts of a video had a code in their names already. Two copied rows get one each.
     part = os.path.join(d, f"V - 0m01s to 0m02s [{vid} {TAG}].mp4")
-    touch(part[:-4] + ".temp.1.mov")
-    job = Job(1, f"https://youtu.be/{vid}", Options(out_dir=d, parts=[[1, 2]]), files=[part])
-    engine.adopt_old_files(job)
-    assert job.opts.tag == TAG
-    engine.JobProcess(job).cleanup()
-    assert sorted(os.listdir(d)) == sorted(keep), os.listdir(d)
-
-
-@check
-def adopted_download_goes_on():
-    """What an older version had fetched of a stream is used, not fetched again, when the site still offers that
-    stream; another one starts from the beginning."""
-    s = local_server()
-    with open(os.path.join(s["root"], "grey.mp4"), "rb") as f:
-        half = f.read()
-    half = half[:len(half) // 2]
-    for old_id, first in (("137", [len(half)]), ("136", [])):
-        out = tempfile.mkdtemp(dir=TMP)
-        f = os.path.join(out, f"T - 1080p [abc].f{old_id}.mp4")
-        with open(f + ".part", "wb") as fh:
-            fh.write(half)
-        job = Job(1, "https://example.com/v", Options(out_dir=out), files=[f])
-        engine.adopt_old_files(job)
-        s["ranges"] = []
-        ev, _ = run_info(two_streams(), out_dir=out, tag=job.opts.tag)
-        assert ev[-1]["status"] == "done" and [x for x in s["ranges"] if x] == first, (old_id, ev[-1], s["ranges"])
-        assert os.listdir(out) == ["T - 1080p.mp4"] and len(frames_of(ev[-1]["filepath"])) == 500, os.listdir(out)
+    touch(part, part[:-4] + ".temp.1.mov", part[:-4] + ".en.vtt")
+    two = [Job(n, f"https://youtu.be/{vid}", Options(out_dir=d, parts=[[1, 2]]), files=[part]) for n in (1, 2)]
+    engine.start_afresh(two[0], two[1].files)
+    assert len(os.listdir(d)) == len(keep) + 3, "the other row names them too"
+    engine.start_afresh(two[1], two[0].files)
+    assert sorted(os.listdir(d)) == sorted([*keep, os.path.basename(part)]), os.listdir(d)
+    assert len({TAG, *(j.opts.tag for j in two)}) == 3, two
+    # A copied entry of a new download: the files with that code belong to the first one.
+    job = Job(1, f"https://youtu.be/{vid}", Options(out_dir=d, tag=TAG), files=[os.path.join(d, keep[-1])])
+    engine.start_afresh(job)
+    assert job.opts.tag != TAG and job.files == [] and os.path.isfile(os.path.join(d, keep[-1]))
 
 
 @check
@@ -1984,7 +1955,7 @@ def cleanup_owned():
     keep = ["T - 0m02s to 0m04s.mp4", "T [x].mp4", "T [x].temp.mp4", "T - 0m02s to 0m04s [x pffffffffffff].temp.1.mov"]
     for f in [mine + e for e in (".mp4", ".temp.1.mov", ".en.srt", ".en.vtt")] + keep:
         open(os.path.join(d, f), "w").close()
-    engine.cleanup_partials([os.path.join(d, mine + ".mp4"), os.path.join(d, "T [x].mp4")], owned=True)
+    engine.cleanup_tag([d], "p0123456789ab")
     assert sorted(os.listdir(d)) == sorted(keep), os.listdir(d)
 
 
