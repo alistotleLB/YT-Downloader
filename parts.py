@@ -159,9 +159,9 @@ def cookies(jar, url: str, only: tuple = ()) -> Optional[str]:
                    for c in jar.get_cookies_for_url(url) if not only or c.name in only) or None
 
 
-def _last_packet(cmd: list, after: float = 0.0) -> tuple:
+def _last_packet(cmd: list, after: float = 0.0, before: float = float("inf")) -> tuple:
     """Runs ffmpeg with one stream, copied. Returns (exit code, seconds at the end of its last picture or bit of
-    sound, 0 when nothing begins at `after` or later; error text). ffmpeg's own progress leaves out the last
+    sound, 0 when none begins between `after` and `before`; error text). ffmpeg's own progress leaves out the last
     pictures: a fifth of a second at 10 pictures a second."""
     end, base = 0.0, 1.0
     with tempfile.TemporaryFile() as err:
@@ -175,7 +175,7 @@ def _last_packet(cmd: list, after: float = 0.0) -> tuple:
                 elif not raw.startswith(b"#"):  # stream, decoding time, showing time, duration, size, checksum
                     f = raw.split(b",")
                     at = int(f[2]) * base
-                    if at >= after:
+                    if after <= at < before:
                         end = max(end, at + int(f[3]) * base)
             code = p.wait()
         except BaseException:
@@ -196,9 +196,9 @@ def _goes_on(ffmpeg: str, args: list, kind: str, start: float, end: float) -> bo
     """Whether the site's stream (`args`: how ffmpeg reads it) has anything between these times. Also True when that
     couldn't be found out."""
     code, sec, err = _last_packet([ffmpeg, "-hide_banner", "-nostdin", "-v", "error", *args[:-2], "-ss", f"{start:.3f}",
-                                   "-t", f"{end - start:.3f}", *args[-2:], "-map", f"0:{kind}:0?", "-copyinkf",
-                                   "-copypriorss", "1"], after=0.001)
-    if "does not contain any stream" in err:  # it was read, and has no picture or no sound at all
+                                   "-t", f"{end - start:.3f}", *args[-2:], "-map", f"0:{kind}:0", "-copyinkf",
+                                   "-copypriorss", "1"], 0.001, end - start)
+    if "matches no streams" in err:  # it was read, and has no picture or no sound at all
         return False
     return bool(code or err or sec)
 

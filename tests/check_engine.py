@@ -1690,8 +1690,13 @@ def parts_short_again_and_again():
         {"url": s["url"] + "/grey.mp4", "vcodec": "avc1", "acodec": "none", "fps": 25},
         {"url": s["url"] + "/tone.m4a", "vcodec": "none", "acodec": "mp4a"}]}
     real = p.run_ffmpeg
-    for less in (["-frames:v", "150"], ["-an"]):
-        p.run_ffmpeg = lambda cmd, on_time=None: real([*cmd[:-1], *less, cmd[-1]] if ".temp.1.mov" in cmd[-1] else cmd, on_time)
+    for less in ("picture", "sound"):  # six of the ten seconds of picture; no sound at all
+        def run_ffmpeg(cmd, on_time=None):
+            if ".temp.1.mov" in cmd[-1]:
+                cmd = [*cmd[:-1], "-an", cmd[-1]] if less == "sound" else [
+                    "trim=end=6," + x.partition(",")[2] if str(x).startswith("trim=") else x for x in cmd]
+            return real(cmd, on_time)
+        p.run_ffmpeg = run_ffmpeg
         try:
             p.cut(ff, info, [[2, 12]], os.path.join(out, "T"))
             raise AssertionError(f"reported as finished: {less}")
