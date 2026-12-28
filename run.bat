@@ -15,6 +15,10 @@ set "TRIES=0"
 set "NEXT="
 2>nul (>>"%LOCK%" break) && call :prepare 9>"%LOCK%"
 if defined NEXT goto %NEXT%
+rem Not got. Either someone else holds it, or nothing can be written in this folder at all.
+set "PROBE=%LOCK%.%RANDOM%"
+2>nul (>"%PROBE%" break) || goto read_only
+del "%PROBE%" >nul 2>&1
 set /a TRIES+=1
 if %TRIES% GEQ 150 goto busy
 if %TRIES% EQU 1 echo Waiting for another YT Downloader setup or update to finish ...
@@ -24,6 +28,19 @@ goto lock
 :launch
 start "" "%PYW%" "%~dp0app.py"
 exit /b 0
+
+rem Nothing can be changed here, so nothing is: an environment that loads is started as it is.
+:read_only
+"%VPY%" -c "%PYOK%" >nul 2>&1 || goto read_only_fail
+"%VPY%" "%CHECK%" setup-check "%REQ%" imports >nul 2>&1 || goto read_only_fail
+if exist "%PYW%" goto launch
+
+:read_only_fail
+echo.
+echo  YT Downloader can't set itself up: this folder can't be written to.
+echo  Move it to a folder of your own (Documents, for example) and run run.bat again.
+pause
+exit /b 1
 
 rem ---- with the lock held: ends by naming what to do next in NEXT ----
 :prepare

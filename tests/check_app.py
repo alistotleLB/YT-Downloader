@@ -1072,6 +1072,42 @@ def restart_starts_installer_last(t):
 
 
 @check
+def restart_looks_again(t):
+    """Between "Restart to update" and the installer's start, downloads are stopped and a question can wait for any
+    time: a release withdrawn or a file changed meanwhile is not started, and the app says so."""
+    import appinfo
+
+    a, answer, fetched = installed_copy(t)
+    started, later = [], []
+    a._quit_now = lambda then=None: later.append(then)
+
+    def press():
+        answer[0] = release(t, "9.0.0")
+        check_for_update(t)
+        a.restart_to_update()
+        t.settle(0.3)
+
+    def then() -> bool:
+        real, t.app.subprocess.Popen = t.app.subprocess.Popen, lambda cmd, **k: started.append(cmd)
+        try:
+            return later[-1]()
+        finally:
+            t.app.subprocess.Popen = real
+
+    press()
+    answer[0] = appinfo.NoRelease()  # withdrawn while the question was open
+    check_for_update(t)
+    assert then() is False and not started, ("a withdrawn release was started", started)
+    assert "wasn't installed" in a.p_state.cget("text"), a.p_state.cget("text")
+
+    press()
+    with open(a.app_dl[2], "r+b") as f:  # changed meanwhile, same size
+        f.seek(5000)
+        f.write(b"x")
+    assert then() is False and not started and a.app_dl[0] == "failed", (started, a.app_dl)
+
+
+@check
 def update_needs_checksum(t):
     """A release GitHub gives no checksum for, or whose installer is taken down, is never fetched, reused or
     started: About offers the release page instead."""
@@ -1509,8 +1545,21 @@ def fake_pip(t, may_end):
     """pip as the app starts it (in a job object, so it ends with the app): waits for may_end, then succeeds."""
     started = []
 
+    class Group:  # its job object, with nothing left in it unless a check says otherwise
+        left = 0
+
+        def end(self):
+            pass
+
+        def running(self):
+            return self.left
+
     class Pip:
         returncode = 0
+        group = Group()
+
+        def poll(self):
+            return 0
 
         def communicate(self, timeout=None):
             may_end.wait(30)
@@ -1519,9 +1568,69 @@ def fake_pip(t, may_end):
     def start(cmd, **kw):
         assert "pip" in cmd, cmd
         started.append(cmd)
-        return Pip()
+        fake_pip.last = Pip()
+        return fake_pip.last
     t.app.winjob.start = start
     return started
+
+
+@check
+def engine_update_holds_on_to_pip(t):
+    """pip is run only in a job object; the lock stays until everything it started is gone; a lookup of which
+    something is still running means no update."""
+    import appinfo
+
+    a = t.start()
+    sys.prefix = os.path.join(t.data, ".venv")
+    may_end = threading.Event()
+    may_end.set()
+    pips = fake_pip(t, may_end)
+    real_run = t.app.subprocess.run
+    t.app.subprocess.run = lambda cmd, *args, **k: (
+        t.app.subprocess.CompletedProcess(cmd, 0, "2099.1.1\n", "") if "yt_dlp" in str(cmd[2:3])
+        else real_run(cmd, *args, **k))
+
+    def update():
+        a._update_engine()
+        t.wait("the update to end", lambda: a.engine_state in ("updated", "failed"), 30)
+        return a.engine_state, a.engine_detail()[0]
+
+    start = t.app.winjob.start
+
+    def refused(cmd, **kw):  # Windows gave it no job object
+        pip = start(cmd, **kw)
+        pip.group, pip.poll = None, lambda: 0
+        pip.communicate = lambda timeout=None: (_ for _ in ()).throw(AssertionError("pip was left to run"))
+        return pip
+    t.app.winjob.start = refused
+    state, said = update()
+    assert state == "failed" and "safely" in said, (state, said)
+    t.app.winjob.start = start
+
+    # pip has ended, but something it started has not.
+    a._set_engine("available")
+    may_end.clear()
+    a._update_engine()
+    t.wait("pip", lambda: len(pips) == 2)
+    fake_pip.last.group.left = 1
+    may_end.set()
+    t.settle(7.0)
+    assert a.engine_state == "updating" and appinfo.lock_setup(sys.prefix) is None, (
+        "let go while something pip started still ran", a.engine_state)
+    fake_pip.last.group.left = 0
+    t.wait("the update to end", lambda: a.engine_state == "updated", 20)
+
+    class Lingering:  # the lookup's own process ended, what it started goes on
+        class group:
+            end = staticmethod(lambda: None)
+            running = staticmethod(lambda: 1)
+
+        def poll(self):
+            return 0
+    a._probes[0], ran = Lingering(), len(pips)
+    state, said = update()
+    assert state == "failed" and "lookup" in said and len(pips) == ran, (state, said, len(pips))
+    a._probes.clear()
 
 
 @check
