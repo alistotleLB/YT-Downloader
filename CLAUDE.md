@@ -15,11 +15,11 @@ Ali's portable Windows app: paste a YouTube or TikTok link, pick a version, down
 ## Rules that break things when missed
 - Lookups (`--probe`) and downloads (`--job`) run in helper processes started from `app.py`. Never run yt-dlp in the window's process: Cancel and Quit rely on killing the helper's process tree.
 - While downloading, file names must keep the video's ID and the download's own code (`Options.tag`) in the bracket, and the height: that is what keeps two downloads, and yt-dlp's "same name" skip, apart. Every new `Job` gets `opts.tag = engine.new_tag()`; Resume and Try again of a failed row keep it. Only the last step (`TidyNamePP`, after the file is complete) removes the bracket, and it never replaces an existing file ("Name (2).mp4").
-- A job with `Options.parts` is made by `engine.cut_parts` in the helper: it can be cancelled, never paused, and `Options.parts` must never be dropped silently (the whole video would be downloaded instead). Its unfinished files all carry a random code (`parts.tag`); `cleanup_partials(owned=True)` removes only names with it.
+- A job with `Options.parts` is made by `engine.cut_parts` in the helper: it can be cancelled, never paused, and `Options.parts` must never be dropped silently (the whole video would be downloaded instead). Its unfinished files carry the download's code, like any other.
 - Buttons don't take the keyboard focus: anything that uses the typed Start/End times calls `_take_times()` first.
 - `ignoreerrors` is on: failures arrive as captured log errors, and `run_job` turns them into Done or Error. Don't remove that check.
 - Never look for a process by its name in tests: other programs on this PC use ffmpeg too. Use `tests/procs.py` with the helper's own process ID (it also compares start times: Windows reuses IDs).
-- Clean-up only touches names derived from the files the job itself reported (`cleanup_partials`). Never glob a folder more widely.
+- Clean-up (`cleanup_tag`) only touches names with this download's own code in the bracket and an ending a download makes. Never glob a folder more widely. Unfinished rows of 1.9.0 or older start from the beginning (`engine.start_afresh`); don't try to carry their files over.
 - Start helpers only with `engine.start_helper` (they end with the app); the update installer and Explorer only with plain `subprocess.Popen` (they must outlive it).
 - `installer\YT Downloader.nsi` swaps versions by renaming, exe out first and in last. Don't write into the live folder before the swap.
 - No Windows message boxes: use `ConfirmDialog` / `show_crash` / `AboutWindow`.
