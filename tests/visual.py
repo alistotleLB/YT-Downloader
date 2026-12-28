@@ -66,7 +66,9 @@ def outside(argv) -> int:
             print("Could not create the hidden desktop:", ctypes.GetLastError())
             return 1
     data = tempfile.mkdtemp(prefix="ytdl_visual_")
-    env = dict(os.environ, YTDL_TEST_DATA_DIR=data)
+    temp = os.path.join(data, "temp")  # never the real one: the app removes its old installers there
+    os.mkdir(temp)
+    env = dict(os.environ, YTDL_TEST_DATA_DIR=data, TEMP=temp, TMP=temp)
     if not quiet:
         env["YTDL_TEST_BEHIND"] = "1"  # every window opens behind the user's, without the keyboard
     block = "".join(f"{a}={b}\0" for a, b in env.items()) + "\0"

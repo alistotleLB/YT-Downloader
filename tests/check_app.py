@@ -2277,12 +2277,14 @@ def main(argv) -> int:
     failed = 0
     for name in names:
         data = tempfile.mkdtemp(prefix="ytdl_app_")
+        temp = os.path.join(data, "temp")  # never the real one: the app removes its old installers there
+        os.mkdir(temp)
         why = ""
         for step in range(len(CHECKS[name])):
             proc = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--inside", name, str(step), root],
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
                                     errors="replace", creationflags=0x08000000,
-                                    env=dict(os.environ, YTDL_TEST_DATA_DIR=data, YTDL_TEST_BEHIND="1",
+                                    env=dict(os.environ, YTDL_TEST_DATA_DIR=data, TEMP=temp, TMP=temp, YTDL_TEST_BEHIND="1",
                                              PYTHONIOENCODING="utf-8"))
             try:
                 out = proc.communicate(timeout=90)[0]
