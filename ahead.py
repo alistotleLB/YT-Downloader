@@ -214,7 +214,8 @@ class Relay:
         self.server, self.url, self.open_url = server, url, open_url
         self.headers = {**(headers or {}), "Accept-Encoding": "identity"}
         self.closed = False
-        self.broken = 0  # the site's answer broke off: its status, or 502
+        self.broken = 0  # the site's answer broke off, and nobody asked for the rest since: its status, or 502
+        self._broke_at = 0
 
     def close(self) -> None:
         self.closed = True
@@ -231,22 +232,27 @@ class Relay:
 
     def answer(self, h: http.server.BaseHTTPRequestHandler) -> None:
         asked = h.headers.get("Range")
+        m = re.match(r"bytes=(\d+)", asked or "")
+        at = int(m.group(1)) if m else 0
         try:
             r = self._open({**self.headers, **({"Range": asked} if asked else {})})
         except Refused as e:
-            self.broken = e.status
+            self.broken, self._broke_at = e.status, at
             return h.send_error(e.status)
+        if at <= self._broke_at:  # ffmpeg goes on where it broke off
+            self.broken = 0
 
         def read() -> bytes:
-            nonlocal left
+            nonlocal left, at
             try:
                 got = r.read(65536)
             except Exception as e:  # noqa: BLE001
-                self.broken = _status(e)
+                self.broken, self._broke_at = _status(e), at
                 raise
             left -= len(got)
+            at += len(got)
             if not got and left > 0:  # it ended early without saying so
-                self.broken = 502
+                self.broken, self._broke_at = 502, at
             return got
         size = r.headers.get("Content-Length") or ""
         left = int(size) if size.isdigit() else 0
@@ -317,7 +323,8 @@ class Server:
         threading.Thread(target=self._http.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
 
     def broken(self) -> int:
-        """Whether an answer to ffmpeg broke off since the last time this was asked: its status, or 0."""
+        """Whether ffmpeg missed something since the last time this was asked, because an answer broke off or was
+        refused: the site's status, or 0."""
         found = 0
         for s in list(self._streams.values()):
             found, s.broken = found or s.broken, 0

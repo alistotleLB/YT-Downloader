@@ -193,14 +193,15 @@ def track_length(ffmpeg: str, path: str, kind: str) -> float:
 
 
 def _goes_on(ffmpeg: str, args: list, kind: str, start: float, end: float) -> bool:
-    """Whether the site's stream (`args`: how ffmpeg reads it) has anything between these times. Also True when that
-    couldn't be found out."""
-    code, sec, err = _last_packet([ffmpeg, "-hide_banner", "-nostdin", "-v", "error", *args[:-2], "-ss", f"{start:.3f}",
+    """Whether the site's stream (`args`: how ffmpeg reads it) has anything that begins between these times, the first
+    one included. Also True when that couldn't be found out."""
+    code, sec, err = _last_packet([ffmpeg, "-hide_banner", "-nostdin", "-v", "error", *args[:-2], "-ss", f"{start:.6f}",
                                    "-t", f"{end - start:.3f}", *args[-2:], "-map", f"0:{kind}:0", "-copyinkf",
-                                   "-copypriorss", "1"], 0.001, end - start)
+                                   "-copypriorss", "1"], -0.002, end - start)
     if "matches no streams" in err:  # it was read, and has no picture or no sound at all
         return False
-    return bool(code or err or sec)
+    # (Sound often has a little silence after its end that isn't played.)
+    return bool(sec > (0 if kind == "v" else 0.1) or code or _why(err) in (NETWORK, REFUSED))
 
 
 def file_length(ffmpeg: str, path: str) -> Optional[float]:
@@ -234,15 +235,19 @@ def run_ffmpeg(cmd: list, on_time: Optional[Callable[[float], None]] = None) -> 
         return code, done, err.read().decode("utf-8", "replace").strip()
 
 
+NETWORK = "Network problem — check your connection and try again."
+REFUSED = "The site refused the download.  → Try again."
+
+
 def _why(text: str) -> str:
     low = text.lower()
     if "no space left" in low:
         return "The disk is full."
     if "403" in low or "forbidden" in low:
-        return "The site refused the download.  → Try again."
+        return REFUSED
     if any(w in low for w in ("connection", "timed out", "resolve", "i/o error", "tls", "end of file",
                               "network", "5xx", "server returned")):
-        return "Network problem — check your connection and try again."
+        return NETWORK
     lines = [x for x in text.splitlines() if x.strip()]
     return f"Cutting the video failed ({lines[-1].strip()[:160]})." if lines else "Cutting the video failed."
 
@@ -293,9 +298,10 @@ def cut(ffmpeg: str, info: dict, parts: list, stem: str, audio: Optional[tuple] 
                 local = server.add(ahead.Stream(f["url"], f.get("http_headers"), open_url, f.get("tbr") or 0,
                                                 ahead.second_address(f["url"])))
                 inputs[n] = [*_LOCAL, "-i", local]
-            elif cookie_for(f["url"]) or any(k.lower() in _SECRET for k in f.get("http_headers") or {}):
+            elif cookie_for(f["url"]) or open_url and "m3u8" in (f.get("protocol") or "") or any(k.lower() in _SECRET for k in f.get("http_headers") or {}):
                 if not open_url:
                     raise CutError("This version of the video can't be cut. Choose another resolution.")
+                # (HLS always: ffmpeg skips a piece it can't get without a word, our server knows.)
                 server = server or ahead.Server()
                 inputs[n] = relay_args(server, f, open_url)
         for n, (a, b) in enumerate(parts, 1):
@@ -342,36 +348,25 @@ def cut(ffmpeg: str, info: dict, parts: list, stem: str, audio: Optional[tuple] 
                 if code != 0 or not os.path.isfile(piece):
                     raise CutError(_why(err))
                 got = {k: track_length(ffmpeg, piece, k) for k in kinds}
-                if got.get("a") == 0 and vi is not None and used[ai].get("acodec") is None:
-                    kinds.remove("a")  # the site didn't say whether there is any sound: there is none
-                if vi is not None and got["v"] < 0.01 and (err or not got.get("a")):
-                    raise CutError(_why(err) if err else "There is no picture in the part you chose. Choose it again.")
                 # ffmpeg can end "well" after a lost connection, with a part that is too short, or with only its
-                # picture or only its sound too short. Everything has to be there, to about a frame. Only the very
-                # end of a video may be a little earlier than the length the site gives.
-                near_end = not length or b >= length - 2
-
-                def least(kind, allowed, size=b - a, near_end=near_end):
-                    exact = max(0.1, frame if kind == "v" else 0.0)
-                    return max(size / 2, size - allowed) if near_end else size - exact
-                if max(got.values()) < least(kinds[0], 2.5 if length else 1.0):
-                    raise CutError(_why(err) if err else "Network problem — check your connection and try again.")
-                short = [k for k in kinds if got[k] < least(k, 1.25)]
-                if not short:
+                # picture or only its sound too short. Everything has to be there, to about a frame.
+                short = [k for k in kinds if got[k] < b - a - max(0.1, frame if k == "v" else 0.0)]
+                if not short and not broken:
                     break
-                if err:
+                if short and err:
                     raise CutError(_why(err))
-                # The picture or the sound alone is short and ffmpeg has no complaint. Many videos are like that (the
-                # sound really ends before the picture). So the site is asked for what is missing: only when there
-                # is nothing there, that is how the video is.
-                lost = [k for k in short if _goes_on(ffmpeg, inputs[vi if k == "v" else ai], k, a + got[k] + (
-                    frame if k == "v" else 0.1), b)]
-                if not lost and not (server and server.broken()):
+                # Nobody complained. Many videos are like that: the sound ends before the picture, or all of it a little
+                # before the length the site gives. So the site is asked for what is missing.
+                lost = broken or [k for k in short if _goes_on(ffmpeg, inputs[vi if k == "v" else ai], k, a + got[k], b)]
+                if not lost and not (server and server.broken()):  # it really ends there
                     if vi is not None and got["v"] < (b - a) / 2:
                         raise CutError("There is no picture in the part you chose. Choose it again.")
+                    rounding = 2.5 if length and b >= length - 2 else 0.0 if length else 1.0
+                    if max(got.values()) < max((b - a) / 2, b - a - max(rounding, frame, 0.1)):
+                        raise CutError("This video ends before the end of the part you chose. Choose it again.")
                     break
                 if tries == 3:
-                    raise CutError("Network problem — check your connection and try again.")
+                    raise CutError(NETWORK)
             got_all.append(got)
             before += b - a
 

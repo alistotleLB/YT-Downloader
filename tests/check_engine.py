@@ -1235,6 +1235,51 @@ def made_again_under_the_same_number():
 
 
 @check
+def what_makes_a_stream_the_same():
+    """Another spelling of the same address is the same stream; another size or making isn't. Only what a download
+    makes is removed, and a note is never half written."""
+    f = {"format_id": "140", "ext": "m4a", "vcodec": "none", "acodec": "mp4a", "filesize": 5}
+    a, b, c, d = (engine._identity({**f, "url": "https://x.googlevideo.com/" + u}) for u in (
+        "videoplayback?lmt=17&xtags=acont%3Doriginal%3Alang%3Den", "videoplayback?a=1&xtags=lang=en:acont=original&lmt=17",
+        "videoplayback/lmt/17/xtags/lang%3Den%3Aacont%3Doriginal/x", "videoplayback?lmt=17&xtags=lang%3Dfr"))
+    assert a == b == c and a != d and engine._same_stream(a, b) and not engine._same_stream(a, d), (a, b, c, d)
+    assert engine._same_stream(a, {**a, "size": None}) and not engine._same_stream(a, {**a, "size": 6})
+    assert not engine._same_stream(None, a) and not engine._same_stream({}, a)
+
+    out = tempfile.mkdtemp(dir=TMP)
+    stem = os.path.join(out, f"T [abc {TAG}]")
+
+    class Y:
+        def prepare_filename(self, info):
+            return stem + ".mp4"
+    info = {"requested_formats": [f, {**f, "format_id": "137", "filesize": 9}]}
+    engine._same_streams_only(Y(), info)
+    mine = [stem + ".mp4", stem + ".docx", stem + ".txt", stem + ".en.srt"]
+    touch(*mine)
+    engine._same_streams_only(Y(), info)
+    assert all(map(os.path.isfile, mine)), os.listdir(out)
+    info["requested_formats"][1]["filesize"] = 10
+    engine._same_streams_only(Y(), info)
+    assert not os.path.isfile(mine[0]) and all(map(os.path.isfile, mine[1:])), os.listdir(out)
+
+    dump = engine.json.dump
+
+    def ended(what, fh):  # the helper is ended while it writes
+        fh.write('{"streams": [')
+        raise KeyboardInterrupt
+    before = engine._read_note(stem + ".src")
+    engine.json.dump = ended
+    try:
+        engine._write_note(stem + ".src", {"streams": []})
+        raise AssertionError("not reached")
+    except KeyboardInterrupt:
+        pass
+    finally:
+        engine.json.dump = dump
+    assert before["streams"] and engine._read_note(stem + ".src") == before
+
+
+@check
 def helper_cancel_download():
     s = local_server()
     out = tempfile.mkdtemp(dir=TMP)
@@ -1661,20 +1706,81 @@ def parts_short_again_and_again():
         {"url": s["url"] + "/grey.mp4", "vcodec": "avc1", "acodec": "none", "fps": 25},
         {"url": s["url"] + "/tone.m4a", "vcodec": "none", "acodec": "mp4a"}]}
     real = p.run_ffmpeg
-    for less in ("picture", "sound"):  # six of the ten seconds of picture; no sound at all
+    # Six of the ten seconds of picture. One second less, near the end of the video. No sound at all, also when the
+    # site didn't say whether there is any.
+    unsaid = {"title": "T", "duration": 20, "url": s["url"] + "/both.mp4", "fps": 25}
+    for less, info, part in ((6, info, [2, 12]), (9, info, [9.5, 19.5]), ("sound", info, [2, 12]),
+                             ("sound", unsaid, [2, 12])):
         def run_ffmpeg(cmd, on_time=None):
             if ".temp.1.mov" in cmd[-1]:
                 cmd = [*cmd[:-1], "-an", cmd[-1]] if less == "sound" else [
-                    "trim=end=6," + x.partition(",")[2] if str(x).startswith("trim=") else x for x in cmd]
+                    f"trim=end={less}," + x.partition(",")[2] if str(x).startswith("trim=") else x for x in cmd]
             return real(cmd, on_time)
         p.run_ffmpeg = run_ffmpeg
         try:
-            p.cut(ff, info, [[2, 12]], os.path.join(out, "T"))
+            p.cut(ff, info, [part], os.path.join(out, "T"))
             raise AssertionError(f"reported as finished: {less}")
         except p.CutError as e:
             assert "Network" in str(e) and os.listdir(out) == [], (e, os.listdir(out))
         finally:
             p.run_ffmpeg = real
+
+
+@check
+def parts_where_the_source_ends():
+    """Asking the site for what is missing: the very last picture counts, the end itself doesn't."""
+    s, p, ff = local_server(), engine.parts_mod, engine.find_ffmpeg()
+
+    def goes_on(name, kind, start, end):
+        return p._goes_on(ff, ["-rw_timeout", "30000000", "-i", f"{s['url']}/{name}"], kind, start, end)
+    assert goes_on("grey.mp4", "v", 19.96, 20.5) and goes_on("grey.mp4", "v", 3, 3.5)
+    assert not goes_on("grey.mp4", "v", 20, 20.5) and not goes_on("grey.mp4", "a", 3, 4)
+    assert goes_on("tone.m4a", "a", 19, 19.5) and not goes_on("tone.m4a", "a", 20, 21)
+    assert goes_on("nowhere.mp4", "v", 3, 4), "it couldn't be found out"
+
+
+@check
+def parts_with_a_hole():
+    """One piece of an HLS stream can't be fetched. ffmpeg leaves it out without a word, and the end is there: still an
+    error. An answer that broke off and went on is none."""
+    import urllib.error
+    import urllib.request
+    s, p, ff = local_server(), engine.parts_mod, engine.find_ffmpeg()
+    with open(os.path.join(s["root"], "hls", "v.m3u8"), encoding="utf-8") as f:
+        pieces = [x.strip() for x in f if x.strip() and not x.startswith("#")]
+
+    def open_url(url, headers, bad=pieces[1]):
+        if url.endswith(bad):
+            raise urllib.error.HTTPError(url, 404, "gone", None, None)
+        return urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=20)
+    info = {"title": "T", "duration": 8, "url": s["url"] + "/hls/v.m3u8", "vcodec": "avc1", "acodec": "mp4a", "fps": 25,
+            "protocol": "m3u8_native"}
+    out = tempfile.mkdtemp(dir=TMP)
+    try:
+        p.cut(ff, info, [[0.5, 7]], os.path.join(out, "T"), open_url=open_url)
+        raise AssertionError("reported as finished")
+    except p.CutError as e:
+        assert os.listdir(out) == [], (e, os.listdir(out))
+    path = p.cut(ff, info, [[0.5, 7]], os.path.join(out, "T"), open_url=lambda u, h: open_url(u, h, "none"))
+    assert len(frames_of(path)) in (162, 163), len(frames_of(path))
+
+    broke = []
+
+    def breaks_off(url, headers):
+        r = open_url(url, headers, "none")
+        if not broke:
+            broke.append(url)
+            read, left = r.read, [1500]
+
+            def some(n):
+                got = read(min(n, left[0]))
+                left[0] -= len(got)
+                return got
+            r.read = some
+        return r
+    path = p.cut(ff, {**info, "url": s["url"] + "/both.mp4", "protocol": "http", "duration": 20,
+                      "http_headers": {"Cookie": "x"}}, [[2, 4]], os.path.join(out, "U"), open_url=breaks_off)
+    assert broke and len(frames_of(path)) == 50, len(frames_of(path))
 
 
 @check
@@ -2233,6 +2339,52 @@ def nothing_escapes_the_group():
         assert len(tree) >= 3 and not left, (tree, left)
     finally:
         engine.winjob.Group.__init__, engine.child_cmd = real, real_cmd
+
+
+@check
+def start_that_fails():
+    """Something goes wrong between making a helper and letting it run: it isn't left behind, waiting for ever."""
+    import subprocess
+    made, w = [], engine.winjob
+    popen, resume, init = subprocess.Popen, w._nt, w.Group.__init__
+
+    def make(*a, **k):
+        made.append(popen(*a, **k))
+        return made[-1]
+
+    class Refuses:
+        NtResumeProcess = staticmethod(lambda h: -1)
+
+    def stopped(self, proc):
+        self._h = None
+        raise KeyboardInterrupt
+    subprocess.Popen = make
+    try:
+        for change in ("resume", "group"):
+            if change == "resume":
+                w._nt = Refuses
+            else:
+                w._nt, w.Group.__init__ = resume, stopped
+            try:
+                w.start([sys.executable, "-c", "import time; time.sleep(60)"])
+                raise AssertionError("not reached")
+            except (OSError, KeyboardInterrupt):
+                pass
+            assert made[-1].returncode is not None, f"{change}: it is still there"
+    finally:
+        subprocess.Popen, w._nt, w.Group.__init__ = popen, resume, init
+        for x in made:
+            x.kill()
+
+    def refused(self, proc):
+        self._h = None
+        raise OSError("no")
+    w.Group.__init__ = refused
+    try:
+        p = w.start([sys.executable, "-c", "pass"])
+        assert p.group is None and p.wait(20) == 0, "it runs without one, and says so"
+    finally:
+        w.Group.__init__ = init
 
 
 @check

@@ -1168,6 +1168,7 @@ def _cut_parts(opts, info, ydl, tidy, emit, chosen, ff, stem, subs_pp) -> str:
 
 Emit = Callable[..., None]
 SUB_EXTS = (".vtt", ".srt", ".ass", ".ttml", ".srv1", ".srv2", ".srv3", ".json3", ".lrc")
+MEDIA_KINDS = (*MEDIA_EXTENSIONS.video, *MEDIA_EXTENSIONS.audio, "ts", "unknown_video")  # what a download can make
 PROGRESS_EVERY = 0.2  # seconds between progress updates
 
 
@@ -1175,11 +1176,19 @@ class _OtherStream(Exception):
     """The site now gives another file at the address of a half-finished download."""
 
 
-def _identity(f: dict) -> list:
+def _identity(f: dict) -> dict:
     """What tells one of the site's streams from another. YouTube's addresses also say which making of it this is
     (lmt) and its language or sound treatment (xtags): it sometimes makes a stream again, under the same number."""
-    return [str(f.get(k)) for k in ("format_id", "ext", "vcodec", "acodec", "width", "height")] + [
-        "=".join(x) for x in sorted(set(re.findall(r"[?&/](lmt|xtags)[=/]([^&/]+)", f.get("url") or "")))]
+    url = f.get("url") or ""
+    extra = [(k, v) for k, v in urllib.parse.parse_qsl(_split(url).query) if k in ("lmt", "xtags")] + [
+        (k, urllib.parse.unquote(v)) for k, v in re.findall(r"/(lmt|xtags)/([^/?]+)", url)]
+    return {"stream": [str(f.get(k)) for k in ("format_id", "ext", "vcodec", "acodec", "width", "height")] + [
+        f"{k}={':'.join(sorted(v.split(':')))}" for k, v in sorted(set(extra))], "size": f.get("filesize")}
+
+
+def _same_stream(old, now: dict) -> bool:
+    return isinstance(old, dict) and old.get("stream") == now["stream"] and (
+        not old.get("size") or not now["size"] or old["size"] == now["size"])
 
 
 def _read_note(path: str) -> dict:
@@ -1192,21 +1201,31 @@ def _read_note(path: str) -> dict:
 
 
 def _write_note(path: str, what: dict) -> None:
+    """All of it or nothing: this process can be ended at any moment."""
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
+    with open(path + ".part", "w", encoding="utf-8") as f:
         json.dump(what, f)
+    give_up = time.monotonic() + CLEANUP_WAIT
+    while True:
+        try:
+            return os.replace(path + ".part", path)
+        except PermissionError:  # a virus scanner still reads it
+            if time.monotonic() > give_up:
+                raise
+            time.sleep(0.05)
 
 
 def _same_streams_only(ydl, info: dict) -> None:
     """A failed download can have left its complete video, which yt-dlp then takes as it is. Only right when it was
     made of the streams that are chosen now; otherwise it goes. (Before anything is downloaded.)"""
     stem = os.path.splitext(ydl.prepare_filename(info))[0]
-    now = {"streams": [_identity(f) for f in info.get("requested_formats") or [info]]}
-    if _read_note(stem + ".src") != now:
-        for p in glob.glob(glob.escape(stem) + ".*"):
-            if "." not in p[len(stem) + 1:] and not p.endswith((".src", *SUB_EXTS)):
-                os.remove(p)
-        _write_note(stem + ".src", now)
+    now = [_identity(f) for f in info.get("requested_formats") or [info]]
+    old = _read_note(stem + ".src").get("streams")
+    if not isinstance(old, list) or len(old) != len(now) or not all(map(_same_stream, old, now)):
+        for kind in MEDIA_KINDS:
+            if os.path.isfile(f"{stem}.{kind}"):
+                os.remove(f"{stem}.{kind}")
+    _write_note(stem + ".src", {"streams": now})
 
 
 def _keep_streams_apart(ydl, tag: str, st: dict, tell: Callable[[str], None]) -> None:
@@ -1227,11 +1246,8 @@ def _keep_streams_apart(ydl, tag: str, st: dict, tell: Callable[[str], None]) ->
         if subtitle or test or not tag:
             return real(name, info, subtitle=subtitle, test=test)
         note = name + ".src"
-        now = {"stream": _identity(info), "size": info.get("filesize"), "total": None}
-        old = _read_note(note)
-        same = old.get("stream") == now["stream"] and (
-            not old.get("size") or not now["size"] or old["size"] == now["size"])
-        if same and not (os.path.isfile(name) and not os.path.getsize(name)):
+        now, old = {**_identity(info), "total": None}, _read_note(note)
+        if _same_stream(old, now) and not (os.path.isfile(name) and not os.path.getsize(name)):
             now["total"] = old.get("total")
         else:
             restart(name)
@@ -1585,8 +1601,7 @@ def cleanup_tag(folders, tag: str, keep=()) -> list[str]:
     give_up = time.monotonic() + CLEANUP_WAIT
     keep = {os.path.normcase(os.path.abspath(p)) for p in keep if p}
     # "Title [ID code]" and an ending of a download: .f137.mp4.part, .temp.2.mov, .en.vtt, .mp4.src, ...
-    kinds = "|".join((*MEDIA_EXTENSIONS.video, *MEDIA_EXTENSIONS.audio, *(x[1:] for x in SUB_EXTS), "dfxp", "tt", "sbv",
-                      "json", "xml", "ts", "unknown_video", "src"))
+    kinds = "|".join((*MEDIA_KINDS, *(x[1:] for x in SUB_EXTS), "dfxp", "tt", "sbv", "json", "xml", "src"))
     ours = re.compile(rf" \[.* {re.escape(tag)}\](?:\.temp\.txt|(?:\.f[\w-]+)?(?:\.temp)?(?:\.[\w-]+)?\.(?:{kinds})"
                       r"(?:\.part|\.part-Frag\d+(?:\.part)?|\.ytdl|\.src)*)$", re.I)
     for folder in folders:

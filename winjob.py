@@ -85,13 +85,16 @@ def start(cmd: list, **kw) -> subprocess.Popen:
         proc.group = None  # type: ignore[attr-defined]
         return proc
     proc = subprocess.Popen(cmd, **{**kw, "creationflags": kw.get("creationflags", 0) | SUSPENDED})
-    group: Optional[Group] = None
+    proc.group = None  # type: ignore[attr-defined]
     try:
-        group = Group(proc)
-    except OSError as e:
-        logging.getLogger("ytdl").warning("helper %d has no job object (%s): after a crash it could go on", proc.pid, e)
-    proc.group = group  # type: ignore[attr-defined]
-    if _nt.NtResumeProcess(int(proc._handle)) < 0:
+        try:
+            proc.group = Group(proc)  # type: ignore[attr-defined]
+        except OSError as e:
+            logging.getLogger("ytdl").warning("helper %d has no job object (%s): after a crash it could go on", proc.pid, e)
+        if _nt.NtResumeProcess(int(proc._handle)) < 0:
+            raise OSError("Windows didn't let it start")
+    except BaseException:  # never leave one behind that waits for ever
         proc.kill()
-        raise OSError("Windows didn't let it start")
+        proc.wait()
+        raise
     return proc
