@@ -752,7 +752,7 @@ def update_ready(t):
     t.app.appinfo.verify_installer = lambda *_: True
 
     def popen(cmd, **k):
-        did.append((cmd[1], Held.now, [r["status"] for r in t.read("queue.json")["rows"]]))
+        did.append(("/UPDATE" in cmd, Held.now, [r["status"] for r in t.read("queue.json")["rows"]]))
     t.app.subprocess.Popen = popen
     t.app.os._exit = lambda code: did.append("left")
     a.destroy = lambda: None
@@ -766,7 +766,7 @@ def update_stops_first(t):
     """Restart to update: the downloads stop, the list is saved as it is then, and only then the installer starts."""
     a, row, did = update_ready(t)
     a._confirm_update.confirm_btn.invoke()
-    assert did == [("/UPDATE", 0, ["paused"]), "left"], did
+    assert did == [(True, 0, ["paused"]), "left"], did
 
 
 @check
@@ -793,20 +793,32 @@ def update_not_saved(t):
     a.restart_to_update()
     next(w for w in a.winfo_children() if isinstance(w, t.app.ConfirmDialog)).confirm_btn.invoke()
     a._quit_dialog.confirm_btn.invoke()
-    assert len(did) == 2 and did[0][:2] == ("/UPDATE", 0) and did[1] == "left", did
+    assert len(did) == 2 and did[0][:2] == (True, 0) and did[1] == "left", did
 
 
 @check
 def update_does_not_start(t):
-    """The installer can't be started: the app is still there, and its downloads go on."""
-    a, row, did = update_ready(t)
+    """The installer can't be started: the app is still there and says so, and its downloads go on."""
+    t.engine.JobProcess = Held
+    a, answer, fetched = installed_copy(t)
+    answer[0] = release(t, "9.0.0")
+    check_for_update(t)
+    a.about.destroy()
+    row, left = t.add("V"), []
+    t.wait("it", lambda: row.status == "downloading")
+    t.app.os._exit = lambda code: left.append(1)
+    a.destroy = lambda: None
 
     def popen(cmd, **k):
         raise OSError("made to fail")
-    t.app.subprocess.Popen = popen
-    a._confirm_update.confirm_btn.invoke()
-    t.wait("it to go on", lambda: row.status == "downloading")
-    assert did == [] and a.app_dl[0] == "failed" and not a._closing, (did, a.app_dl)
+    real_popen, t.app.subprocess.Popen = t.app.subprocess.Popen, popen
+    a._run_update()
+    t.app.subprocess.Popen = real_popen
+    assert Held.runs[0].paused, "nothing was stopped"
+    t.wait("it to go on", lambda: row.status == "downloading" and len(Held.runs) == 2)
+    said = a.about.app_upd_lbl.cget("text")
+    assert not left and a.app_dl[0] == "failed" and "couldn't start" in said, (left, a.app_dl, said)
+    assert a.about.app_upd_btn.winfo_manager() and a.about.app_upd_btn.cget("text") == "Try again"
 
 
 @check

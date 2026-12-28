@@ -1830,6 +1830,8 @@ class AboutWindow(ctk.CTkToplevel):
         elif (INSTALLED and dl[0] == "failed" and upd[0] != "current" and a._update_info().get("setup_url")):
             if dl[2] == "damaged":
                 text, color = f"The download of version {dl[1]} was damaged, so it wasn't used.", AMBER
+            elif dl[2] == "not started":
+                text, color = f"Windows couldn't start the update to version {dl[1]}. The app stays open.", RED
             else:
                 text, color = f"Couldn't download version {dl[1]}. Check your internet connection.", RED
             button, notes = ("Try again", a._download_update), True
@@ -1950,7 +1952,6 @@ class App(ctk.CTk):
         self._reopened = threading.Event()  # cleared while the app is closing: no download starts
         self._reopened.set()
         self._stopped: list = []  # (row, how) that Quit stopped, see _carry_on
-        self._starting_update = False
         self.report_callback_exception = self._tk_error
         threading.excepthook = lambda a: LOG.error("thread error:\n%s", "".join(
             traceback.format_exception(a.exc_type, a.exc_value, a.exc_traceback)))
@@ -3082,9 +3083,6 @@ class App(ctk.CTk):
         kept for next time); one that was merging or converting is stopped, cleaned up and waits in the queue to start
         again. `then` (the start of an update's installer) runs only once the list is safe, and returns True when it
         has started it: otherwise the app stays open. Whatever else goes wrong on the way, Quit ends the app."""
-        if self._starting_update:  # `then` ends the app itself
-            self._end()
-            return
         self._reopened.clear()
         self._closing = True
         try:
@@ -3093,12 +3091,9 @@ class App(ctk.CTk):
             LOG.error("quitting: stopping the downloads failed:\n%s", traceback.format_exc())
         self.leave_when_saved(then)
 
-    def leave_when_saved(self, then=None, words=""):
-        """The one place that decides whether the app may end: when everything has stopped and the list, as it is then,
-        was saved. Otherwise it asks, and goes on with the downloads if the app is to stay open."""
-        if not self._closing:
-            self._quit_now(then)
-            return
+    def leave_when_saved(self, then=None):
+        """The one place that decides whether the app may end: when everything has stopped (_quit_now) and the list, as
+        it is then, was saved. Otherwise it asks, and goes on with the downloads if the app is to stay open."""
         try:
             if self._save_queue():
                 self._end(then)
@@ -3112,11 +3107,14 @@ class App(ctk.CTk):
                 row.update_state(status=row.status)
             self._quit_dialog = ConfirmDialog(
                 self, "Your list isn't saved", body, "Keep it open",
-                words or ("Update anyway" if then is not None else "Quit anyway"),
+                "Quit anyway" if then is None else "Update anyway",
                 on_confirm=lambda: self._end(then), on_keep=self._carry_on)
         except Exception:  # noqa: BLE001 - the window can always be closed
             LOG.error("asking about the unsaved list failed:\n%s", traceback.format_exc())
-            self._end()
+            if then is None:
+                self._end()
+            else:  # an update nobody agreed to without a saved list
+                self._carry_on()
 
     def _carry_on(self):
         """The app stays open after all: what was stopped for Quit goes on."""
@@ -3139,13 +3137,11 @@ class App(ctk.CTk):
 
     def _end(self, then=None):
         if then is not None:
-            self._starting_update = True
             try:
                 stay = then() is not True
             except Exception:  # noqa: BLE001 - said by whoever wrote `then`; the app is still here
                 LOG.error("starting the update failed:\n%s", traceback.format_exc())
                 stay = True
-            self._starting_update = False
             if stay:
                 self._carry_on()
                 return
@@ -4583,17 +4579,14 @@ class App(ctk.CTk):
         if self.app_dl[0] != "ready":
             return
 
-        def leave():  # asks first when the list can't be saved
-            self.leave_when_saved(self._run_update, "Update anyway")
-
         waiting = self._busy_rows()
         if waiting:
             running = [r for r in waiting if r.status != "queued"]
             ConfirmDialog(self, "Update while downloading?" if running else "Restart to update?",
                           self._update_warning(running), "Keep downloading" if running else "Not now",
-                          "Update now", on_confirm=leave)
+                          "Update now", on_confirm=self._run_update)
             return
-        leave()
+        self._run_update()
 
     @staticmethod
     def _update_warning(running) -> str:
@@ -4630,7 +4623,8 @@ class App(ctk.CTk):
             self._render_engine()
             self.open_about()
             return
-        def start():
+
+        def start() -> bool:
             try:
                 # /UPDATE: the installer skips its welcome page, waits for this window to close, installs over
                 # this copy and opens the new version. Started on its own so it outlives this process. One string,
@@ -4638,9 +4632,14 @@ class App(ctk.CTk):
                 subprocess.Popen(f'"{path}" /UPDATE /D={APP_DIR}', close_fds=True,
                                  creationflags=getattr(subprocess, "DETACHED_PROCESS", 0)
                                  | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
-                LOG.info("restarting to update to %s", v)
             except OSError as e:
                 LOG.warning("could not start the installer: %s", e)
+                self.app_dl = ("failed", v, "not started")
+                self._render_engine()
+                self.open_about()  # the app stays open and says so
+                return False
+            LOG.info("restarting to update to %s", v)
+            return True
 
         self._quit_now(then=start)  # downloads are stopped and the list saved first
 
