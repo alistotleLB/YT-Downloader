@@ -944,6 +944,7 @@ TABS = {  # tab -> statuses it shows
 
 OVER = ("done", "error", "cancelled")
 PAGE = 30  # rows shown at once: Windows can't draw a list taller than 32,767 pixels, and a long one opens slowly
+PIP_END = 60  # seconds the engine update waits for what pip left running
 QUIT_WAIT = engine.CLEANUP_WAIT + 5  # seconds Quit waits for everything that is running, together
 SAVE_AGAIN = 10  # seconds until the list is saved again after it didn't work
 
@@ -1902,6 +1903,10 @@ class _LookupFailed(Exception):
 
 class _Superseded(Exception):
     pass
+
+
+class StillRunning(Exception):
+    """Something the engine update started can't be ended."""
 
 
 class App(ctk.CTk):
@@ -4611,9 +4616,31 @@ class App(ctk.CTk):
             running = [r for r in waiting if r.status != "queued"]
             ConfirmDialog(self, "Update while downloading?" if running else "Restart to update?",
                           self._update_warning(running), "Keep downloading" if running else "Not now",
-                          "Update now", on_confirm=self._run_update)
+                          "Update now", on_confirm=lambda offer=self._offer(): self._run_update(offer))
             return
         self._run_update()
+
+    def _offer(self) -> tuple:
+        """The update that is ready now: what the user says yes to."""
+        info = self._update_info()
+        return self.app_dl, info.get("digest"), info.get("size")
+
+    def _release_news(self):
+        """Take in what the last check of the releases said, also while the app is closing."""
+        others = []
+        while True:
+            try:
+                ev = self.events.get_nowait()
+            except queue.Empty:
+                break
+            if ev[0] == "app_latest" and ev[1] == self._app_seq:
+                self._app_checked(*ev[2:])
+            elif ev[0] == "app_dl" and ev[1] == self._dl_token:
+                self._app_dl_event(*ev[2:])
+            elif ev[0] not in ("app_latest", "app_dl"):
+                others.append(ev)
+        for ev in others:
+            self.events.put(ev)
 
     @staticmethod
     def _update_warning(running) -> str:
@@ -4635,15 +4662,16 @@ class App(ctk.CTk):
                "are kept.")
         return " ".join(said) + "\n\n" + end if said else end
 
-    def _run_update(self):
-        if self.app_dl[0] != "ready":  # replaced or withdrawn while the question was open
+    def _run_update(self, offer=None):
+        """`offer`: what was ready when the question was asked."""
+        accepted, digest, size = offer or self._offer()
+        if accepted[0] != "ready":
             return
-        v, path = self.app_dl[1], self.app_dl[2]
-        info = self._update_info()
-        digest, size = info.get("digest"), info.get("size")
+        v, path = accepted[1], accepted[2]
 
         def still_good() -> bool:
             """Still the release that was accepted, and still that very file? If not, say so and stay open."""
+            self._release_news()
             if self.app_dl != ("ready", v, path) or self._update_info().get("digest") != digest:
                 self._set_state("The update wasn't installed: the release changed meanwhile. See About.", AMBER)
                 self.open_about()
@@ -4697,6 +4725,7 @@ class App(ctk.CTk):
     engine_free = threading.Event()
     engine_free.set()
     _held_lookup = False
+    _engine_stuck = False
 
     def _wait_for_engine(self):
         """For a worker: hold its download until the engine update is over."""
@@ -4723,7 +4752,7 @@ class App(ctk.CTk):
             self._start_fetch()
 
     def _update_engine(self):
-        if getattr(sys, "frozen", False) or self.engine_state == "updating":
+        if getattr(sys, "frozen", False) or self.engine_state == "updating" or self._engine_stuck:
             return
         if self.active or self._busy_rows():
             self.engine_msg = ("Wait until the downloads finish, then update the engine.", AMBER)
@@ -4749,8 +4778,14 @@ class App(ctk.CTk):
                 return
             try:
                 update()
-            finally:
+            except StillRunning:  # keeps the lock: nobody may touch .venv before this app, and pip with it, is gone
+                self.events.put(("update", None, "part of it is still running. Close YT Downloader and start it again.",
+                                 None))
+                return
+            except BaseException:
                 appinfo.unlock_setup(lock)
+                raise
+            appinfo.unlock_setup(lock)
 
         def update():
             no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -4760,18 +4795,25 @@ class App(ctk.CTk):
                 if not all([engine.kill_tree(p) or engine.kill_tree(p) for p in lookups]):
                     raise RuntimeError("a lookup didn't stop. Try again in a moment.")
                 # Only in a job object: pip can't go on after this app is gone. run.bat then repairs what's half done.
-                pip = winjob.start([py, "-m", "pip", "install", "-U", "-q", "yt-dlp[default]", "deno"],
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace",
-                                   creationflags=no_window)
                 try:
-                    if pip.group is None:
-                        raise RuntimeError("this PC didn't let it start safely. run.bat also updates the engine.")
+                    pip = winjob.start([py, "-m", "pip", "install", "-U", "-q", "yt-dlp[default]", "deno"], grouped=True,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace",
+                                       creationflags=no_window)
+                except OSError as e:
+                    LOG.warning("engine update: pip didn't start: %s", e)
+                    raise RuntimeError("this PC didn't let it start safely. run.bat also updates the engine.") from e
+                try:
                     err = pip.communicate(timeout=300)[1]
                 finally:
+                    end = time.monotonic() + PIP_END
                     while not engine.kill_tree(pip):  # the lock and the closed gate stay until all of it is gone
                         LOG.warning("engine update: pip hasn't stopped yet")
+                        if time.monotonic() > end:
+                            raise StillRunning
                 if pip.returncode != 0:
                     why = (err.strip().splitlines() or ["unknown reason"])[-1][:160]
+            except StillRunning:
+                raise
             except Exception as e:  # noqa: BLE001
                 why = str(e)
             try:
@@ -4790,7 +4832,10 @@ class App(ctk.CTk):
         threading.Thread(target=work, daemon=True).start()
 
     def _engine_updated(self, ok, why, version):
-        self._release_engine()
+        if ok is None:  # it can't be ended: lookups and downloads keep waiting
+            self._engine_stuck = True
+        else:
+            self._release_engine()
         if not ok:
             LOG.warning("engine update failed: %s", why)
             self._set_engine("failed", (f"The update didn't work: {why}", RED))

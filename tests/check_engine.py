@@ -637,7 +637,8 @@ def start_afresh():
     assert sorted(os.listdir(d)) == sorted(keep), os.listdir(d)
     # Parts of a video had a code in their names already. Two copied rows get one each.
     part = os.path.join(d, f"V - 0m01s to 0m02s [{vid} {TAG}].mp4")
-    touch(part, part[:-4] + ".temp.1.mov", part[:-4] + ".en.vtt")
+    touch(part, part[:-4] + ".temp.1.mov", part[:-4] + ".en.vtt", part[:-4] + ".mp4.bak", part[:-4] + ".docx")
+    keep += [os.path.basename(part)[:-4] + x for x in (".mp4.bak", ".docx")]
     two = [Job(n, f"https://youtu.be/{vid}", Options(out_dir=d, parts=[[1, 2]]), files=[part]) for n in (1, 2)]
     engine.start_afresh(two[0], two[1].files)
     assert len(os.listdir(d)) == len(keep) + 3, "the other row names them too"
@@ -645,9 +646,9 @@ def start_afresh():
     assert sorted(os.listdir(d)) == sorted([*keep, os.path.basename(part)]), os.listdir(d)
     assert len({TAG, *(j.opts.tag for j in two)}) == 3, two
     # A copied entry of a new download: the files with that code belong to the first one.
-    job = Job(1, f"https://youtu.be/{vid}", Options(out_dir=d, tag=TAG), files=[os.path.join(d, keep[-1])])
+    job = Job(1, f"https://youtu.be/{vid}", Options(out_dir=d, tag=TAG), files=[os.path.join(d, keep[7])])
     engine.start_afresh(job)
-    assert job.opts.tag != TAG and job.files == [] and os.path.isfile(os.path.join(d, keep[-1]))
+    assert job.opts.tag != TAG and job.files == [] and os.path.isfile(os.path.join(d, keep[7]))
 
 
 @check
@@ -1763,6 +1764,13 @@ def parts_with_a_hole():
         assert os.listdir(out) == [], (e, os.listdir(out))
     path = p.cut(ff, info, [[0.5, 7]], os.path.join(out, "T"), open_url=lambda u, h: open_url(u, h, "none"))
     assert len(frames_of(path)) in (162, 163), len(frames_of(path))
+    # The piece after the part is gone: ffmpeg asks for it, but nothing of it is needed.
+    with open(os.path.join(s["root"], "hls", "v.m3u8"), encoding="utf-8") as f:
+        first = float(next(x for x in f if x.startswith("#EXTINF")).split(":")[1].split(",")[0])
+    asked = []
+    path = p.cut(ff, info, [[0.5, first - 0.1]], os.path.join(out, "N"),
+                 open_url=lambda u, h: (asked.append(u), open_url(u, h))[1])
+    assert any(u.endswith(pieces[1]) for u in asked) and frames_of(path), "the next piece wasn't even asked for"
 
     broke = []
 
@@ -2383,6 +2391,12 @@ def start_that_fails():
     try:
         p = w.start([sys.executable, "-c", "pass"])
         assert p.group is None and p.wait(20) == 0, "it runs without one, and says so"
+        ran = os.path.join(TMP, "it ran")
+        try:
+            w.start([sys.executable, "-c", f"open({ran!r}, 'w')"], grouped=True)
+            raise AssertionError("not reached")
+        except OSError:
+            assert not os.path.exists(ran)
     finally:
         w.Group.__init__ = init
 

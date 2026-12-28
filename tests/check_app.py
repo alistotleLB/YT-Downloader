@@ -1107,6 +1107,19 @@ def restart_looks_again(t):
         f.write(b"x")
     assert then() is False and not started and a.app_dl[0] == "failed", (started, a.app_dl)
 
+    press()  # the answer that it is withdrawn is still waiting to be read
+    a.events.put(("app_latest", a._app_seq, None, None, None, None, [], None))
+    a._app_checked, real = (lambda *x: setattr(a, "app_dl", ("idle",))), a._app_checked
+    assert then() is False and not started, ("started before the last answer was read", started)
+    a._app_checked = real
+
+    press()
+    n, offer = len(later), a._offer()
+    answer[0] = release(t, "9.1.0")  # a newer one became ready while the question was open
+    check_for_update(t)
+    a._run_update(offer)
+    assert len(later) == n and a.app_dl[:2] == ("ready", "9.1.0"), "another version than the accepted one"
+
 
 @check
 def update_needs_checksum(t):
@@ -1598,11 +1611,9 @@ def engine_update_holds_on_to_pip(t):
 
     start = t.app.winjob.start
 
-    def refused(cmd, **kw):  # Windows gave it no job object
-        pip = start(cmd, **kw)
-        pip.group, pip.poll = None, lambda: 0
-        pip.communicate = lambda timeout=None: (_ for _ in ()).throw(AssertionError("pip was left to run"))
-        return pip
+    def refused(cmd, grouped=False, **kw):  # Windows gives it no job object
+        assert grouped, "pip may run without one"
+        raise OSError("no")
     t.app.winjob.start = refused
     state, said = update()
     assert state == "failed" and "safely" in said, (state, said)
@@ -1612,7 +1623,7 @@ def engine_update_holds_on_to_pip(t):
     a._set_engine("available")
     may_end.clear()
     a._update_engine()
-    t.wait("pip", lambda: len(pips) == 2)
+    t.wait("pip", lambda: len(pips) == 1)
     fake_pip.last.group.left = 1
     may_end.set()
     t.settle(7.0)
@@ -1632,6 +1643,18 @@ def engine_update_holds_on_to_pip(t):
     state, said = update()
     assert state == "failed" and "lookup" in said and len(pips) == ran, (state, said, len(pips))
     a._probes.clear()
+
+    # What pip started can't be ended at all: said so after a while, and nothing touches the engine until a restart.
+    t.app.PIP_END = 1
+    a._set_engine("available")
+    may_end.clear()
+    a._update_engine()
+    t.wait("pip", lambda: len(pips) == ran + 1)
+    fake_pip.last.group.left = 1
+    may_end.set()
+    t.wait("the update to give up", lambda: a.engine_state == "failed", 30)
+    assert "start it again" in a.engine_detail()[0] and not a.engine_free.is_set(), a.engine_detail()
+    assert appinfo.lock_setup(sys.prefix) is None, "the lock was given up"
 
 
 @check

@@ -550,9 +550,14 @@ Function MendEntry
   StrCpy $REGVERSION "$2.$3.$4"
   ReadRegStr $0 HKCU "${REGKEY}" "InstallLocation"
   ReadRegStr $1 HKCU "${REGKEY}" "DisplayVersion"
+  ReadRegStr $2 HKCU "${REGKEY}" "UninstallString"
   ${If} $0 != ""
     ${If} $0 != $INSTDIR
-    ${OrIf} $1 == $REGVERSION
+      Return
+    ${EndIf}
+    ${If} $1 == $REGVERSION
+    ${AndIf} $2 != ""
+    ${AndIf} ${FileExists} "$SMPROGRAMS\${APP}.lnk"
       Return
     ${EndIf}
   ${EndIf}

@@ -210,7 +210,9 @@ class Relay:
     """Passes one address on as it is, asked for with open_url, which knows the cookies. In an HLS playlist every
     address is replaced by one of this server, so that its pieces come the same way."""
 
-    def __init__(self, server: "Server", url: str, headers: Optional[dict], open_url: Callable):
+    def __init__(self, server: "Server", url: str, headers: Optional[dict], open_url: Callable,
+                 span: Optional[tuple] = None):
+        self.span = span  # a piece of an HLS stream: from when to when it is
         self.server, self.url, self.open_url = server, url, open_url
         self.headers = {**(headers or {}), "Accept-Encoding": "identity"}
         self.closed = False
@@ -282,17 +284,25 @@ class Relay:
         h.wfile.write(data)
 
     def _playlist(self, text: str, base: str) -> str:
-        def local(address: str) -> str:
+        def local(address: str, span: Optional[tuple] = None) -> str:
             url = urljoin(base, address)
             if not re.match(r"https?://", url, re.I):
                 return address
             # A sign-in is for the site it was given for. (open_url adds the cookies meant for the other one.)
             headers = self.headers if urlsplit(url)[:2] == urlsplit(self.url)[:2] else {
                 k: v for k, v in self.headers.items() if k.lower() not in SECRET}
-            return self.server.relay(url, headers, self.open_url)
-        return "\n".join(re.sub(r'URI="([^"]+)"', lambda m: f'URI="{local(m.group(1))}"', line)
-                         if line.startswith("#") else local(line.strip()) if line.strip() else ""
-                         for line in text.splitlines()) + "\n"
+            return self.server.relay(url, headers, self.open_url, span)
+        out, at, long = [], 0.0, None  # when the next piece starts, and its length once #EXTINF gave it
+        for line in map(str.strip, text.splitlines()):
+            if line.startswith("#"):
+                m = re.match(r"#EXTINF:\s*([\d.]+)", line)
+                long = float(m.group(1)) if m else long
+                line = re.sub(r'URI="([^"]+)"', lambda m: f'URI="{local(m.group(1))}"', line)
+            elif line:
+                line = local(line, None if long is None else (at, at + long))
+                at, long = at + (long or 0.0), None
+            out.append(line)
+        return "\n".join(out) + "\n"
 
 
 class Server:
@@ -322,20 +332,24 @@ class Server:
         self._http.handle_error = lambda *a: None
         threading.Thread(target=self._http.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
 
-    def broken(self) -> int:
+    def broken(self, until: float = float("inf")) -> int:
         """Whether ffmpeg missed something since the last time this was asked, because an answer broke off or was
-        refused: the site's status, or 0."""
+        refused: the site's status, or 0. Pieces that only start at `until` (seconds) don't count: ffmpeg reads a
+        little more than it needs."""
         found = 0
         for s in list(self._streams.values()):
-            found, s.broken = found or s.broken, 0
+            span = getattr(s, "span", None)
+            if not span or span[0] < until:
+                found = found or s.broken
+            s.broken = 0
         return found
 
-    def relay(self, url: str, headers: Optional[dict], open_url: Callable) -> str:
+    def relay(self, url: str, headers: Optional[dict], open_url: Callable, span: Optional[tuple] = None) -> str:
         """A local address for one that needs cookies."""
         if url not in self._relays:
             # ffmpeg goes by the ending when it reads HLS.
             end = re.search(r"\.[A-Za-z0-9]{1,5}$", urlsplit(url).path)
-            self._relays[url] = self.add(Relay(self, url, headers, open_url), end.group(0) if end else "")
+            self._relays[url] = self.add(Relay(self, url, headers, open_url, span), end.group(0) if end else "")
         return self._relays[url]
 
     def add(self, stream, ending: str = "") -> str:

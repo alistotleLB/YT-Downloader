@@ -342,7 +342,7 @@ def cut(ffmpeg: str, info: dict, parts: list, stem: str, audio: Optional[tuple] 
                 if server:
                     server.broken()
                 code, _, err = run_ffmpeg(cmd, tick)
-                broken = server.broken() if server else 0
+                broken = server.broken(float("inf") if last else b) if server else 0
                 if broken:  # ffmpeg only knows that it ended too early
                     err = f"Server returned {broken}"
                 if code != 0 or not os.path.isfile(piece):

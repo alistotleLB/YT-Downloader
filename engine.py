@@ -1634,7 +1634,10 @@ def _remove_old_files(job: Job, others=(), wait: float = 0.0) -> list[str]:
         if not m or not _inside(f, o.out_dir) or path(f) in taken:
             continue
         if o.parts:
-            mine = [p for p in glob.glob(glob.escape(os.path.splitext(f)[0]) + ".*") if path(p) != path(f)]
+            stem = os.path.splitext(f)[0]  # its pieces (.temp.1.mov) and subtitles, nothing else
+            left = re.compile(r"\.temp\.(\d+\.)?\w+|(\.[\w-]+)?(" + "|".join(map(re.escape, SUB_EXTS)) + ")", re.I)
+            mine = [p for p in glob.glob(glob.escape(stem) + ".*")
+                    if left.fullmatch(p[len(stem):]) and path(p) not in taken]
         else:
             mine = [f + ".part", f + ".ytdl", *glob.glob(glob.escape(f) + ".part-Frag*")] + ([f] if m.group(1) else [])
         for p in mine:

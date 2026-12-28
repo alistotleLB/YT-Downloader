@@ -76,9 +76,10 @@ class Group:
             self._h = None
 
 
-def start(cmd: list, **kw) -> subprocess.Popen:
+def start(cmd: list, grouped: bool = False, **kw) -> subprocess.Popen:
     """subprocess.Popen for a helper. It is put in its group before its first instruction, so nothing it starts can
-    be outside. Its `group` is None when Windows refused one (then it is an ordinary process, and the log says so).
+    be outside. Its `group` is None when Windows refused one (then it is an ordinary process, and the log says so);
+    with `grouped` that is an OSError, and it never ran.
     The group ends with the Popen object, so keep that for as long as the helper should run."""
     if sys.platform != "win32":
         proc = subprocess.Popen(cmd, **kw)
@@ -90,6 +91,8 @@ def start(cmd: list, **kw) -> subprocess.Popen:
         try:
             proc.group = Group(proc)  # type: ignore[attr-defined]
         except OSError as e:
+            if grouped:
+                raise
             logging.getLogger("ytdl").warning("helper %d has no job object (%s): after a crash it could go on", proc.pid, e)
         if _nt.NtResumeProcess(int(proc._handle)) < 0:
             raise OSError("Windows didn't let it start")

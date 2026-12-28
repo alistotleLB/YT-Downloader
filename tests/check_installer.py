@@ -730,6 +730,14 @@ class Quick:
         self.is_whole(self.V2)
         self.entry_says(self.V2)
         assert os.path.isfile(start_menu), "no Start menu shortcut"
+        os.remove(start_menu)  # the entry is there, the shortcut or the way to remove it isn't
+        assert self.run(self.V1, "/S", "/NEEDMB=99999999") == 3
+        assert os.path.isfile(start_menu), "no Start menu shortcut beside a good entry"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REGKEY, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.DeleteValue(key, "UninstallString")
+        assert self.run(self.V1, "/S", "/NEEDMB=99999999") == 3
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REGKEY) as key:
+            assert winreg.QueryValueEx(key, "UninstallString")[0]
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REGKEY, 0, winreg.KEY_SET_VALUE) as key:
             winreg.SetValueEx(key, "InstallLocation", 0, winreg.REG_SZ, r"C:\somewhere else")
             winreg.SetValueEx(key, "DisplayVersion", 0, winreg.REG_SZ, "0.0.1")
