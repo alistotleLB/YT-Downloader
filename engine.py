@@ -25,7 +25,7 @@ from yt_dlp.networking import Request
 from yt_dlp.networking.exceptions import HTTPError
 from yt_dlp.postprocessor.common import PostProcessor
 from yt_dlp.postprocessor.ffmpeg import FFmpegSubtitlesConvertorPP
-from yt_dlp.utils import DownloadCancelled, DownloadError, PostProcessingError
+from yt_dlp.utils import MEDIA_EXTENSIONS, DownloadCancelled, DownloadError
 
 # --------------------------------------------------------------------------- #
 # Paths / external tools
@@ -917,6 +917,7 @@ class TidyNamePP(PostProcessor):
         self.audio, self.tag = audio, tag
         self.announce = announce  # hears the renames ([[from, to], …], the video first) just before they happen
         self.final: list[str] = []  # the finished files' paths after renaming
+        self.left: list[str] = []  # finished subtitles that couldn't be renamed
 
     def run(self, info):
         path, vid = info.get("filepath"), info.get("id")
@@ -967,18 +968,44 @@ class TidyNamePP(PostProcessor):
             self.final.append(path)
             return [], info
         info["filepath"] = dest[0]
+        left = _move_subs([(sp, d) for (_, sp), d in zip(subs, dest[1:])])
+        self.left += left
         for (s, sp), d in zip(subs, dest[1:]):
-            try:
-                os.rename(sp, d)
-                s["filepath"] = d
-            except OSError:
-                pass
+            s["filepath"] = sp if sp in left else d
         self.final.append(dest[0])
         return [], info
 
 
 def _and(names: list) -> str:
     return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def _langs(codes: list) -> str:
+    return _and([SUB_LANGS.get(c, c) for c in dict.fromkeys(codes)])
+
+
+def _move_subs(moves: list) -> list:
+    """Give subtitle files their final names. Returns those that couldn't get theirs: they stay as they are."""
+    left, give_up = [], time.monotonic() + CLEANUP_WAIT
+    for old, new in moves:
+        while os.path.isfile(old):
+            try:
+                os.rename(old, new)
+            except PermissionError:  # a virus scanner still reads it
+                if time.monotonic() < give_up:
+                    time.sleep(0.05)
+                    continue
+                left.append(old)
+                break
+            except OSError:  # that name was taken in this very moment
+                left.append(old)
+                break
+    return left
+
+
+def _left_note(left: list) -> str:
+    codes = [m.group(1) for m in (re.search(r"\]\.([\w-]+)\.\w+$", p) for p in left) if m]
+    return f"Windows couldn't rename the subtitles in {_langs(codes)}: they have a longer name." if codes else ""
 
 
 class SubtitlesPP(FFmpegSubtitlesConvertorPP):
@@ -990,6 +1017,10 @@ class SubtitlesPP(FFmpegSubtitlesConvertorPP):
         self.wanted, self.made = list(wanted), made
         self.missing: list[str] = []  # the video doesn't have them
         self.failed: list[str] = []  # it has them, but they couldn't be fetched, converted or cut
+
+    def set_downloader(self, downloader):
+        super().set_downloader(downloader)
+        self._paths = self._determine_executables()  # yt-dlp looks for ffmpeg only once, before it has these settings
 
     def run(self, info):
         subs, good, done = info.get("requested_subtitles") or {}, {}, []
@@ -1008,7 +1039,9 @@ class SubtitlesPP(FFmpegSubtitlesConvertorPP):
                     raise OSError("it is empty")
                 good[lang] = sub
                 done += old
-            except (PostProcessingError, OSError, ValueError, KeyError) as e:
+            except DownloadCancelled:
+                raise
+            except Exception as e:  # noqa: BLE001 - whatever is wrong with this file (broken XML, ...)
                 self.fail(lang, e)
         info["requested_subtitles"] = good or None
         return done, info
@@ -1019,13 +1052,11 @@ class SubtitlesPP(FFmpegSubtitlesConvertorPP):
 
     def note(self) -> str:
         """One sentence for the finished row, or ""."""
-        def names(codes):
-            return _and([SUB_LANGS.get(c, c) for c in dict.fromkeys(codes)])
         out = []
         if self.missing:
-            out.append(f"Subtitles in {names(self.missing)} aren't available for this video.")
+            out.append(f"Subtitles in {_langs(self.missing)} aren't available for this video.")
         if self.failed:
-            out.append(f"Subtitles in {names(self.failed)} couldn't be downloaded.")
+            out.append(f"Subtitles in {_langs(self.failed)} couldn't be downloaded.")
         return " ".join(out)
 
 
@@ -1130,8 +1161,8 @@ def _cut_parts(opts, info, ydl, tidy, emit, chosen, ff, stem, subs_pp) -> str:
     tidy.run({"filepath": path, "id": re.search(r" \[([^\[\]]*)\]$", stem).group(1), "height": info.get("height"),
               "width": info.get("width"), "requested_subtitles": kept})
     done = tidy.final[-1] if tidy.final else path
-    if done != path:
-        cleanup_partials([path], owned=True)  # subtitles that couldn't be converted or cut
+    if done != path:  # subtitles that couldn't be converted or cut
+        cleanup_tag([os.path.dirname(path)], parts_mod.own_tag(stem), keep=[done, *tidy.left])
     return done
 
 
@@ -1142,6 +1173,40 @@ PROGRESS_EVERY = 0.2  # seconds between progress updates
 
 class _OtherStream(Exception):
     """The site now gives another file at the address of a half-finished download."""
+
+
+def _identity(f: dict) -> list:
+    """What tells one of the site's streams from another. YouTube's addresses also say which making of it this is
+    (lmt) and its language or sound treatment (xtags): it sometimes makes a stream again, under the same number."""
+    return [str(f.get(k)) for k in ("format_id", "ext", "vcodec", "acodec", "width", "height")] + [
+        "=".join(x) for x in sorted(set(re.findall(r"[?&/](lmt|xtags)[=/]([^&/]+)", f.get("url") or "")))]
+
+
+def _read_note(path: str) -> dict:
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_note(path: str, what: dict) -> None:
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(what, f)
+
+
+def _same_streams_only(ydl, info: dict) -> None:
+    """A failed download can have left its complete video, which yt-dlp then takes as it is. Only right when it was
+    made of the streams that are chosen now; otherwise it goes. (Before anything is downloaded.)"""
+    stem = os.path.splitext(ydl.prepare_filename(info))[0]
+    now = {"streams": [_identity(f) for f in info.get("requested_formats") or [info]]}
+    if _read_note(stem + ".src") != now:
+        for p in glob.glob(glob.escape(stem) + ".*"):
+            if "." not in p[len(stem) + 1:] and not p.endswith((".src", *SUB_EXTS)):
+                os.remove(p)
+        _write_note(stem + ".src", now)
 
 
 def _keep_streams_apart(ydl, tag: str, st: dict, tell: Callable[[str], None]) -> None:
@@ -1162,31 +1227,25 @@ def _keep_streams_apart(ydl, tag: str, st: dict, tell: Callable[[str], None]) ->
         if subtitle or test or not tag:
             return real(name, info, subtitle=subtitle, test=test)
         note = name + ".src"
-        now = {"stream": [str(info.get(k)) for k in ("format_id", "ext", "vcodec", "acodec", "width", "height")],
-               "size": info.get("filesize"), "total": None}
-        try:
-            with open(note, encoding="utf-8") as f:
-                old = json.load(f)
-            same = old.get("adopted") == now["stream"][0] if "adopted" in old else (
-                old["stream"] == now["stream"] and (not old["size"] or not now["size"] or old["size"] == now["size"]))
-        except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            old, same = {}, False
+        now = {"stream": _identity(info), "size": info.get("filesize"), "total": None}
+        old = _read_note(note)
+        if "adopted" in old:
+            same = old["adopted"] == now["stream"][0]
+        else:
+            same = old.get("stream") == now["stream"] and (
+                not old.get("size") or not now["size"] or old["size"] == now["size"])
         if same and not (os.path.isfile(name) and not os.path.getsize(name)):
             now["total"] = old.get("total")
         else:
             restart(name)
 
-        def write():
-            with open(note, "w", encoding="utf-8") as f:
-                json.dump(now, f)
-
         def total(size: int) -> None:
             if now["total"] is None:
                 now["total"] = size
-                write()
+                _write_note(note, now)
             elif now["total"] != size:
                 raise _OtherStream
-        write()
+        _write_note(note, now)
         st["total"] = total
         try:
             try:
@@ -1224,7 +1283,9 @@ def run_job(job: Job, emit: Emit) -> None:
             told.add(path)
             emit(file=path)  # lets Cancel and Quit remove this file's unfinished pieces
 
-    def plan(info: dict) -> None:
+    def plan(info: dict, ydl=None) -> None:
+        if ydl and tag:
+            _same_streams_only(ydl, info)
         fmts = info.get("requested_formats") or [info]
         st.update(plan=[{"id": str(f.get("format_id")), "size": _fsize(f, info.get("duration")),
                          "word": "video" if _has(f.get("vcodec")) else "audio"} for f in fmts],
@@ -1335,7 +1396,7 @@ def run_job(job: Job, emit: Emit) -> None:
                 r" (VP9|AV1|H\.26\d)$", lambda m: " H.265" if made_hdr(info) else " H.264", what)
         size = fmt_size(os.path.getsize(path))
         word = "Already in folder" if log.already and not opts.resumed and not tag else "Done"
-        note = " ".join(x for x in (version_note(opts, fmts), subs.note()) if x)
+        note = " ".join(x for x in (version_note(opts, fmts), subs.note(), _left_note(tidy.left)) if x)
         return {"status": "done", "progress": 1.0, "detail": " · ".join(x for x in (word, what, size) if x),
                 "filepath": dest, "size": size, **({"note": note} if note else {})}
 
@@ -1378,7 +1439,7 @@ def run_job(job: Job, emit: Emit) -> None:
                 if info and not is_list(info) and not log.errors:
                     st["last"] = cut_parts(opts, info, ydl, tidy, emit, subs)
             else:
-                ydl.add_post_processor(PlanPP(plan=plan), when="before_dl")
+                ydl.add_post_processor(PlanPP(plan=lambda i: plan(i, ydl)), when="before_dl")
                 ydl.add_post_processor(tidy, when="after_move")
                 info = ydl.extract_info(job.url, download=True)
         if cancel is not None and cancel.is_set():
@@ -1394,8 +1455,9 @@ def run_job(job: Job, emit: Emit) -> None:
                 [x for x in subs.wanted if x not in subs.missing] if text else [])
         if is_list(info):
             entries = list(info.get("entries") or [])
-            failed = sum(1 for e in entries if not e)
-            if failed == len(entries):
+            # yt-dlp also returns the entries whose download failed: only finished files count.
+            failed = len(entries) - sum(1 for f in set(tidy.final) if os.path.isfile(f) and os.path.getsize(f))
+            if failed >= len(entries):
                 raise DownloadError(errors[0] if errors else "None of the playlist's videos could be downloaded.")
             words = ["Done", f"{len(entries) - failed} of {len(entries)} videos"]
             if failed:
@@ -1416,9 +1478,9 @@ def run_job(job: Job, emit: Emit) -> None:
                     st["last"] = tidy.final[-1]  # the name without the video ID
             if not st["last"] or not os.path.isfile(st["last"]) or not os.path.getsize(st["last"]):
                 raise DownloadError("The download ended without a file. Try again.")
-            last = {**(st["ending"] or ending(info, st["last"], st["last"])), "filepath": st["last"]}
+            last = ending(info, st["last"], st["last"])  # again: now the subtitles have been renamed too
         if tag:  # what is left of it: notes on its streams, subtitles that didn't work out
-            cleanup_tag(_folders(opts, told), tag, keep=[st["last"], *tidy.final])
+            cleanup_tag(_folders(opts, told), tag, keep=[st["last"], *tidy.final, *tidy.left])
         emit(**last, problems=list(log.messages))
     except DownloadCancelled:
         emit(status="cancelled", detail="Cancelled")
@@ -1470,29 +1532,26 @@ def start_helper(args: list, **kw) -> subprocess.Popen:
 def kill_tree(proc: subprocess.Popen) -> bool:
     """Stop a helper process and everything it started (ffmpeg, deno). True when all of it is gone."""
     group, killed = getattr(proc, "group", None), True
-    # Run from .venv, python.exe only starts the real Python, which could do so just before it was in the group.
-    if proc.poll() is None and (group is None or not getattr(sys, "frozen", False)):
+    if group is not None:
+        group.end()
+    elif proc.poll() is None:
         try:
             if sys.platform == "win32":
                 killed = subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True,
                                         timeout=10, creationflags=NO_WINDOW).returncode == 0
-            else:
-                proc.kill()
         except Exception:  # noqa: BLE001
             killed = False
-    if group is not None:
-        group.end()
-    elif proc.poll() is None and not killed:
-        try:
-            proc.kill()
-        except OSError:
-            pass
+        if not killed or sys.platform != "win32":
+            try:
+                proc.kill()
+            except OSError:
+                pass
     end = time.monotonic() + 5
     while proc.poll() is None or group is not None and group.running():
         if time.monotonic() > end:
             return False
         time.sleep(0.02)
-    return killed or group is not None
+    return killed
 
 
 _STREAM_RE = re.compile(r"\.f[\w-]+\.\w+$")  # "Title [id].f137.mp4": one stream, before merging
@@ -1531,7 +1590,11 @@ def cleanup_tag(folders, tag: str, keep=()) -> list[str]:
     removed: list[str] = []
     give_up = time.monotonic() + CLEANUP_WAIT
     keep = {os.path.normcase(os.path.abspath(p)) for p in keep if p}
-    ours = re.compile(rf" {re.escape(tag)}\](?:\.|$)")
+    # "Title [ID code]" and an ending of a download: .f137.mp4.part, .temp.2.mov, .en.vtt, .mp4.src, ...
+    kinds = "|".join((*MEDIA_EXTENSIONS.video, *MEDIA_EXTENSIONS.audio, *(x[1:] for x in SUB_EXTS), "dfxp", "tt", "sbv",
+                      "json", "xml", "ts", "unknown_video", "src"))
+    ours = re.compile(rf" \[.* {re.escape(tag)}\](?:\.temp\.txt|(?:\.f[\w-]+)?(?:\.temp)?(?:\.[\w-]+)?\.(?:{kinds})"
+                      r"(?:\.part|\.part-Frag\d+(?:\.part)?|\.ytdl|\.src)*)$", re.I)
     for folder in folders:
         try:
             names = os.listdir(folder)
@@ -1544,8 +1607,7 @@ def cleanup_tag(folders, tag: str, keep=()) -> list[str]:
     return removed
 
 
-def cleanup_partials(files, audio_format: Optional[str] = None, converting: bool = False,
-                     owned: bool = False) -> list[str]:
+def cleanup_partials(files, owned: bool = False) -> list[str]:
     """Remove the unfinished pieces of a stopped download that has no code of its own (1.9.0 and older; the others:
     cleanup_tag). Only names derived from the files this job itself was downloading are touched; finished downloads
     are never removed. `owned`: a job that makes parts of a video; its names carry a code until they are finished,
@@ -1573,11 +1635,6 @@ def cleanup_partials(files, audio_format: Optional[str] = None, converting: bool
             rm(f)  # a single stream waiting to be merged
         for p in glob.glob(glob.escape(stem) + ".temp.*"):
             rm(p)  # merge / metadata output being written
-        if audio_format and converting:
-            # Converting audio writes straight to the final name, so a stopped conversion looks finished.
-            rm(stem + "." + audio_format)
-            if not f.lower().endswith("." + audio_format):
-                rm(f)  # the downloaded source, only needed for the conversion
     return removed
 
 
@@ -1621,8 +1678,7 @@ def adopt_old_files(job: Job) -> bool:
                 pass
         if stream:
             try:  # all that is known about it; see _keep_streams_apart
-                with open(name + ".src", "w", encoding="utf-8") as fh:
-                    json.dump({"adopted": stream.group(1)}, fh)
+                _write_note(name + ".src", {"adopted": stream.group(1)})
             except OSError:
                 pass
     job.files = [new.get(f, f) for f in job.files]
@@ -1647,7 +1703,9 @@ class JobProcess:
         self._lock = threading.Lock()
 
     def run(self, emit: Emit) -> None:
-        spec = final = None
+        spec, final, gone = None, None, True
+        if adopt_old_files(self.job):  # the app has done that already when it opened; never run without a code
+            self.files = list(self.job.files)
         if self.job.opts.parts and self.files:  # an earlier run that was cut short: this one starts over
             self._sweep()
             self.files = []
@@ -1683,7 +1741,7 @@ class JobProcess:
                     emit(**k)
             if self.proc:
                 self.proc.wait()
-                kill_tree(self.proc)  # whatever it started has to be gone before its files are looked at
+                gone = kill_tree(self.proc)  # whatever it started has to be gone before its files are looked at
         except Exception as e:  # noqa: BLE001
             final = final or {"status": "error", "detail": f"The download couldn't start ({e})."}
         finally:
@@ -1699,6 +1757,9 @@ class JobProcess:
             self.finished = final
             self.paused = False
             emit(**final)  # it finished just before Pause or Cancel arrived: the file is complete
+        elif not gone and (self.stopped or cancelled):  # something of it still runs, and may still write: say so, and keep the files for a later try
+            emit(status="error", detail="This download couldn't be stopped completely. Its unfinished files are still in "
+                                        "the folder.")
         elif self.paused and not cancelled:
             emit(status="paused", detail="Paused")
         elif self.stopped or cancelled:
@@ -1718,14 +1779,12 @@ class JobProcess:
         in one step, so: the old name gone and the new one there means that it was renamed.)"""
         if not self._moves or os.path.exists(self._moves[0][0]) or not os.path.isfile(self._moves[0][1]):
             return None
-        for old, new in self._moves[1:]:  # its subtitles
-            try:
-                os.rename(old, new)
-            except OSError:
-                pass
-        if self._ending:
-            self._sweep(keep=self._ending["filepath"])
-        return self._ending
+        left, end = _move_subs(self._moves[1:]), self._ending  # its subtitles
+        if end:
+            note = " ".join(x for x in (end.get("note"), _left_note(left)) if x)
+            self._sweep(keep=[end["filepath"], *left])
+            end = {**end, **({"note": note} if note else {})}
+        return end
 
     def stop(self, pause: bool = False) -> bool:
         """Stop the download, including a merge or conversion in progress. pause=True keeps its
@@ -1738,21 +1797,19 @@ class JobProcess:
 
     def cleanup(self) -> list[str]:
         """Remove the unfinished files of a job that isn't running; it may be one from an earlier start of the app."""
-        if self.cleaned:
+        if self.cleaned or self.finished:
             return []
         self.cleaned = True
-        return self._sweep(keep=(self.finished or {}).get("filepath"))
+        return self._sweep()
 
-    def _sweep(self, keep: Optional[str] = None) -> list[str]:
+    def _sweep(self, keep=()) -> list[str]:
         o, tag = self.job.opts, job_tag(self.job.opts)
         if tag:
-            return cleanup_tag(_folders(o, self.files), tag, keep=[keep])
-        files = [f for f in _old_files(Job(0, self.job.url, o, files=self.files)) if f != keep]
+            return cleanup_tag(_folders(o, self.files), tag, keep=keep)
+        files = [f for f in _old_files(Job(0, self.job.url, o, files=self.files)) if f not in keep]
         if o.parts:
             return cleanup_partials(files, owned=True)
-        # A conversion counts only when this app saw it: its result has the name of a finished song.
-        return cleanup_partials(files, o.audio_format if o.mode == "audio" else None,
-                                converting=self.proc is not None and self.stage == "ExtractAudio")
+        return cleanup_partials(files)
 
 
 def _event_stream():

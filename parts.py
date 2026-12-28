@@ -118,7 +118,7 @@ def _has(codec) -> bool:
     return bool(codec) and codec != "none"
 
 
-_SECRET = ("cookie", "authorization")
+_SECRET = ahead.SECRET
 _RECONNECT = ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_on_network_error", "1",
               "-reconnect_delay_max", "10", "-reconnect_max_retries", "5"]
 # -http_proxy "": a proxy set on this PC is for the internet, never for this address.
@@ -159,11 +159,48 @@ def cookies(jar, url: str, only: tuple = ()) -> Optional[str]:
                    for c in jar.get_cookies_for_url(url) if not only or c.name in only) or None
 
 
+def _last_packet(cmd: list, after: float = 0.0) -> tuple:
+    """Runs ffmpeg with one stream, copied. Returns (exit code, seconds at the end of its last picture or bit of
+    sound, 0 when nothing begins at `after` or later; error text). ffmpeg's own progress leaves out the last
+    pictures: a fifth of a second at 10 pictures a second."""
+    end, base = 0.0, 1.0
+    with tempfile.TemporaryFile() as err:
+        p = subprocess.Popen([*cmd, "-c", "copy", "-f", "framecrc", "-"], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=err, creationflags=NO_WINDOW)
+        try:
+            for raw in p.stdout:
+                if raw.startswith(b"#tb"):  # "#tb 0: 1/12800"
+                    a, _, b = raw.split(b":")[1].partition(b"/")
+                    base = int(a) / int(b)
+                elif not raw.startswith(b"#"):  # stream, decoding time, showing time, duration, size, checksum
+                    f = raw.split(b",")
+                    at = int(f[2]) * base
+                    if at >= after:
+                        end = max(end, at + int(f[3]) * base)
+            code = p.wait()
+        except BaseException:
+            p.kill()
+            p.wait()
+            raise
+        err.seek(0)
+        return code, end, err.read(4000).decode("utf-8", "replace").strip()
+
+
 def track_length(ffmpeg: str, path: str, kind: str) -> float:
     """Seconds of picture ("v") or sound ("a") in a file, 0 without any."""
-    code, sec, _ = run_ffmpeg([ffmpeg, "-hide_banner", "-nostdin", "-v", "error", "-progress", "pipe:1", "-i", path,
-                               "-map", f"0:{kind}:0", "-c", "copy", "-f", "null", "-"])
+    code, sec, _ = _last_packet([ffmpeg, "-hide_banner", "-nostdin", "-v", "error", "-i", path, "-map", f"0:{kind}:0"])
     return sec if code == 0 else 0.0
+
+
+def _goes_on(ffmpeg: str, args: list, kind: str, start: float, end: float) -> bool:
+    """Whether the site's stream (`args`: how ffmpeg reads it) has anything between these times. Also True when that
+    couldn't be found out."""
+    code, sec, err = _last_packet([ffmpeg, "-hide_banner", "-nostdin", "-v", "error", *args[:-2], "-ss", f"{start:.3f}",
+                                   "-t", f"{end - start:.3f}", *args[-2:], "-map", f"0:{kind}:0?", "-copyinkf",
+                                   "-copypriorss", "1"], after=0.001)
+    if "does not contain any stream" in err:  # it was read, and has no picture or no sound at all
+        return False
+    return bool(code or err or sec)
 
 
 def file_length(ffmpeg: str, path: str) -> Optional[float]:
@@ -245,7 +282,7 @@ def cut(ffmpeg: str, info: dict, parts: list, stem: str, audio: Optional[tuple] 
     temp, before, shown, t0 = [], 0.0, 0.0, time.monotonic()
     out_ext = "mp4" if not audio else audio[0]
     joined, listing = f"{stem}.temp.{out_ext}", f"{stem}.temp.txt"
-    server, near, inputs = None, [], [input_args(f) + ["-i", f["url"]] for f in used]
+    server, inputs = None, [input_args(f) + ["-i", f["url"]] for f in used]
     kinds = ["v"] * (vi is not None) + ["a"] * (ai is not None)
     frame = 1.5 / ((used[vi].get("fps") if vi is not None else None) or 10)
     got_all: list = []  # per piece: the seconds of its picture and sound
@@ -253,9 +290,8 @@ def cut(ffmpeg: str, info: dict, parts: list, stem: str, audio: Optional[tuple] 
         for n, f in enumerate(used):
             if open_url and (f.get("downloader_options") or {}).get("http_chunk_size"):
                 server = server or ahead.Server()
-                near.append(ahead.Stream(f["url"], f.get("http_headers"), open_url, f.get("tbr") or 0,
-                                         ahead.second_address(f["url"])))
-                local = server.add(near[-1])
+                local = server.add(ahead.Stream(f["url"], f.get("http_headers"), open_url, f.get("tbr") or 0,
+                                                ahead.second_address(f["url"])))
                 inputs[n] = [*_LOCAL, "-i", local]
             elif cookie_for(f["url"]) or any(k.lower() in _SECRET for k in f.get("http_headers") or {}):
                 if not open_url:
@@ -294,13 +330,13 @@ def cut(ffmpeg: str, info: dict, parts: list, stem: str, audio: Optional[tuple] 
                 left = (want - done) * spent / done if done > 0.5 and spent > 1 else None
                 progress(done=done / want, part=n, eta=left)
             tick(0.0)
-            first, tries = None, 0
+            tries = 0
             while True:
                 tries += 1
-                for s in near:
-                    s.broken = 0
+                if server:
+                    server.broken()
                 code, _, err = run_ffmpeg(cmd, tick)
-                broken = next((s.broken for s in near if s.broken), 0)
+                broken = server.broken() if server else 0
                 if broken:  # ffmpeg only knows that it ended too early
                     err = f"Server returned {broken}"
                 if code != 0 or not os.path.isfile(piece):
@@ -320,19 +356,22 @@ def cut(ffmpeg: str, info: dict, parts: list, stem: str, audio: Optional[tuple] 
                     return max(size / 2, size - allowed) if near_end else size - exact
                 if max(got.values()) < least(kinds[0], 2.5 if length else 1.0):
                     raise CutError(_why(err) if err else "Network problem — check your connection and try again.")
-                if all(got[k] >= least(k, 1.25) for k in kinds):
+                short = [k for k in kinds if got[k] < least(k, 1.25)]
+                if not short:
                     break
                 if err:
                     raise CutError(_why(err))
                 # The picture or the sound alone is short and ffmpeg has no complaint. Many videos are like that (the
-                # sound really ends before the picture): then a second try gives the same again.
-                if first and all(abs(got[k] - first[k]) < 0.05 for k in kinds):
+                # sound really ends before the picture). So the site is asked for what is missing: only when there
+                # is nothing there, that is how the video is.
+                lost = [k for k in short if _goes_on(ffmpeg, inputs[vi if k == "v" else ai], k, a + got[k] + (
+                    frame if k == "v" else 0.1), b)]
+                if not lost and not (server and server.broken()):
                     if vi is not None and got["v"] < (b - a) / 2:
                         raise CutError("There is no picture in the part you chose. Choose it again.")
                     break
                 if tries == 3:
                     raise CutError("Network problem — check your connection and try again.")
-                first = got
             got_all.append(got)
             before += b - a
 
