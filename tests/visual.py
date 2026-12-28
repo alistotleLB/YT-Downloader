@@ -184,7 +184,6 @@ def inside(argv) -> int:
         a.empty.grid_remove()
         r = app.Row(a.list, job, a._cancel_row, a._retry_row, on_pause=a._pause_row, on_remove=a._remove_row,
                     thumb=pic, duration=duration, size=size)
-        r.grid(row=a._next_grid_row(), column=0, sticky="ew", padx=(0, 8))
         a.rows[job.id] = r
         r.fit(a.list._parent_canvas.winfo_width())
         r.update_state(**state)

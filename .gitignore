@@ -14,5 +14,5 @@ settings.json
 *.log.*
 crash.log
 queue.json
-queue.json.bad
+queue.json.*
 thumbs/
