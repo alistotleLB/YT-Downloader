@@ -1112,7 +1112,7 @@ READ_FIRST = "Reading the new link first. Then choose the part."
 READ_AGAIN = "Reading the video again. Your parts stay."
 # The video was read again and the chosen parts no longer exist on it: Add to queue waits for the user.
 PARTS_NO_CUT = "This video can't be cut as it was read now. Click Whole video to add all of it."
-PARTS_PAST_END = "Your parts are past the end of the video now. Choose new ones, or click Whole video."
+PARTS_SHORTER = "The video got shorter, so your parts no longer fit. Choose new ones, or click Whole video."
 PARTS_AGAIN = "Choose your parts again, or click Whole video."
 TITLE_BAR = 32  # Windows' title bar, in customtkinter's units
 COMPACT_SAVES = 80  # more than the tight spacing ever gains (54 to 58), or it would flip back and forth
@@ -3586,17 +3586,19 @@ class App(ctk.CTk):
             return self._lose_parts(PARTS_NO_CUT) if kept["part_on"] or gone else None
         was_whole = bool(old) and parts_mod.is_whole(old, kept["duration"])
         self.parts = [[0.0, dur]] if was_whole else parts_mod.clean(old, dur)
-        if gone or kept["part_on"] and not self.parts:
-            # Nothing the user chose is left: the timeline shows the whole video, and Add to queue waits.
+        became_whole = not was_whole and parts_mod.is_whole(self.parts, dur)  # a part that is now all of it
+        if gone or kept["part_on"] and (not self.parts or became_whole):
+            # What the user chose is gone: the timeline shows the whole video, and Add to queue waits.
             self.parts = []
             self._set_part_mode(True)
-            return self._lose_parts(PARTS_AGAIN if gone else PARTS_PAST_END)
+            return self._lose_parts(PARTS_AGAIN if gone else PARTS_SHORTER)
         lost = not was_whole and (len(self.parts) != len(old)
                                   or any(abs(a - b) > 0.5 for p, q in zip(old, self.parts) for a, b in zip(p, q)))
         self.timeline.active, self.timeline.handle = max(0, min(kept["active"], len(self.parts) - 1)), "in"
         if kept["part_on"]:
             self._set_part_mode(True)
-            for which, text in kept["typing"].items():  # typed but not used yet: back in its box, for Add
+            # typed but not used yet: back in its box, for Add. Not if its part fell away (only the last ones can).
+            for which, text in (kept["typing"] if kept["active"] < len(self.parts) else {}).items():
                 self.time_vars[which].set(text)
                 self.time_entries[which].icursor("end")
         self._want_part = None  # it has its timeline back (or the user chose Whole video meanwhile)
@@ -4638,7 +4640,16 @@ class App(ctk.CTk):
             return
         v, path = self.app_dl[1], self.app_dl[2]
         info = self._update_info()
-        if not appinfo.verify_installer(path, info.get("digest"), info.get("size")):
+        digest, size = info.get("digest"), info.get("size")
+
+        def still_good() -> bool:
+            """Still the release that was accepted, and still that very file? If not, say so and stay open."""
+            if self.app_dl != ("ready", v, path) or self._update_info().get("digest") != digest:
+                self._set_state("The update wasn't installed: the release changed meanwhile. See About.", AMBER)
+                self.open_about()
+                return False
+            if appinfo.verify_installer(path, digest, size):
+                return True
             LOG.warning("the installer for %s is no longer the right file; removed", v)
             try:
                 os.remove(path)
@@ -4647,9 +4658,12 @@ class App(ctk.CTk):
             self.app_dl = ("failed", v, "damaged")
             self._render_engine()
             self.open_about()
-            return
+            return False
 
         def start() -> bool:
+            # Stopping the downloads and a question can take any time: look again right before starting it.
+            if not still_good():
+                return False
             try:
                 # /UPDATE: the installer skips its welcome page, waits for this window to close, installs over
                 # this copy and opens the new version. Started on its own so it outlives this process. One string,
@@ -4666,7 +4680,8 @@ class App(ctk.CTk):
             LOG.info("restarting to update to %s", v)
             return True
 
-        self._quit_now(then=start)  # downloads are stopped and the list saved first
+        if still_good():  # not stopping the downloads for a file that can't be used
+            self._quit_now(then=start)  # downloads are stopped and the list saved first
 
     def _engine_checked(self, latest, err):
         if self.engine_state == "updating":
@@ -4728,7 +4743,8 @@ class App(ctk.CTk):
             # run.bat holds the same lock: never two of us changing .venv at once.
             lock = appinfo.lock_setup(sys.prefix)
             if lock is None:
-                why = "another setup or update of YT Downloader is running. Try again when it's done."
+                why = ("another setup or update of YT Downloader is running, or its folder can't be written to. "
+                       "Try again when it's done.")
                 self.events.put(("update", False, why, None))
                 return
             try:
@@ -4740,17 +4756,20 @@ class App(ctk.CTk):
             no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             why = ""
             try:
-                if not all([engine.kill_tree(p) or p.poll() is not None for p in lookups]):  # or gone already
+                # Asked twice: the first answer can be "no" only because another thread was ending it too.
+                if not all([engine.kill_tree(p) or engine.kill_tree(p) for p in lookups]):
                     raise RuntimeError("a lookup didn't stop. Try again in a moment.")
-                # In a job object: pip can't go on after this app is gone. run.bat then repairs what's half done.
+                # Only in a job object: pip can't go on after this app is gone. run.bat then repairs what's half done.
                 pip = winjob.start([py, "-m", "pip", "install", "-U", "-q", "yt-dlp[default]", "deno"],
                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace",
                                    creationflags=no_window)
                 try:
+                    if pip.group is None:
+                        raise RuntimeError("this PC didn't let it start safely. run.bat also updates the engine.")
                     err = pip.communicate(timeout=300)[1]
-                except subprocess.TimeoutExpired:
-                    engine.kill_tree(pip)
-                    raise
+                finally:
+                    while not engine.kill_tree(pip):  # the lock and the closed gate stay until all of it is gone
+                        LOG.warning("engine update: pip hasn't stopped yet")
                 if pip.returncode != 0:
                     why = (err.strip().splitlines() or ["unknown reason"])[-1][:160]
             except Exception as e:  # noqa: BLE001

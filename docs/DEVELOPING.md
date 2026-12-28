@@ -6,7 +6,7 @@ Python 3 + [CustomTkinter](https://github.com/TomSchimansky/CustomTkinter) aroun
 
 Double-click `run.bat`. The first time it creates a private `.venv` and installs everything from `requirements.txt` (yt-dlp, ffmpeg via imageio-ffmpeg, the Deno JavaScript runtime YouTube needs). After that, it checks for a newer yt-dlp once a day before starting. It needs 64-bit Python 3.11 or newer; if there is none it offers to install it with winget.
 
-Every start checks that both launchers, a suitable Python and every package at its pinned version are there and load (`appinfo.py setup-check`), and completes, repairs or remakes what isn't; a whole environment is left alone, so this also works without internet. While `run.bat` or the app's **Update engine** changes `.venv`, it holds `.venv.lock` beside it, and the other one waits or says so.
+Every start checks that both launchers, a suitable Python and every package at its pinned version are there and load (`appinfo.py setup-check`), and completes, repairs or remakes what isn't; a whole environment is left alone, so this also works without internet. While `run.bat` or the app's **Update engine** changes `.venv`, it holds `.venv.lock` beside it, and the other one waits or says so. In a folder that can't be written to, `run.bat` changes nothing and only starts an environment that already loads.
 
 ## Build the Windows app
 

@@ -313,21 +313,19 @@ SETUP_IMPORTS = ("yt_dlp", "customtkinter", "PIL.Image", "imageio_ffmpeg")
 
 def lock_setup(venv: str) -> Optional[int]:
     """The lock on .venv that run.bat holds while it checks, sets up or updates it (it redirects a handle to the
-    file "<venv>.lock", which no one else can then write). Returns a handle for unlock_setup, None while someone
-    else holds it, and 0 where no lock can be made at all (then nothing is held up)."""
+    file "<venv>.lock", which no one else can then write). Returns a handle for unlock_setup, or None when it can't
+    be had (someone else holds it, or the file can't be written): then .venv must be left as it is."""
     if sys.platform != "win32":
         return 0
     import ctypes
     from ctypes import wintypes as W
 
-    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k = ctypes.WinDLL("kernel32")
     k.CreateFileW.restype = W.HANDLE
     k.CreateFileW.argtypes = [W.LPCWSTR, W.DWORD, W.DWORD, ctypes.c_void_p, W.DWORD, W.DWORD, W.HANDLE]
     # write access, others may only read, open or create; not inherited by what we start
     h = k.CreateFileW(venv + ".lock", 0x40000000, 1, None, 4, 0x80, None)
-    if h == W.HANDLE(-1).value:
-        return None if ctypes.get_last_error() == 32 else 0  # ERROR_SHARING_VIOLATION
-    return h
+    return None if h == W.HANDLE(-1).value else h
 
 
 def unlock_setup(handle: Optional[int]) -> None:
