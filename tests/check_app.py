@@ -703,7 +703,7 @@ CHECKS["failed_goes_on"] += (failed_goes_on_later,)
 @check
 def failed_leaves_nothing(t):
     """Removing a failed row removes its unfinished files, and nothing else."""
-    part, other = t.path("V [x].mp4"), t.path("Someone else.mp4.part")
+    part, other = t.path("V [k3Lr9Q2vX0M].mp4"), t.path("Someone else.mp4.part")
     for p in (part + ".part", other):
         open(p, "w").close()
     t.write("queue.json", {"version": 1, "rows": [{"key": "0" * 32, "url": URL, "title": "V", "opts": {
@@ -751,7 +751,7 @@ def cannot_be_stopped(t):
 @check
 def resume_then_cancel(t):
     """Cancel removes a paused download's unfinished file, also while it waits to go on."""
-    part = t.path("V - 1080p [x].f137.mp4")
+    part = t.path("V - 1080p [k3Lr9Q2vX0M].f137.mp4")
     other = t.path("Someone else.mp4.part")
     for p in (part + ".part", other):
         open(p, "w").close()
