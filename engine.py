@@ -195,6 +195,15 @@ class Options:
     date_in_name: bool = False  # start the file name with the day the video was published: "2026-12-03 - "
     parts: list = field(default_factory=list)  # only these [start, end] seconds, joined into one file; empty = whole
     resumed: bool = False  # continuing a paused download: finished pieces already on disk are expected
+    # A code of this download's own (new_tag), in every file name while it is being made, so that no two downloads
+    # can ever share an unfinished file. Kept across Pause, Resume, Try again and a restart of the app.
+    # Empty: a download saved by 1.9.0 or older, whose files have no code.
+    tag: str = ""
+
+
+def new_tag() -> str:
+    """The code for Options.tag of a new download."""
+    return parts_mod.tag()
 
 
 @dataclass
