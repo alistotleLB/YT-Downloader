@@ -9,9 +9,15 @@ if not exist "%VENV%\Scripts\python.exe" (
   exit /b 1
 )
 
-echo Updating the download engine and PyInstaller ...
-"%VENV%\Scripts\python.exe" -m pip install -U -q "yt-dlp[default]" deno pyinstaller
+echo Updating the download engine ...
+"%VENV%\Scripts\python.exe" -m pip install -U -q "yt-dlp[default]" deno
 if errorlevel 1 goto fail
+rem PyInstaller stays at one version, so the same source gives the same app. Raise it by hand after testing.
+"%VENV%\Scripts\python.exe" -m pip install -q "pyinstaller==6.22.3"
+if errorlevel 1 goto fail
+rem The window libraries must be the ones requirements.txt names.
+"%VENV%\Scripts\python.exe" appinfo.py setup-check requirements.txt
+if errorlevel 1 goto fail_libs
 for /f "delims=" %%v in ('call "%VENV%\Scripts\python.exe" -c "import yt_dlp; print(yt_dlp.version.__version__)"') do set "YTV=%%v"
 echo Bundling yt-dlp %YTV%
 
@@ -46,13 +52,38 @@ if exist "dist\release\YT-Downloader-Windows.zip" del "dist\release\YT-Downloade
 powershell -NoProfile -Command "Compress-Archive -Path 'dist\YT Downloader' -DestinationPath 'dist\release\YT-Downloader-Windows.zip'"
 if errorlevel 1 goto fail
 
+echo Writing down what went into this build ...
+set "VERSIONS=dist\release\versions.txt"
+>"%VERSIONS%" echo YT Downloader %APPV%, built %date%
+>>"%VERSIONS%" "%VENV%\Scripts\python.exe" -c "import platform; print('Python', platform.python_version(), platform.architecture()[0])"
+if errorlevel 1 goto fail
+>>"%VERSIONS%" "dist\YT Downloader\deno.exe" --version
+set "FFMPEG="
+for /f "delims=" %%f in ('call "%VENV%\Scripts\python.exe" -c "import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())"') do set "FFMPEG=%%f"
+if not defined FFMPEG goto fail
+"%FFMPEG%" -version | findstr /b /c:"ffmpeg version" >>"%VERSIONS%"
+if errorlevel 1 goto fail
+<nul set /p "=NSIS " >>"%VERSIONS%"
+"%NSIS%" /VERSION >>"%VERSIONS%"
+>>"%VERSIONS%" echo.
+>>"%VERSIONS%" echo.
+>>"%VERSIONS%" echo Python packages:
+"%VENV%\Scripts\python.exe" -m pip list --format=freeze --disable-pip-version-check >>"%VERSIONS%"
+if errorlevel 1 goto fail
+
 echo.
 echo  Built YT Downloader %APPV% (yt-dlp %YTV%):
 echo    dist\release\YT-Downloader-Setup.exe     the installer
 echo    dist\release\YT-Downloader-Windows.zip   the portable copy
 echo    dist\YT Downloader\                      the app folder itself
+echo    dist\release\versions.txt                the versions that went in
 if /i not "%~1"=="nopause" pause
 exit /b 0
+
+:fail_libs
+echo The window libraries differ from requirements.txt (see above). Run run.bat once, then try again.
+if /i not "%~1"=="nopause" pause
+exit /b 1
 
 :fail_nsis
 echo NSIS (makensis.exe) was not found. Install it with:  winget install NSIS.NSIS

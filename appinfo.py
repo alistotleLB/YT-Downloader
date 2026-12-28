@@ -1,15 +1,20 @@
 """Things about the app itself, with no window code: What's new (from CHANGELOG.md), which first-run screen
-to show, whether a newer download engine (yt-dlp) or app is out, and fetching the new app's installer. Kept apart so the checks can test it."""
+to show, whether a newer download engine (yt-dlp) or app is out, fetching the new app's installer, and whether
+run.bat's private environment is complete. Kept apart so the checks can test it; only the standard library at the top."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import sys
+import time
+import urllib.error
 import urllib.request
 from typing import Optional
 
 PYPI_URL = "https://pypi.org/pypi/yt-dlp/json"
+GENERAL = "General performance and stability improvements."
 
 
 def changelog_path(app_dir: str) -> str:
@@ -49,6 +54,30 @@ def whats_new(text: str, version: str) -> list[tuple[str, str]]:
     return []
 
 
+def is_general(name: str, text: str) -> bool:
+    return not name and text.lower().startswith("general performance")
+
+
+def changes_between(text: str, since: Optional[str], upto: str) -> tuple[list, bool]:
+    """Every version after `since` up to `upto`, newest first, as ([(version, items), ...], general). At most 5
+    items each; the "General performance…" lines are taken out, and `general` says to show it once at the end.
+    Without `since`: only `upto` itself."""
+    found, general = [], False
+    for v, _date, items in changelog_sections(text):
+        if is_newer(v, upto) or (not is_newer(v, since) if since else v != upto):
+            continue
+        kept = [(n, t) for n, t in items if not is_general(n, t)]
+        general = general or len(kept) != len(items)
+        if kept:
+            found.append((v, kept[:5]))
+    found.sort(key=lambda s: version_tuple(s[0]), reverse=True)
+    return found, general or not found
+
+
+def looks_like_version(v) -> bool:
+    return isinstance(v, str) and re.fullmatch(r"\d+\.\d+\.\d+", v) is not None
+
+
 def version_tuple(v: str) -> tuple:
     """'2026.01.05' and PyPI's '2026.1.5' compare equal; anything that isn't a number counts as 0."""
     return tuple(int(p) if p.isdigit() else 0 for p in re.split(r"[.\-+]", (v or "").strip()) if p)
@@ -78,36 +107,79 @@ def is_installed(app_dir: str) -> bool:
     return os.path.isfile(os.path.join(app_dir, UNINSTALLER))
 
 
-def latest_app_release(repo: str, timeout: float = 10) -> tuple[str, str]:
-    """(version, page link) of the newest published release on GitHub. Raises on any problem."""
-    info = latest_app_release_info(repo, timeout)
-    return info["version"], info["page"]
+class NoRelease(Exception):
+    """GitHub has no published release (any more)."""
 
 
 def latest_app_release_info(repo: str, timeout: float = 10) -> dict:
-    """The newest release: version, page link, the installer's download link (or None) and its What's new
-    items from the release notes. Raises on any network or format problem."""
+    """The newest release: see parse_release. NoRelease when there is none; anything else that raises is a
+    network or format problem."""
     req = urllib.request.Request(f"https://api.github.com/repos/{repo}/releases/latest",
                                  headers={"User-Agent": "YT-Downloader-update-check",
                                           "Accept": "application/vnd.github+json"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:  # noqa: S310 - fixed https address
-        data = json.loads(r.read(2_000_000).decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:  # noqa: S310 - fixed https address
+            data = json.loads(r.read(2_000_000).decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            raise NoRelease() from e
+        raise
     return parse_release(data, repo)
 
 
 def parse_release(data: dict, repo: str) -> dict:
-    v = str(data["tag_name"]).lstrip("vV")
-    if not version_tuple(v):
-        raise ValueError(f"unexpected release tag: {data['tag_name']!r}")
+    """Version, tag, page link, What's new items from the release notes, and the installer's download link with
+    the checksum ("sha256:...") and size GitHub gives for it (each None when missing)."""
+    tag = str(data["tag_name"])
+    v = tag[1:] if tag[:1] in ("v", "V") else tag
+    if not looks_like_version(v):  # it also ends up in a file name
+        raise ValueError(f"unexpected release tag: {tag!r}")
     page = str(data.get("html_url") or f"https://github.com/{repo}/releases/latest")
     if not page.startswith("https://github.com/"):
         raise ValueError(f"unexpected release page: {page!r}")
-    setup = None
+    setup = digest = size = None
     for a in data.get("assets") or []:
         url = str(a.get("browser_download_url") or "")
         if a.get("name") == SETUP_ASSET and url.startswith(f"https://github.com/{repo}/releases/download/"):
             setup = url
-    return {"version": v, "page": page, "setup_url": setup, "notes": release_notes_items(data.get("body") or "")}
+            d = str(a.get("digest") or "").lower()
+            digest = d if re.fullmatch(r"sha256:[0-9a-f]{64}", d) else None
+            n = a.get("size")
+            size = n if isinstance(n, int) and n > 0 else None
+    return {"version": v, "tag": tag, "page": page, "setup_url": setup, "digest": digest, "size": size,
+            "notes": release_notes_items(data.get("body") or "")}
+
+
+def fetch_changelog(repo: str, tag: str, timeout: float = 10, limit: int = 300_000) -> str:
+    """CHANGELOG.md as it is at a release's tag. Raises on any problem, also when it is too big or too slow."""
+    req = urllib.request.Request(f"https://raw.githubusercontent.com/{repo}/{tag}/CHANGELOG.md",
+                                 headers={"User-Agent": "YT-Downloader-update-check"})
+    end, data = time.monotonic() + timeout, b""
+    with urllib.request.urlopen(req, timeout=timeout) as r:  # noqa: S310 - fixed https address
+        while True:
+            chunk = r.read(16 * 1024)
+            if not chunk:
+                return data.decode("utf-8")
+            data += chunk
+            if len(data) > limit or time.monotonic() > end:
+                raise OSError("the changelog is too big or comes too slowly")
+
+
+def release_changes(repo: str, release: dict, installed: str) -> Optional[tuple[list, bool]]:
+    """What an update brings: every version after the installed one, from the new version's own CHANGELOG.md
+    (the release notes if that can't be read), as changes_between returns it. None: nothing to show."""
+    version = release["version"]
+    try:
+        text = fetch_changelog(repo, release["tag"])
+        if any(v == version for v, _d, _i in changelog_sections(text)):
+            return changes_between(text, installed, version)
+    except Exception:  # noqa: BLE001 - the release notes will do
+        pass
+    notes = release.get("notes") or []
+    if not notes:
+        return None
+    kept = [(n, t) for n, t in notes if not is_general(n, t)]
+    return ([(version, kept)] if kept else []), len(kept) != len(notes) or not kept
 
 
 def release_notes_items(body: str) -> list[tuple[str, str]]:
@@ -126,11 +198,71 @@ def release_notes_items(body: str) -> list[tuple[str, str]]:
     return items[:5]
 
 
-def download_file(url: str, dest: str, progress=None, timeout: float = 30) -> str:
-    """Download url to dest (through dest + ".part", so a half file is never mistaken for a whole one).
-    progress(fraction or None) is called as it goes. Raises on any problem."""
+class Damaged(OSError):
+    """The installer is not the file GitHub described."""
+
+
+class Superseded(Exception):
+    """A newer download took this one's place."""
+
+
+def installer_path(folder: str, version: str) -> str:
+    return os.path.join(folder, f"YT-Downloader-Setup-{version}.exe")
+
+
+def _check_installer(path: str, digest: Optional[str], size: Optional[int]) -> None:
+    """Raise unless `path` is a whole Windows program and, where GitHub told, has that size and checksum."""
+    have = os.path.getsize(path)
+    if size and have != size:
+        raise Damaged(f"the installer is {have} bytes, not {size}")
+    sha = hashlib.sha256()
+    with open(path, "rb") as f:
+        head = f.read(2)
+        sha.update(head)
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            sha.update(chunk)
+    if digest and "sha256:" + sha.hexdigest() != digest:
+        raise Damaged("the installer's checksum doesn't match")
+    if have < 1_000_000 or head != b"MZ":
+        raise OSError("the downloaded file isn't an installer")
+
+
+def verify_installer(path: str, digest: Optional[str] = None, size: Optional[int] = None) -> bool:
+    try:
+        _check_installer(path, digest, size)
+        return True
+    except OSError:
+        return False
+
+
+def remove_old_installers(folder: str, keep: Optional[str] = None) -> list[str]:
+    """Remove earlier updates' installers and half downloads from `folder`, except `keep` (and its .part).
+    Only our own exact names; best effort (one that is running or being written stays)."""
+    ours = re.compile(r"YT-Downloader-Setup-\d+\.\d+\.\d+\.exe(\.[0-9a-f]+)?(\.part)?")
+    keep_name = os.path.basename(keep) if keep else None
+    removed = []
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return removed
+    for name in names:
+        if not ours.fullmatch(name) or (keep_name and name.startswith(keep_name)):
+            continue
+        try:
+            os.remove(os.path.join(folder, name))
+            removed.append(name)
+        except OSError:
+            pass
+    return removed
+
+
+def download_file(url: str, dest: str, progress=None, timeout: float = 30, digest: Optional[str] = None,
+                  size: Optional[int] = None) -> str:
+    """Download url to dest (through a .part file, so a half file is never mistaken for a whole one).
+    progress(fraction or None) is called as it goes. Raises on any problem; Damaged when the file doesn't match
+    the size or checksum given."""
     req = urllib.request.Request(url, headers={"User-Agent": "YT-Downloader-updater"})
-    part = dest + ".part"
+    part = f"{dest}.{os.urandom(3).hex()}.part"  # its own name: a superseded download may still be writing
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r, open(part, "wb") as f:  # noqa: S310
             total = int(r.headers.get("Content-Length") or 0)
@@ -145,10 +277,7 @@ def download_file(url: str, dest: str, progress=None, timeout: float = 30) -> st
                     progress(done / total if total else None)
         if total and done != total:
             raise OSError(f"download stopped early ({done} of {total} bytes)")
-        with open(part, "rb") as f:
-            head = f.read(2)
-        if done < 1_000_000 or head != b"MZ":
-            raise OSError("the downloaded file isn't an installer")
+        _check_installer(part, digest, size)
         os.replace(part, dest)
         return dest
     except BaseException:
@@ -168,3 +297,57 @@ def startup_screen(settings: dict, had_settings_file: bool, app_version: str) ->
     if isinstance(last, str) and not is_newer(app_version, last):
         return None
     return "whats_new"  # an older version, or a file from before 1.5.0 (no field yet)
+
+
+# --------------------------------------------------------------------------- #
+# run.bat's private environment (.venv)
+# --------------------------------------------------------------------------- #
+SETUP_MARK = "setup-done.txt"  # in .venv: a copy of requirements.txt, written by run.bat once all of it works
+SETUP_IMPORTS = ("yt_dlp", "customtkinter", "PIL.Image", "imageio_ffmpeg")
+
+
+def forget_setup(venv: str) -> None:
+    """Something in the environment is broken: run.bat checks and repairs it at its next start."""
+    try:
+        os.remove(os.path.join(venv, SETUP_MARK))
+    except OSError:
+        pass
+
+
+def setup_problems(requirements: str, pins: bool = True) -> list[str]:
+    """What is missing or wrong here for this requirements.txt; [] when all is well. pins=False skips the
+    version pins (enough to start the app when new ones can't be installed right now)."""
+    import importlib
+    from importlib import metadata
+
+    problems = []
+    with open(requirements, encoding="utf-8") as f:
+        lines = [line.split("#")[0].strip() for line in f]
+    for line in filter(None, lines):
+        m = re.match(r"([A-Za-z0-9_.\-]+)(?:\[[^\]]*\])?(?:==([^\s;]+))?", line)
+        if not m:
+            continue
+        name, pin = m.group(1), m.group(2)
+        try:
+            have = metadata.version(name)
+        except metadata.PackageNotFoundError:
+            problems.append(f"{name} is not installed")
+            continue
+        if pins and pin and have != pin:
+            problems.append(f"{name} is {have}, requirements.txt says {pin}")
+    for module in SETUP_IMPORTS:
+        try:
+            loaded = importlib.import_module(module)
+            if module == "imageio_ffmpeg":
+                loaded.get_ffmpeg_exe()
+        except Exception as e:  # noqa: BLE001 - half installed, wrong Python, missing Tk: all "doesn't load"
+            problems.append(f"{module} doesn't load ({e})")
+    return problems
+
+
+if __name__ == "__main__" and sys.argv[1:2] == ["setup-check"]:
+    # run.bat and build_exe.bat: python appinfo.py setup-check requirements.txt [imports]
+    found = setup_problems(sys.argv[2], pins="imports" not in sys.argv[3:])
+    for problem in found:
+        print("  " + problem)
+    sys.exit(1 if found else 0)

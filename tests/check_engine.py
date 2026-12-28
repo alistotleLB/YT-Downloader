@@ -1302,6 +1302,390 @@ def app_release():
     assert not os.path.exists(os.path.join(d, "bad.exe")) and not os.path.exists(os.path.join(d, "bad.exe.part"))
 
 
+@check
+def installer_checked():
+    """The installer must have the size and checksum GitHub gives (older releases: the size, or nothing)."""
+    import hashlib
+    import pathlib
+
+    import appinfo
+
+    repo = "alistotleLB/YT-Downloader"
+    setup = f"https://github.com/{repo}/releases/download/v1.6.0/YT-Downloader-Setup.exe"
+    good_sum = "sha256:" + "ab" * 32
+    data = {"tag_name": "v1.6.0", "assets": [{"name": "YT-Downloader-Setup.exe", "browser_download_url": setup,
+                                             "digest": good_sum.upper(), "size": 123}]}
+    r = appinfo.parse_release(data, repo)
+    assert (r["digest"], r["size"], r["tag"]) == (good_sum, 123, "v1.6.0"), r
+    del data["assets"][0]["digest"], data["assets"][0]["size"]
+    r = appinfo.parse_release(data, repo)
+    assert r["digest"] is None and r["size"] is None and r["setup_url"] == setup, r
+
+    d = tempfile.mkdtemp(dir=TMP)
+    body = b"MZ" + b"\0" * 1_200_000
+    src = os.path.join(d, "src.exe")
+    with open(src, "wb") as f:
+        f.write(body)
+    url, out = pathlib.Path(src).as_uri(), os.path.join(d, "got.exe")
+    real = "sha256:" + hashlib.sha256(body).hexdigest()
+    for wrong in ({"digest": good_sum}, {"size": len(body) + 1}, {"digest": real, "size": 5}):
+        try:
+            appinfo.download_file(url, out, **wrong)
+            raise AssertionError(f"accepted with {wrong}")
+        except appinfo.Damaged:
+            pass
+        assert os.listdir(d) == ["src.exe"], ("a damaged download is left behind", os.listdir(d))
+    appinfo.download_file(url, out, digest=real, size=len(body))
+    assert appinfo.verify_installer(out, real, len(body)) and appinfo.verify_installer(out)
+    assert not appinfo.verify_installer(out, good_sum) and not appinfo.verify_installer(out, size=7)
+    with open(out, "r+b") as f:  # changed after it was downloaded, same size
+        f.seek(5000)
+        f.write(b"x")
+    assert not appinfo.verify_installer(out, real, len(body))
+
+
+@check
+def old_installers_removed():
+    import appinfo
+
+    d = tempfile.mkdtemp(dir=TMP)
+    ours = ["YT-Downloader-Setup-1.8.0.exe", "YT-Downloader-Setup-1.8.0.exe.part",
+            "YT-Downloader-Setup-1.9.0.exe.0a1b2c.part", "YT-Downloader-Setup-1.9.1.exe",
+            "YT-Downloader-Setup-1.9.1.exe.99ffaa.part"]
+    others = ["YT-Downloader-Setup.exe", "YT-Downloader-Setup-1.8.0.exe.txt", "My YT-Downloader-Setup-1.8.0.exe",
+              "YT-Downloader-Setup-latest.exe", "other.exe", "a.part"]
+    for n in ours + others:
+        open(os.path.join(d, n), "wb").close()
+    appinfo.remove_old_installers(d, appinfo.installer_path(d, "1.9.1"))
+    left = sorted(os.listdir(d))
+    assert left == sorted(others + ours[3:]), left
+    appinfo.remove_old_installers(d)
+    assert sorted(os.listdir(d)) == sorted(others), os.listdir(d)
+    assert appinfo.remove_old_installers(os.path.join(d, "not there")) == []
+
+
+@check
+def release_tags_and_no_release():
+    import io
+    import urllib.error
+    import urllib.request
+
+    import appinfo
+
+    for tag in ("nightly", "v1.6", "v1.6.0-beta", "1.6.0/../x", "v1.6.0 "):
+        try:
+            appinfo.parse_release({"tag_name": tag}, "a/b")
+            raise AssertionError(f"tag {tag!r} accepted")
+        except ValueError:
+            pass
+    assert appinfo.parse_release({"tag_name": "1.6.0"}, "a/b")["version"] == "1.6.0"
+
+    def answer(code):
+        def fake(req, timeout=0):
+            raise urllib.error.HTTPError(req.full_url, code, "x", {}, io.BytesIO())
+        return fake
+    real = urllib.request.urlopen
+    try:
+        urllib.request.urlopen = answer(404)
+        try:
+            appinfo.latest_app_release_info("a/b")
+            raise AssertionError("no release, yet an answer")
+        except appinfo.NoRelease:
+            pass
+        urllib.request.urlopen = answer(403)  # too many questions: "couldn't check", not "no release"
+        try:
+            appinfo.latest_app_release_info("a/b")
+        except appinfo.NoRelease:
+            raise AssertionError("403 taken for no release")
+        except urllib.error.HTTPError:
+            pass
+    finally:
+        urllib.request.urlopen = real
+
+
+@check
+def changes_since_installed():
+    """What's new lists every version after the user's own; before updating, from the new version's changelog."""
+    import io
+    import urllib.request
+
+    import appinfo
+
+    general = "- General performance and stability improvements.\n"
+    log = ("# Changelog\n\n## 2.0.0 (x)\n- **F:** f.\n" + general
+           + "\n## 1.9.2\n" + general
+           + "\n## 1.9.1 (x)\n" + "".join(f"- **I{i}:** t{i}.\n" for i in range(7))
+           + "\n## 1.9.0\n- **Old:** o.\n## 1.8.0\n- **Older:** o.\n")
+    sections, gen = appinfo.changes_between(log, "1.9.0", "2.0.0")
+    assert [v for v, _ in sections] == ["2.0.0", "1.9.1"] and gen, sections
+    assert sections[0][1] == [("F", "f.")] and len(sections[1][1]) == 5, sections
+    assert appinfo.changes_between(log, "1.8.0", "1.9.0") == ([("1.9.0", [("Old", "o.")])], False)
+    assert appinfo.changes_between(log, None, "1.9.0") == ([("1.9.0", [("Old", "o.")])], False), "only its own"
+    assert appinfo.changes_between(log, "1.9.1", "1.9.2") == ([], True), "a fix-only release still says something"
+
+    asked = []
+
+    def fake(req, timeout=0):
+        asked.append(req.full_url)
+        return io.BytesIO(log.encode())
+    release = {"version": "2.0.0", "tag": "v2.0.0", "notes": [("Note", "n."), ("", general[2:-1])]}
+    real = urllib.request.urlopen
+    try:
+        urllib.request.urlopen = fake
+        got = appinfo.release_changes("me/app", release, "1.9.0")
+        assert asked == ["https://raw.githubusercontent.com/me/app/v2.0.0/CHANGELOG.md"], asked
+        assert [v for v, _ in got[0]] == ["2.0.0", "1.9.1"] and got[1], got
+        fallback = ([("2.0.0", [("Note", "n.")])], True)
+        urllib.request.urlopen = lambda req, timeout=0: (_ for _ in ()).throw(OSError("offline"))
+        assert appinfo.release_changes("me/app", release, "1.9.0") == fallback
+        urllib.request.urlopen = lambda req, timeout=0: io.BytesIO(b"## 2.0.0\n- **F:** f.\n" + b"x" * 400_000)
+        assert appinfo.release_changes("me/app", release, "1.9.0") == fallback, "too big: the release notes"
+        urllib.request.urlopen = lambda req, timeout=0: io.BytesIO(b"<html>not it</html>")
+        assert appinfo.release_changes("me/app", release, "1.9.0") == fallback
+        assert appinfo.release_changes("me/app", dict(release, notes=[]), "1.9.0") is None
+    finally:
+        urllib.request.urlopen = real
+
+
+@check
+def setup_problems_found():
+    """run.bat's and build_exe.bat's question: is everything in requirements.txt here, pinned versions too?"""
+    import appinfo
+
+    root = os.path.dirname(os.path.abspath(engine.__file__))
+    assert appinfo.setup_problems(os.path.join(root, "requirements.txt")) == []
+    req = os.path.join(tempfile.mkdtemp(dir=TMP), "r.txt")
+    with open(req, "w", encoding="utf-8") as f:
+        f.write("# x\nyt-dlp[default]\npillow==0.0.1\nno-such-package-here\n")
+    found = appinfo.setup_problems(req)
+    assert len(found) == 2 and "0.0.1" in found[0] and "no-such-package-here" in found[1], found
+    assert [p for p in appinfo.setup_problems(req, pins=False) if "0.0.1" in p] == []
+    d = tempfile.mkdtemp(dir=TMP)
+    open(os.path.join(d, appinfo.SETUP_MARK), "w").close()
+    appinfo.forget_setup(d)
+    appinfo.forget_setup(d)
+    assert os.listdir(d) == []
+
+
+# A small program that stands in for python.exe, py.exe, pythonw.exe, winget.exe, makensis.exe, deno.exe and
+# ffmpeg.exe: it writes down what it was asked and answers as the scenario says, so run.bat and build_exe.bat
+# can be run whole without installing or building anything.
+_STANDIN_CS = r"""
+using System;
+using System.IO;
+class StandIn {
+    static string Env(string n) { return Environment.GetEnvironmentVariable(n) ?? ""; }
+    static string At(string f) { return Path.Combine(Env("STANDIN_DIR"), f); }
+    static bool Has(string f) { return File.Exists(At(f)); }
+    static void Set(string f) { File.WriteAllText(At(f), ""); }
+    static int Main(string[] a) {
+        string me = System.Reflection.Assembly.GetExecutingAssembly().Location;
+        string name = Path.GetFileNameWithoutExtension(me).ToLower(), all = string.Join(" ", a);
+        bool venv = me.Contains("\\.venv\\");
+        File.AppendAllText(At("log.txt"), (venv ? "venv-" : "") + name + " " + all + "\r\n");
+        if (name == "pythonw") return 0;
+        if (name == "winget") return Env("WINGET_FAILS") == "1" ? 1 : 0;
+        if (name == "makensis") { if (all == "/VERSION") Console.Write("v9.99"); return 0; }
+        if (name == "ffmpeg") { Console.WriteLine("ffmpeg version 9.9.9-standin"); return 0; }
+        if (name == "deno") { Console.WriteLine("deno 9.9.9"); return 0; }
+        int i = a.Length > 0 && a[0] == "-3" ? 1 : 0;
+        string first = a.Length > i ? a[i] : "";
+        bool old = venv ? Env("VENV_OLD") == "1" && !Has("remade") : Env("PY_OLD") == "1";
+        if (first == "--version") { Console.WriteLine("Python 3.99"); return 0; }
+        if (first == "-c") {
+            string code = a.Length > i + 1 ? a[i + 1] : "";
+            if (code.Contains("version_info")) return old ? 1 : 0;
+            if (code.Contains("platform")) Console.WriteLine("Python 3.99.0 64bit");
+            if (code.Contains("get_ffmpeg_exe")) Console.WriteLine(Env("STANDIN_FFMPEG"));
+            if (code.Contains("yt_dlp.version")) Console.WriteLine("2099.1.1");
+            return 0;
+        }
+        if (first == "-m" && a[i + 1] == "venv") {
+            string scripts = Path.Combine(a[a.Length - 1], "Scripts");
+            Directory.CreateDirectory(scripts);
+            File.Copy(me, Path.Combine(scripts, "python.exe"), true);
+            File.Copy(Env("STANDIN_W"), Path.Combine(scripts, "pythonw.exe"), true);
+            Set("remade");
+            return 0;
+        }
+        if (first == "-m" && a[i + 1] == "pip") {
+            if (all.Contains(" list ")) { Console.WriteLine("pyinstaller==6.22.3"); return 0; }
+            if (Env("PIP_FAILS") == "1") return 1;
+            if (all.Contains(" -r ")) { Set("full"); Set("loads"); }
+            return 0;
+        }
+        if (first == "-m" && a[i + 1] == "PyInstaller") {
+            Directory.CreateDirectory("dist\\YT Downloader");
+            return 0;
+        }
+        if (first.EndsWith("appinfo.py")) {
+            bool imports = all.EndsWith(" imports");
+            if (!imports && Env("BAD_PINS") == "1") return 1;
+            return Has(imports ? "loads" : "full") ? 0 : 1;
+        }
+        if (first.EndsWith("prepare.py")) Console.WriteLine("9.9.9");
+        return 0;
+    }
+}
+"""
+_standin_exes: list = []
+
+
+def _standins() -> tuple:
+    """(console program, windowless program), compiled once with the C# compiler every Windows has."""
+    if not _standin_exes:
+        import subprocess
+        csc = os.path.join(os.environ["SystemRoot"], "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe")
+        src = os.path.join(TMP, "standin.cs")
+        with open(src, "w", encoding="utf-8") as f:
+            f.write(_STANDIN_CS)
+        for kind, name in (("exe", "standin.exe"), ("winexe", "standinw.exe")):
+            out = os.path.join(TMP, name)
+            r = subprocess.run([csc, "/nologo", f"/target:{kind}", f"/out:{out}", src], capture_output=True,
+                               text=True, creationflags=0x08000000)
+            assert r.returncode == 0, r.stdout + r.stderr
+            _standin_exes.append(out)
+    return tuple(_standin_exes)
+
+
+class _Bat:
+    """A folder (with spaces in its path) holding a copy of a .bat file, stand-ins on the PATH and a log."""
+
+    def __init__(self, *files, path_python=True):
+        root = os.path.dirname(os.path.abspath(engine.__file__))
+        self.console, self.windowless = _standins()
+        self.base = tempfile.mkdtemp(prefix="bat test ", dir=TMP)
+        self.app, self.bin, self.state = (os.path.join(self.base, n) for n in ("the app (1)", "bin", "state"))
+        for d in (self.app, self.bin, self.state):
+            os.makedirs(d)
+        for name in files:
+            shutil.copy(os.path.join(root, name), os.path.join(self.app, name))
+        for name in (["py", "python"] if path_python else []) + ["winget"]:
+            shutil.copy(self.console, os.path.join(self.bin, name + ".exe"))
+        self.venv = os.path.join(self.app, ".venv")
+        self.vpy = os.path.join(self.venv, "Scripts", "python.exe")
+
+    def have_venv(self, *state, stamp=None):
+        os.makedirs(os.path.dirname(self.vpy), exist_ok=True)
+        shutil.copy(self.console, self.vpy)
+        shutil.copy(self.windowless, os.path.join(self.venv, "Scripts", "pythonw.exe"))
+        for s in state:
+            open(os.path.join(self.state, s), "w").close()
+        if stamp:
+            with open(os.path.join(self.venv, ".updated"), "w") as f:
+                f.write(stamp + "\n")
+
+    def run(self, bat, *args, launches=True, **env) -> tuple:
+        """(exit code, what it printed, what the stand-ins were asked)."""
+        import subprocess
+        log = os.path.join(self.state, "log.txt")
+        if os.path.exists(log):
+            os.remove(log)
+        system = os.environ["SystemRoot"] + r"\System32"
+        e = dict(os.environ, PATH=";".join([self.bin, system, system + r"\WindowsPowerShell\v1.0"]),
+                 STANDIN_DIR=self.state, STANDIN_W=self.windowless, **env)
+        r = subprocess.run(f'"{system}\\cmd.exe" /c ""{os.path.join(self.app, bat)}" {" ".join(args)}"', env=e,
+                           capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL,
+                           timeout=120, creationflags=0x08000000)
+        asked, end = "", time.time() + 10
+        while True:
+            if os.path.exists(log):
+                try:
+                    with open(log, encoding="utf-8") as f:
+                        asked = f.read()
+                except OSError:  # the started app is writing its line this moment
+                    pass
+            if not launches or "pythonw " in asked or time.time() > end:
+                return r.returncode, r.stdout + r.stderr, asked
+            time.sleep(0.05)
+
+    def marked(self) -> bool:
+        mark = os.path.join(self.venv, "setup-done.txt")
+        if not os.path.exists(mark):
+            return False
+        with open(mark, "rb") as a, open(os.path.join(self.app, "requirements.txt"), "rb") as b:
+            return a.read() == b.read()
+
+
+@check
+def run_bat_setup():
+    """run.bat: a half-made .venv is repaired, changed requirements are installed, a 1.9.0 .venv goes on working
+    offline, a wrong Python is refused. Nothing real is installed: stand-ins answer for Python, pip and winget."""
+    files = ("run.bat", "requirements.txt", "appinfo.py")
+    old_day = "Mon 01/01/2001"
+
+    b = _Bat(*files)  # first start
+    code, out, asked = b.run("run.bat")
+    assert code == 0 and "-m venv" in asked and "-r " in asked and "pythonw " in asked and b.marked(), (out, asked)
+    code, out, asked = b.run("run.bat")  # the next one, the same day: straight to the app
+    assert code == 0 and "-m pip" not in asked and "-m venv" not in asked and "pythonw " in asked, (out, asked)
+
+    b = _Bat(*files)  # setup that stopped halfway: python is there, the libraries are not
+    b.have_venv()
+    code, out, asked = b.run("run.bat")
+    assert "-r " in asked and "-m venv" not in asked and b.marked() and "pythonw " in asked, (out, asked)
+
+    b = _Bat(*files)  # first setup without internet: no note, no start
+    code, out, asked = b.run("run.bat", launches=False, PIP_FAILS="1")
+    assert code == 1 and "Setup failed" in out and not b.marked() and "pythonw " not in asked, (code, out, asked)
+
+    b = _Bat(*files)  # a whole 1.9.0 environment, no internet: goes on, nothing installed again
+    b.have_venv("full", "loads", stamp=old_day)
+    code, out, asked = b.run("run.bat", PIP_FAILS="1")
+    assert code == 0 and "-r " not in asked and "-m venv" not in asked and "pythonw " in asked, (out, asked)
+    assert b.marked() and "no internet" in out, out
+
+    b = _Bat(*files)  # requirements.txt names other versions now
+    b.have_venv("full", "loads", stamp=old_day)
+    b.run("run.bat")
+    with open(os.path.join(b.app, "requirements.txt"), "a") as f:
+        f.write("pillow==99.0.0\n")
+    code, out, asked = b.run("run.bat", BAD_PINS="1", PIP_FAILS="1")  # offline: the app still starts
+    assert code == 0 and "-r " in asked and "pythonw " in asked and not b.marked(), (out, asked)
+    os.remove(os.path.join(b.state, "full"))
+    code, out, asked = b.run("run.bat")
+    assert "-r " in asked and b.marked() and "pythonw " in asked, (out, asked)
+
+    b = _Bat(*files)  # a half-made environment on a Python that is too old: made again
+    b.have_venv()
+    code, out, asked = b.run("run.bat", VENV_OLD="1")
+    assert "-m venv --clear" in asked and b.marked(), (out, asked)
+
+    b = _Bat(*files)  # only an old or 32-bit Python on the PC
+    code, out, asked = b.run("run.bat", launches=False, PY_OLD="1")
+    assert "3.11 or newer" in out and "-m venv" not in asked and "winget install" in asked and code == 0, (out, asked)
+    code, out, asked = b.run("run.bat", launches=False, PY_OLD="1", WINGET_FAILS="1")
+    assert code == 1 and "couldn't install" in out and "Done." not in out, (code, out)
+
+    b = _Bat(*files, path_python=False)  # no Python at all
+    code, out, asked = b.run("run.bat", launches=False)
+    assert "was not found" in out and "winget install" in asked, (out, asked)
+
+
+@check
+def build_writes_versions():
+    """build_exe.bat: stops when the window libraries differ, and writes down what went into the build.
+    Stand-ins answer for Python, NSIS, deno and ffmpeg: nothing is built."""
+    b = _Bat("build_exe.bat", "requirements.txt", "appinfo.py")
+    b.have_venv("full", "loads")
+    shutil.copy(b.console, os.path.join(b.venv, "Scripts", "deno.exe"))
+    shutil.copy(b.console, os.path.join(b.bin, "ffmpeg.exe"))
+    pf = os.path.join(b.base, "Program Files")
+    os.makedirs(os.path.join(pf, "NSIS"))
+    shutil.copy(b.console, os.path.join(pf, "NSIS", "makensis.exe"))
+    env = {"ProgramFiles(x86)": pf, "STANDIN_FFMPEG": os.path.join(b.bin, "ffmpeg.exe")}
+    code, out, asked = b.run("build_exe.bat", "nopause", launches=False, BAD_PINS="1", **env)
+    assert code == 1 and "differ from requirements.txt" in out and "PyInstaller" not in asked, (code, out, asked)
+    code, out, asked = b.run("build_exe.bat", "nopause", launches=False, **env)
+    assert code == 0, (code, out, asked)
+    assert "pyinstaller==" in asked.replace('"', ""), "PyInstaller must be asked for at one version"
+    with open(os.path.join(b.app, "dist", "release", "versions.txt"), encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    for part in ("YT Downloader 9.9.9", "Python 3.99.0 64bit", "deno 9.9.9", "ffmpeg version 9.9.9", "NSIS v9.99",
+                 "pyinstaller==6.22.3"):
+        assert part in text, (part, text)
+
+
 # --------------------------------------------------------------------------- #
 # Real downloads (opt-in): a 19-second public clip, small qualities
 # --------------------------------------------------------------------------- #
