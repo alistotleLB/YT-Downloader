@@ -1106,7 +1106,7 @@ READ_FIRST = "Reading the new link first. Then choose the part."
 READ_AGAIN = "Reading the video again. Your parts stay."
 # The video was read again and the chosen parts no longer exist on it: Add to queue waits for the user.
 PARTS_NO_CUT = "This video can't be cut as it was read now. Click Whole video to add all of it."
-PARTS_PAST_END = "Your parts are past the end of the video now. Choose new ones, or click Whole video."
+PARTS_SHORTER = "The video got shorter, so your parts no longer fit. Choose new ones, or click Whole video."
 PARTS_AGAIN = "Choose your parts again, or click Whole video."
 TITLE_BAR = 32  # Windows' title bar, in customtkinter's units
 COMPACT_SAVES = 80  # more than the tight spacing ever gains (54 to 58), or it would flip back and forth
@@ -3562,17 +3562,19 @@ class App(ctk.CTk):
             return self._lose_parts(PARTS_NO_CUT) if kept["part_on"] or gone else None
         was_whole = bool(old) and parts_mod.is_whole(old, kept["duration"])
         self.parts = [[0.0, dur]] if was_whole else parts_mod.clean(old, dur)
-        if gone or kept["part_on"] and not self.parts:
-            # Nothing the user chose is left: the timeline shows the whole video, and Add to queue waits.
+        became_whole = not was_whole and parts_mod.is_whole(self.parts, dur)  # a part that is now all of it
+        if gone or kept["part_on"] and (not self.parts or became_whole):
+            # What the user chose is gone: the timeline shows the whole video, and Add to queue waits.
             self.parts = []
             self._set_part_mode(True)
-            return self._lose_parts(PARTS_AGAIN if gone else PARTS_PAST_END)
+            return self._lose_parts(PARTS_AGAIN if gone else PARTS_SHORTER)
         lost = not was_whole and (len(self.parts) != len(old)
                                   or any(abs(a - b) > 0.5 for p, q in zip(old, self.parts) for a, b in zip(p, q)))
         self.timeline.active, self.timeline.handle = max(0, min(kept["active"], len(self.parts) - 1)), "in"
         if kept["part_on"]:
             self._set_part_mode(True)
-            for which, text in kept["typing"].items():  # typed but not used yet: back in its box, for Add
+            # typed but not used yet: back in its box, for Add. Not if its part fell away (only the last ones can).
+            for which, text in (kept["typing"] if kept["active"] < len(self.parts) else {}).items():
                 self.time_vars[which].set(text)
                 self.time_entries[which].icursor("end")
         self._want_part = None  # it has its timeline back (or the user chose Whole video meanwhile)

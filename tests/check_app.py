@@ -539,6 +539,47 @@ def read_again_loses_the_parts(t):
 
 
 @check
+def read_again_of_a_shorter_video(t):
+    """A shorter video this time: a part that would now be all of it waits for the user, and a time typed into a
+    part that fell away doesn't move into another one."""
+    t.engine.JobProcess = Held
+    a = t.start()
+    answer = {**info(1080), "duration": 600}
+    a._probe = lambda *_: dict(answer)
+
+    def read_again(duration):
+        old = a.info
+        answer["duration"] = duration
+        a._signin_changed()
+        t.wait("the video read again", lambda: a.info is not old)
+        t.settle(0.3)
+
+    pasted(t, **answer)
+    a._set_part_mode(True)
+    a.time_vars["out"].set("1:00")  # the first minute
+    a._take_times()
+    read_again(45)
+    a._download()
+    t.settle(0.2)
+    assert not a.rows, f"the whole video was queued for a part: {[r.job.opts.parts for r in a.rows.values()]}"
+    assert a.part_on and "Whole video" in a.p_state.cget("text"), a.p_state.cget("text")
+    a._switch_part(False)
+
+    pasted(t, url=URL + "two", duration=600)
+    a._set_url_text(URL + "two")
+    answer["duration"] = 600
+    a._set_part_mode(True)
+    a.parts[:] = [[10.0, 60.0], [100.0, 200.0]]
+    a.timeline.active = 1
+    a._paint_parts()
+    a.time_vars["in"].set("0:30")  # typed into the second part, not used yet
+    read_again(90)  # the second part is past the end now
+    a._download()
+    got = [r.job.opts.parts for r in a.rows.values()]
+    assert got == [[[10, 60]]], f"the typed time moved into another part: {got}"
+
+
+@check
 def typed_time_survives_a_new_read(t):
     """A time typed but not used yet is still there when the video has been read again."""
     t.engine.JobProcess = Held
