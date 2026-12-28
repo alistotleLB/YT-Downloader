@@ -207,8 +207,22 @@ def default_download_dir() -> str:
     return os.path.join(os.path.expanduser("~"), "Downloads", "YT Downloader")
 
 
+SETTING_TYPES = {"out_dir": str, "mode": str, "quality": str, "codec": str, "audio_format": str,
+                 "audio_bitrate": str, "playlist": bool, "subtitles": bool, "sub_langs": list, "cookies": str,
+                 "date_in_name": bool, "tour_seen": bool, "last_version_seen": str}
+
+
+def _usable(value, kind) -> bool:
+    if not isinstance(value, kind):
+        return False
+    if kind is str:  # a path or name the system can take
+        return "\0" not in value and not any("\ud800" <= c <= "\udfff" for c in value)
+    return True
+
+
 def load_settings() -> dict:
-    """Every value is checked again where it's used, so a damaged or older file just falls back to defaults."""
+    """A value of the wrong type is dropped here and every value is checked again where it's used, so a damaged
+    or older file just falls back to defaults."""
     try:
         with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
             data = json.load(f)
@@ -217,7 +231,15 @@ def load_settings() -> dict:
     except Exception:  # noqa: BLE001
         LOG.warning("settings.json could not be read; using defaults")
         return {}
-    return data if isinstance(data, dict) else {}
+    if not isinstance(data, dict):
+        return {}
+    for key, kind in SETTING_TYPES.items():
+        if key in data and not _usable(data[key], kind):
+            LOG.warning("settings.json: %s is not usable; using the default", key)
+            del data[key]
+    if "sub_langs" in data:
+        data["sub_langs"] = [c for c in data["sub_langs"] if isinstance(c, str)]
+    return data
 
 
 def save_settings(data: dict) -> None:
@@ -955,6 +977,8 @@ def describe_options(o: Options) -> str:
 
 LEFT_W = 400  # the New download panel
 READ_FIRST = "Reading the new link first. Then choose the part."
+READ_AGAIN = "Reading the video again. Your parts stay."
+TITLE_BAR = 32  # Windows' title bar, in customtkinter's units
 COMPACT_SAVES = 80  # more than the tight spacing ever gains (54 to 58), or it would flip back and forth
 PREVIEW_W = LEFT_W - 40
 CODEC_NAMES = {  # shorter names for the Format box before a video is looked up
@@ -1626,11 +1650,7 @@ class App(ctk.CTk):
             open_behind(self)
         ctk.set_appearance_mode("dark")
         self.title("YT Downloader")
-        # As large as the mockup where the screen allows it, never larger than the screen.
-        w = min(1320, self.winfo_screenwidth() - 80)
-        h = min(840, self.winfo_screenheight() - 110)
-        self.geometry(f"{max(1040, w)}x{max(680, h)}")
-        self.minsize(1040, 680)
+        self._size_window()
         try:
             self.iconbitmap(ICON_PATH)
         except Exception:
@@ -1650,6 +1670,10 @@ class App(ctk.CTk):
         self._thumb_ref = None
         self._added, self._added_at = None, 0.0  # what was last added to the queue, see _choice
         self._want_part = None  # a link whose timeline opens as soon as it was read
+        self._lookup_url = None  # the link of the lookup that is running or was made for the text in the box
+        self._hand_pick = None  # (resolution, format family) chosen by hand, kept when the video is read again
+        self._left_top = 0  # how far the left panel is scrolled, in pixels (only in a short window)
+        self._scroll_due, self._bar_from = False, (0, 0)
         self.part_on = False  # "Part of it": only self.parts of the video on screen are downloaded
         self.parts: list = []  # [[start, end], …] in seconds, in video order
         self.frames = None  # parts.Frames: the pictures on the timeline
@@ -1719,6 +1743,40 @@ class App(ctk.CTk):
         self.bind("<Unmap>", lambda e: e.widget is self and close_popup(), add="+")
         self.bind("<Configure>", lambda e: e.widget is self and close_popup(), add="+")
 
+    # -------------------------------------------------------- window size --- #
+    def _work_area(self) -> tuple:
+        """(left, top, width, height) in real pixels of the screen the window opens on, without the taskbar."""
+        try:
+            import ctypes
+            from ctypes import wintypes as W
+
+            class Info(ctypes.Structure):
+                _fields_ = [("size", W.DWORD), ("monitor", W.RECT), ("work", W.RECT), ("flags", W.DWORD)]
+            user32 = ctypes.WinDLL("user32")  # our own handle: its argument types bother nobody else
+            user32.MonitorFromWindow.argtypes, user32.MonitorFromWindow.restype = [W.HWND, W.DWORD], W.HANDLE
+            user32.GetMonitorInfoW.argtypes = [W.HANDLE, ctypes.c_void_p]
+            info = Info(ctypes.sizeof(Info))
+            if user32.GetMonitorInfoW(user32.MonitorFromWindow(self.winfo_id(), 2), ctypes.byref(info)):
+                r = info.work
+                return r.left, r.top, r.right - r.left, r.bottom - r.top
+        except Exception:  # noqa: BLE001 - another system, or Windows didn't say
+            pass
+        return 0, 0, self.winfo_screenwidth(), self.winfo_screenheight() - 48
+
+    def _size_window(self):
+        """As large as the mockup where the screen allows it, and always wholly on the screen. The screen is
+        measured in real pixels, customtkinter sizes windows in its own units (real pixels / scaling)."""
+        left, top, aw, ah = self._work_area()
+        s = ctk.ScalingTracker.get_window_scaling(self)
+        room_w, room_h = int(aw / s) - 2, int(ah / s) - TITLE_BAR
+        min_w, min_h = min(1040, room_w), min(680, room_h)  # smaller only where those don't fit
+        w = max(min_w, min(1320, room_w - 40))
+        h = max(min_h, min(840, room_h - 20))
+        x = left + max(0, round((aw - w * s) / 2)) - round(8 * s)  # Windows counts its unseen 8 px frame
+        y = top + max(0, round((ah - (h + TITLE_BAR) * s) / 2))
+        self.minsize(min_w, min_h)
+        self.geometry(f"{w}x{h}+{x}+{y}")
+
     # ---------------------------------------------------------------- UI --- #
     def _card(self, parent, **kw):
         return ctk.CTkFrame(parent, fg_color=CARD, corner_radius=14, **kw)
@@ -1758,7 +1816,8 @@ class App(ctk.CTk):
         self.mode_var = ctk.StringVar(value="Video")
         self.pl_var = ctk.BooleanVar(value=False)
         self.sub_var = ctk.BooleanVar(value=False)
-        self.sub_lang_vars = {code: ctk.BooleanVar(value=code in ("en", "ar")) for code in engine.SUB_LANGS}
+        # exactly what the menu ticks: none while subtitles are off
+        self.sub_lang_vars = {code: ctk.BooleanVar(value=False) for code in engine.SUB_LANGS}
         self.ck_var = ctk.StringVar(value="None")
         self.best_var = ctk.BooleanVar(value=False)  # Settings: always pick the highest quality
         self.date_var = ctk.BooleanVar(value=False)  # Settings: publish date at the start of file names
@@ -1770,8 +1829,14 @@ class App(ctk.CTk):
         left = self.left = self._card(self, width=LEFT_W)
         left.grid(row=0, column=0, sticky="ns", padx=(20, 12), pady=(16, 20))
         left.pack_propagate(False)
-        inner = ctk.CTkFrame(left, fg_color="transparent")
-        inner.pack(fill="both", expand=True, padx=20, pady=(16, 20))
+        # The content, and under it Add to queue. In a window too short for both, the content scrolls and the
+        # button stays. (Made in this order for the Tab key; the button is packed first so it keeps its room.)
+        view = self.left_view = ctk.CTkFrame(left, fg_color="transparent", height=1)
+        foot = self.left_foot = ctk.CTkFrame(left, fg_color="transparent")
+        foot.pack(side="bottom", fill="x", padx=20, pady=(0, 20))
+        view.pack(fill="both", expand=True, padx=20, pady=(16, 0))
+        inner = self.left_inner = ctk.CTkFrame(view, fg_color="transparent")
+        inner.place(x=0, y=0, relwidth=1)
         P = dict(fill="x")
         ctk.CTkLabel(inner, text="New download", font=font(26, "bold"), text_color=TEXT, anchor="w").pack(
             **P, pady=(0, 12))
@@ -1865,14 +1930,31 @@ class App(ctk.CTk):
         self._lay_low()
         self.dir_var.trace_add("write", lambda *_: self._show_dir())
 
-        self.dl_btn = ctk.CTkButton(inner, text="Add to queue", height=52, corner_radius=10, font=font(18, "bold"),
+        self.dl_btn = ctk.CTkButton(foot, text="Add to queue", height=52, corner_radius=10, font=font(18, "bold"),
                                     fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color=ON_ACCENT,
                                     image=icon("download", 24, ON_ACCENT), compound="left", command=self._download)
-        self.dl_btn.pack(side="bottom", fill="x", pady=(18, 0))
+        self.dl_btn.pack(fill="x", pady=(18, 0))
         self._gaps.append((self.dl_btn, (18, 0), (10, 0)))
-        self._compact = False
+        # Shown only while the content scrolls: a line where it goes under the button, and a slim scrollbar.
+        # Starts with the tight spacing, as it always has: it opens up only in a window tall enough for the full
+        # picture and the wide spacing too.
+        self._compact = True
+        for w, _normal, tight in self._gaps:
+            w.pack_configure(pady=tight)
+        self._lay_low()
+        self.left_line = tk.Frame(foot, height=1, bg=FIELD_BORDER, bd=0, highlightthickness=0)
+        # (Our own few lines: customtkinter's scrollbar redraws with update_idletasks, which runs the fitting of
+        # this panel from inside itself.)
+        bar = self.left_bar = tk.Canvas(left, width=1, height=1, bg=CARD, highlightthickness=0, bd=0)
+        bar.bind("<Button-1>", self._bar_press)
+        bar.bind("<B1-Motion>", self._bar_drag)
+        bar.bind("<Enter>", lambda e: bar.itemconfigure("thumb", fill=MUTED))
+        bar.bind("<Leave>", lambda e: bar.itemconfigure("thumb", fill=FIELD_BORDER))
+        self.bind_all("<MouseWheel>", self._left_wheel, add="+")
         left.bind("<Configure>", self._fit_left)
-        inner.bind("<Configure>", lambda e: self.after_idle(self._fit_left), add="+")
+        view.bind("<Configure>", lambda e: self.after_idle(self._fit_left), add="+")
+        # The content's own height only matters for scrolling: fitting the picture to it would chase its own tail.
+        inner.bind("<Configure>", lambda e: self._scroll_soon(), add="+")
 
         # ---- Right: Downloads
         qwrap = self.qwrap = ctk.CTkFrame(self, fg_color="transparent")
@@ -1974,7 +2056,7 @@ class App(ctk.CTk):
         self.part_btns = {}
         for i, (on, words) in enumerate(((False, "Whole video"), (True, "Part of it"))):
             b = ctk.CTkButton(sw, text=words, height=30, corner_radius=6, font=font(14),
-                              command=lambda on=on: self._set_part_mode(on))
+                              command=lambda on=on: self._switch_part(on))
             b.grid(row=0, column=i, sticky="ew", padx=(3, 1) if i == 0 else (1, 3), pady=3)
             self.part_btns[on] = keys_too(b)
 
@@ -2027,6 +2109,12 @@ class App(ctk.CTk):
                         text_color=(ON_ACCENT if can else MUTED) if chosen else TEXT, text_color_disabled=MUTED,
                         font=font(14, "bold") if chosen and can else font(14))
 
+    def _switch_part(self, on: bool):
+        """Whole video / Part of it, chosen by hand."""
+        if not on:
+            self._want_part = None  # the whole video is wanted, so Add to queue needn't wait for a timeline
+        self._set_part_mode(on)
+
     def _set_part_mode(self, on: bool):
         on = on and self._parts_possible()
         if on == self.part_on:
@@ -2057,6 +2145,8 @@ class App(ctk.CTk):
         self._fit_left()
         self._redraw_preview()
         self._show_ready()
+        if on:
+            self._reveal(self.part_box)
 
     def _drop_parts(self):
         """Another video (or none): back to Whole video, nothing kept."""
@@ -2087,7 +2177,8 @@ class App(ctk.CTk):
     def _float_frame(self, img, words):
         """A small window has no room for the picture: then the frame floats above the timeline while a part is
         being changed, and goes away a moment later."""
-        if self.preview_box.winfo_manager() and self._preview_size[1] >= 100:
+        if self.preview_box.winfo_manager() and self._preview_size[1] >= 100 \
+                and self._left_top <= self.preview_box.winfo_y() + self.preview_box.winfo_height() // 2:
             self._float_off()
             return
         s = ctk.ScalingTracker.get_widget_scaling(self)
@@ -2099,8 +2190,10 @@ class App(ctk.CTk):
         a, b = t.parts[t.active]
         x = (t.winfo_rootx() - self.winfo_rootx() + t._x(b if t.handle == "out" else a)) / s - 106
         left = (self.left.winfo_rootx() - self.winfo_rootx()) / s
-        self._float.place(x=max(left + 10, min(x, left + LEFT_W - 222)),
-                          y=(self.state_row.winfo_rooty() - self.winfo_rooty()) / s - 123)
+        y = (self.state_row.winfo_rooty() - self.winfo_rooty()) / s - 123
+        if y < 0:  # the panel is scrolled: no room above the timeline, so below its times
+            y = (self.part_box.winfo_rooty() + self.part_box.winfo_height() - self.winfo_rooty()) / s + 4
+        self._float.place(x=max(left + 10, min(x, left + LEFT_W - 222)), y=y)
         self._float.lift()
         if self._float_timer:
             self.after_cancel(self._float_timer)
@@ -2251,13 +2344,92 @@ class App(ctk.CTk):
         return size * secs / dur if size and dur and self.part_on else size
 
     def _fit_left(self, _event=None):
-        """Shrink the preview picture when the window is short, so Add to queue always stays in view.
+        """The left panel after anything changed size: the picture takes what room is left, and whatever
+        still doesn't fit can be scrolled to."""
+        self._fit_picture()
+        self._scroll_soon()
+
+    def _scroll_soon(self):
+        if not self._scroll_due:  # once the new sizes are worked out
+            self._scroll_due = True
+            self.after_idle(self._scroll_left)
+
+    def _left_overflow(self) -> int:
+        """How many pixels of the panel's content don't fit above Add to queue."""
+        height = self.left_view.winfo_height()
+        return max(0, self.left_inner.winfo_reqheight() - height) if height > 1 else 0
+
+    def _scroll_left(self, to=None):
+        """Put `to` pixels of the content above the top (kept within what there is) and show the scrollbar
+        only when something doesn't fit."""
+        self._scroll_due = False
+        over = self._left_overflow()
+        to = int(max(0, min(over, self._left_top if to is None else to)))
+        s = ctk.ScalingTracker.get_widget_scaling(self)
+        moved, self._left_top = to != self._left_top, to
+        if moved:
+            self.left_inner.place(x=0, y=-to / s, relwidth=1)
+        if over:
+            height, total = self.left_view.winfo_height(), self.left_inner.winfo_reqheight()
+            wide = max(4, round(5 * s))
+            self.left_bar.place(relx=1.0, x=-round(8 * s), y=round(16 * s), anchor="ne", width=wide, height=height)
+            self.left_bar.delete("thumb")
+            top, end = height * to / total, height * (to + height) / total
+            self.left_bar.create_line(wide / 2, top + wide / 2, wide / 2, max(top + wide / 2, end - wide / 2),
+                                      width=wide, capstyle="round", fill=FIELD_BORDER, tags="thumb")
+            self.left_line.place(x=0, y=0, relwidth=1)
+        elif self.left_bar.winfo_manager():
+            self.left_bar.place_forget()
+            self.left_line.place_forget()
+        if moved and self._tour_step is not None:
+            self._place_ring(getattr(self, TOUR[self._tour_step][0]))
+
+    def _bar_press(self, e):
+        """A press on the thumb holds it where it is; beside it, the thumb comes to the pointer."""
+        height, total = self.left_view.winfo_height(), self.left_inner.winfo_reqheight()
+        if not height * self._left_top / total <= e.y <= height * (self._left_top + height) / total:
+            self._scroll_left(e.y * total / height - height / 2)
+        self._bar_from = (e.y_root, self._left_top)
+
+    def _bar_drag(self, e):
+        y, top = self._bar_from
+        self._scroll_left(top + (e.y_root - y) * self.left_inner.winfo_reqheight() / self.left_view.winfo_height())
+
+    def _left_wheel(self, e):
+        w = e.widget
+        if isinstance(w, str) or w.winfo_toplevel() is not self or not str(w).startswith(str(self.left) + ".") \
+                or not self._left_overflow():
+            return
+        close_popup()  # it belongs to a field that is about to move
+        self._scroll_left(self._left_top - e.delta / 120 * 45 * ctk.ScalingTracker.get_widget_scaling(self))
+
+    def _in_sight(self, widget) -> tuple:
+        """(top, bottom) of a widget within the panel's content, in pixels."""
+        top = widget.winfo_rooty() - self.left_inner.winfo_rooty()
+        return top, top + widget.winfo_height()
+
+    def _reveal(self, widget):
+        """Scroll to a part of the panel that is out of sight (the keyboard, the tour, an answer of ours)."""
+        if not str(widget).startswith(str(self.left_inner) + "."):
+            return
+        self.update_idletasks()
+        if not self._left_overflow():
+            return
+        top, bottom = self._in_sight(widget)
+        height = self.left_view.winfo_height()
+        if top < self._left_top:
+            self._scroll_left(top - 8)
+        elif bottom > self._left_top + height:
+            self._scroll_left(min(top - 8, bottom - height + 8))
+
+    def _fit_picture(self):
+        """Shrink the preview picture when the window is short, so more of the rest stays in view.
         Room for the picture = the panel's height minus what everything else in it asks for."""
         scale = ctk.ScalingTracker.get_widget_scaling(self)
-        inner = self.preview_box.master
+        inner = self.left_inner
         shown = self.preview_box.winfo_manager() == "pack"
-        others = (inner.winfo_reqheight() - (self.preview_box.winfo_reqheight() + round(14 * scale)
-                                              if shown else 0)) / scale
+        others = (inner.winfo_reqheight() + self.left_foot.winfo_reqheight()
+                  - (self.preview_box.winfo_reqheight() + round(14 * scale) if shown else 0)) / scale
         room = self.left.winfo_height() / scale - 36 - others - 16 - 14  # panel padding, air, picture gap
         # The picture keeps the panel's full width and gets shorter (cropped, like the mockup) when space is
         # tight; only below a 2.6:1 strip does it get narrower too.
@@ -2391,6 +2563,9 @@ class App(ctk.CTk):
     def _set_subs(self, on):
         if on and not any(v.get() for v in self.sub_lang_vars.values()):
             on = False
+        if not on:  # off shows no language ticked, so the next one clicked is the one switched on
+            for v in self.sub_lang_vars.values():
+                v.set(False)
         self.sub_var.set(on)
         self._paint_options()
         self._persist()
@@ -2415,8 +2590,9 @@ class App(ctk.CTk):
         same = [v for v in options if v["family"] == fam]
         self._pick_version((same or options)[0])
 
-    def _pick_version(self, v):
+    def _pick_version(self, v, by_hand=True):
         self.pick = v
+        self._hand_pick = (res_key(v), v["family"]) if by_hand else None
         self._paint_options()
         self._show_ready()
 
@@ -2497,11 +2673,11 @@ class App(ctk.CTk):
         if s.get("audio_bitrate") in engine.AUDIO_BITRATES:
             self.ab_var.set(s["audio_bitrate"])
         self.pl_var.set(bool(s.get("playlist", False)))
-        self.sub_var.set(bool(s.get("subtitles", False)))
-        langs = s.get("sub_langs")
-        if isinstance(langs, list) and any(c in engine.SUB_LANGS for c in langs):
-            for c, v in self.sub_lang_vars.items():
-                v.set(c in langs)
+        on = bool(s.get("subtitles", False))
+        langs = [c for c in s.get("sub_langs") or [] if c in engine.SUB_LANGS] or ["en", "ar"]
+        self.sub_var.set(on)
+        for c, v in self.sub_lang_vars.items():
+            v.set(on and c in langs)
         if s.get("cookies") in engine.COOKIE_BROWSERS:
             self.ck_var.set(s["cookies"])
         self._show_dir()
@@ -2653,6 +2829,8 @@ class App(ctk.CTk):
     def _on_focus(self, event):
         # Auto-fill the box if a YouTube or TikTok link is waiting on the clipboard. A video that was added to the
         # queue makes way for it, unless something was changed since: then it is being prepared for another download.
+        if isinstance(event.widget, tk.Misc) and event.widget is not self:
+            self._reveal(event.widget)  # reached with Tab in a scrolled panel
         if event.widget is not self or self._url_text().strip() and self._added != self._choice():
             return
         try:
@@ -2710,11 +2888,18 @@ class App(ctk.CTk):
 
     # ----------------------------------------------------------- preview --- #
     def _schedule_fetch(self):
+        """The text in the box changed (typed, pasted with the keyboard, picked up from the clipboard)."""
+        url = engine.extract_url(self._url_text())
+        if url and url == self._lookup_url:
+            return  # the same link with something else around it: its lookup stands
+        self._lookup_url = None
+        self.fetch_token += 1  # an answer for the earlier text is never shown for this one
         if self._debounce:
             self.after_cancel(self._debounce)
         self._debounce = self.after(550, self._start_fetch)
 
     def _schedule_fetch_now(self):
+        self._last_text = self._url_text()  # one lookup: the next look at the box must not start another
         if self._debounce:
             self.after_cancel(self._debounce)
         self._debounce = self.after(10, self._start_fetch)
@@ -2727,10 +2912,13 @@ class App(ctk.CTk):
         cap = engine.QUALITIES.get(self.std_q)
         h264 = engine.CODECS.get(self.c_var.get()) == "h264"
         fits = [k for k, vs in self.versions.items() if not cap or vs[0]["height"] <= cap]
-        sdr = [k for k in fits if not self.versions[k][0]["hdr"]] or fits or list(self.versions)
+        if not fits:  # nothing that small: the smallest there is, not the largest
+            low = min(vs[0]["height"] for vs in self.versions.values())
+            fits = [k for k, vs in self.versions.items() if vs[0]["height"] == low]
+        sdr = [k for k in fits if not self.versions[k][0]["hdr"]] or fits
         opts = self.versions[sdr[0]]
         pick = next((v for v in opts if h264 and v["family"] == "H.264"), opts[0])
-        self._pick_version(pick)
+        self._pick_version(pick, by_hand=False)
 
     def _restore_menu(self):
         if self.versions is None:
@@ -2743,6 +2931,7 @@ class App(ctk.CTk):
     def _reset_preview(self, msg="Paste a link to see the video here"):
         self.retry_btn.grid_remove()
         self._restore_menu()
+        self._hand_pick = None
         self.last_report = None
         self._drop_parts()
         self.info = None
@@ -2764,11 +2953,11 @@ class App(ctk.CTk):
         self._debounce = None
         self.fetch_token += 1  # first, so an older lookup that is only just starting gives up by itself
         self._kill_probes()
-        url = engine.extract_url(self._url_text())
-        if not url:
+        url = self._lookup_url = engine.extract_url(self._url_text())
+        if not url:  # nothing, or not a link: the video that was shown goes
             self.fetch_token += 1
-            if not self._url_text().strip():
-                self._reset_preview()
+            self._want_part = None
+            self._reset_preview()
             return
         problem = self._link_problem(url)
         if problem:
@@ -2780,8 +2969,15 @@ class App(ctk.CTk):
         self.fetch_token += 1
         token = self.fetch_token
         try:
-            self._reset_preview("Looking up video…")
-            self._set_state(READ_FIRST if self._want_part == url else "Fetching details…", ACCENT)
+            if self.info is not None and self.info_url == url:
+                # The video on screen is read again (another sign-in, pasted again): it stays, with its choices.
+                self.retry_btn.grid_remove()
+                if self.part_on:  # Add to queue waits, so the parts can't turn into the whole video
+                    self._want_part = url
+                self._set_state(READ_AGAIN if self.part_on else "Reading the video again…", ACCENT)
+            else:
+                self._reset_preview("Looking up video…")
+                self._set_state(READ_FIRST if self._want_part == url else "Fetching details…", ACCENT)
         except Exception:  # noqa: BLE001 - always start the lookup, even if the preview misbehaves
             LOG.error("preview reset failed:\n%s", traceback.format_exc())
         playlist, cookies = PLAYLISTS and bool(self.pl_var.get()), self.ck_var.get()
@@ -2795,14 +2991,15 @@ class App(ctk.CTk):
                     LOG.warning("lookup #%d yt-dlp: %s", token, w)
                 LOG.info("lookup #%d ok in %.1fs: %s (max %sp)", token, time.time() - t0, info.get("title"),
                          (info.get("analysis") or {}).get("max_height"))
-                img = None
+                # Title and versions at once; the picture follows, so a slow one holds nothing up.
+                self.events.put(("info", token, url, info, None))
                 if info.get("thumbnail"):
+                    img = None
                     try:
                         img = engine.prepare_thumbnail(engine.fetch_thumbnail(info["thumbnail"]), size=(384, 216))
                     except Exception as e:  # noqa: BLE001 - the preview is optional
                         LOG.info("lookup #%d: no preview picture (%s)", token, e)
-                        img = None
-                self.events.put(("info", token, url, info, img))
+                    self.events.put(("info_pic", url, img))
             except _Superseded:
                 LOG.info("lookup #%d superseded by a newer one", token)
             except Exception as e:  # noqa: BLE001
@@ -2817,7 +3014,7 @@ class App(ctk.CTk):
         """Links turned away before any lookup: a whole playlist (switched off), a TikTok profile or photo."""
         if not PLAYLISTS and engine.is_playlist_link(url):
             return NO_PLAYLISTS
-        return engine.tiktok_link_problem(url)
+        return (getattr(engine, "link_problem", None) or engine.tiktok_link_problem)(url)
 
     def _probe(self, token, url, playlist, cookies) -> dict:
         """Run the lookup in its own process so it can never be blocked by a running download, and can be killed."""
@@ -2873,6 +3070,9 @@ class App(ctk.CTk):
         LOG.error("UI error:\n%s", "".join(traceback.format_exception(exc, val, tb)))
 
     def _show_info(self, url, info, img):
+        kept = self._kept_choices(url)
+        if kept and img is None:
+            img = self._preview_img  # the same video: its picture stays until the new one is in
         self._drop_parts()
         self.info, self.info_url = info, url
         self._paint_part_switch()
@@ -2882,16 +3082,18 @@ class App(ctk.CTk):
         self.title_entry.configure(state="disabled" if info.get("is_playlist") else "normal")
         self._preview_img = img
         self._preview_dur = None if info.get("is_playlist") else info.get("duration")
-        if img is not None or self._preview_dur:
-            try:
-                self._redraw_preview()
-            except Exception:  # noqa: BLE001
-                LOG.error("preview picture failed:\n%s", traceback.format_exc())
-        else:
-            self.thumb.configure(text="No preview picture")
+        if img is None:  # it may still be on its way (see _picture_arrived)
+            self.thumb.configure(text="Loading the picture…" if info.get("thumbnail") else "No preview picture")
+        try:
+            self._redraw_preview()
+        except Exception:  # noqa: BLE001
+            LOG.error("preview picture failed:\n%s", traceback.format_exc())
         an = info.get("analysis")
         if an and an["versions"]:
             self._apply_versions(an["versions"])
+        else:
+            self._restore_menu()
+        lost = self._restore_choices(kept) if kept else None
         if info.get("is_playlist") and not PLAYLISTS:
             self._set_state("⚠ " + engine.MANY_VIDEOS, AMBER)  # a link that turned out to be a list (playlists are off)
         elif info.get("problem"):
@@ -2900,6 +3102,58 @@ class App(ctk.CTk):
             self._set_state(f"Playlist · {info['count']} videos — ready to download", GREEN)
         elif not (an and an["versions"]):
             self._show_ready()
+        if lost:
+            self._set_state("⚠ " + lost, AMBER)
+
+    def _kept_choices(self, url) -> Optional[dict]:
+        """What was chosen for the video on screen, when `url` is that same video being read again."""
+        if self.info is None or self.info_url != url:
+            return None
+        typed = self.title_var.get()
+        return {"part_on": self.part_on, "parts": [list(p) for p in self.parts], "duration": self._length(),
+                "active": self.timeline.active, "version": self._hand_pick,
+                "title": typed if typed != self.info.get("title") else None}
+
+    def _restore_choices(self, kept) -> Optional[str]:
+        """Put them back on the new answer. Returns what to say if the parts could not be kept as they were."""
+        if kept["title"] is not None and not self.info.get("is_playlist"):
+            self.title_var.set(kept["title"])
+        if kept["version"] and self.versions:
+            res, family = kept["version"]
+            same = self.versions.get(res)
+            if same:
+                self._pick_version(next((v for v in same if v["family"] == family), same[0]))
+        old, dur = kept["parts"], self._length()
+        if not old:
+            return None
+        if not self._parts_possible():
+            return "Your parts can't be used on the video as it was read now." if kept["part_on"] else None
+        was_whole = parts_mod.is_whole(old, kept["duration"])
+        self.parts = [[0.0, dur]] if was_whole else parts_mod.clean(old, dur)
+        lost = not was_whole and (len(self.parts) != len(old)
+                                  or any(abs(a - b) > 0.5 for p, q in zip(old, self.parts) for a, b in zip(p, q)))
+        self.timeline.active, self.timeline.handle = max(0, min(kept["active"], len(self.parts) - 1)), "in"
+        if kept["part_on"]:
+            self._set_part_mode(True)
+        self._want_part = None  # it has its timeline back (or the user chose Whole video meanwhile)
+        return "The video's length changed, so check your parts." if lost else None
+
+    def _picture_arrived(self, url, img):
+        """The preview picture, some time after the rest: for the video if it is still the one on screen, and
+        for any row that was added meanwhile."""
+        if img is not None:
+            for row in self.rows.values():
+                if row.job.url == url and row.thumb_img is None:
+                    row.thumb_url_seen = True
+                    row.set_picture(img)
+                    self._queue_changed()
+        if url != self.info_url:
+            return
+        if img is not None:
+            self._preview_img = img
+            self._redraw_preview()
+        elif self._preview_img is None:
+            self.thumb.configure(text="No preview picture")
 
     def _open_details(self):
         win = ctk.CTkToplevel(self, fg_color=BG)
@@ -2950,7 +3204,7 @@ class App(ctk.CTk):
     def _download(self):
         url = engine.extract_url(self._url_text())
         if not url:
-            self._set_state("Paste a valid link first.", RED)
+            self._answer("Paste a valid link first.", RED)
             self.url_entry.focus_set()
             return
         problem = self._link_problem(url)
@@ -2958,16 +3212,18 @@ class App(ctk.CTk):
         if not problem and known and self.info.get("is_playlist") and not PLAYLISTS:
             problem = engine.MANY_VIDEOS
         if problem:
-            self._set_state("⚠ " + problem, AMBER)
+            self._answer("⚠ " + problem, AMBER)
             return
-        if not known and (self.part_on or self._want_part == url):
-            # Another link was just typed: the timeline is still the old video's, or the new one isn't read yet.
+        if not known and self.part_on or self._want_part == url:
+            # Another link was just typed (the timeline is still the old video's), or this one is being read and
+            # parts were chosen for it.
             if self._want_part != url:
                 self._want_part = url
                 self._schedule_fetch_now()
-            self._set_state(READ_FIRST, ACCENT)
+            self._answer(READ_AGAIN if known else READ_FIRST, ACCENT)
             return
         if known and not self._take_times():
+            self._reveal(self.state_row)
             return
         opts = self._collect_options(use_versions=known)
         if known and self.info.get("is_playlist"):
@@ -2983,7 +3239,7 @@ class App(ctk.CTk):
         if same is not None:
             if self._added == self._choice() and time.monotonic() - self._added_at < 1:
                 return  # a double click
-            self._set_state(self._already(opts, same), AMBER)
+            self._answer(self._already(opts, same), AMBER)
             return
         self._persist()
         thumb, dur = (self._preview_img, self._preview_dur) if known else (None, None)
@@ -2996,7 +3252,12 @@ class App(ctk.CTk):
                       thumb=thumb, duration=dur, size=size)
         # The video, its settings and its parts stay, ready for another version or another part of it.
         self._added, self._added_at = self._choice(), time.monotonic()
-        self._set_state("Added to the queue ✓", GREEN)
+        self._answer("Added to the queue ✓", GREEN)
+
+    def _answer(self, text, color):
+        """What Add to queue has to say: scrolled into sight if the panel is scrolled."""
+        self._set_state(text, color)
+        self._reveal(self.state_row)
 
     def _choice(self) -> tuple:
         """Everything chosen on the left, to see whether it changed since it was added to the queue."""
@@ -3343,11 +3604,14 @@ class App(ctk.CTk):
                         if self._want_part == url:
                             self._set_part_mode(True)
                         self._want_part = None
+                elif kind == "info_pic":
+                    self._picture_arrived(*ev[1:])
                 elif kind == "info_err":
                     _, token, url, msg = ev
                     if token == self.fetch_token:
                         self._want_part = None
-                        self._reset_preview("Couldn't read that link")
+                        if url != self.info_url:  # a video that was only read again stays, with its choices
+                            self._reset_preview("Couldn't read that link")
                         self._set_state(msg, RED)
                         self.retry_btn.grid()
                 elif kind == "diag":
@@ -3454,7 +3718,19 @@ class App(ctk.CTk):
         self.tour_text.configure(text=text)
         self.tour_back.configure(state="normal" if i else "disabled", border_color=BORDER if i else CARD2)
         self.tour_next.configure(text="Done" if i == len(TOUR) - 1 else "Next")
-        target, gap = getattr(self, name), 4
+        target = getattr(self, name)
+        self._reveal(target)
+        self._place_ring(target)
+
+    def _place_ring(self, target):
+        """The ring around the step's control; none while the control is scrolled out of sight."""
+        if str(target).startswith(str(self.left_inner) + "."):
+            top, bottom = self._in_sight(target)
+            if top < self._left_top or self._left_overflow() and bottom > self._left_top + self.left_view.winfo_height():
+                for r in self._ring:
+                    r.place_forget()
+                return
+        gap = 4
         top, bottom, left, right = self._ring
         top.place(in_=target, x=-gap, y=-gap, relwidth=1, width=2 * gap, height=2)
         bottom.place(in_=target, x=-gap, rely=1, y=gap - 2, relwidth=1, width=2 * gap, height=2)
