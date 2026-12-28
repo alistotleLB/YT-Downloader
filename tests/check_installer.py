@@ -419,7 +419,8 @@ class Quick:
         self.target = os.path.join(self.tmp, name, "Programs", APP)
         self.exe = os.path.join(self.target, EXE)
         if install:
-            assert self.run(self.V1, "/S") == 0, "the first install failed"
+            code = self.run(self.V1, "/S")
+            assert code == 0, f"the first install failed: exit code {code}"
             self.is_whole(self.V1)
         open(self.started_file, "w").close()
 
@@ -940,9 +941,10 @@ def real_steps(tmp: str, note) -> list:
     def whole():
         now = {n: s for n, (s, _) in files_in(target).items() if n != UNINST}
         want = {n: s for n, (s, _) in files_in(built_app()).items()
-                if n in (EXE, "deno.exe") or n.startswith("_internal" + os.sep)}
+                if not n.startswith(("settings.json", "queue.json", "crash.log", f"{REAL}.log", "thumbs" + os.sep))}
         assert now == want, f"missing {sorted(set(want) - set(now))[:5]}, extra {sorted(set(now) - set(want))[:5]}"
         assert os.path.isfile(uninst)
+        assert os.path.join("_internal", "ffmpeg.exe") in now, "no ffmpeg: picture and sound can't be joined"
 
     def opened():
         h, pid = wait_window(REAL, 60, exact=True)
@@ -1032,7 +1034,7 @@ def inside(report_path: str, tmp: str) -> int:
         else:
             only = option("--only")
             usual = Quick.FROM_OLD if "--old-nsi" in sys.argv else Quick.CHECKS
-            chosen = [c for c in Quick.CHECKS if (only == c if only else c in usual)]
+            chosen = [c for c in Quick.CHECKS if (c in only.split(",") if only else c in usual)]
             assert chosen, f"no check called {only!r}; there are: {', '.join(Quick.CHECKS)}"
             quick = Quick(tmp)
             for name in chosen:

@@ -2766,7 +2766,7 @@ class StandIn {
             return 0;
         }
         if (first == "-m" && a[i + 1] == "PyInstaller") {
-            Directory.CreateDirectory("dist\\YT Downloader");
+            Directory.CreateDirectory("dist\\YT Downloader\\_internal");
             return 0;
         }
         if (first.EndsWith("appinfo.py")) {
@@ -2986,15 +2986,16 @@ def build_writes_versions():
     for part in ("YT Downloader 9.9.9", "Python 3.99.0 64bit", "deno 9.9.9", "ffmpeg version 9.9.9", "NSIS v9.99",
                  "pyinstaller==6.22.3"):
         assert part in text, (part, text)
-    assert "ffmpeg-check" in asked and os.path.isfile(os.path.join(b.app, "dist", "YT Downloader", "ffmpeg.exe")), asked
+    assert "ffmpeg-check" in asked and os.path.isfile(os.path.join(b.app, "dist", "YT Downloader", "_internal", "ffmpeg.exe")), asked
 
 
 @check
 def own_ffmpeg():
-    """The built app uses the ffmpeg next to the exe, and only the tested one goes into a build."""
+    """The built app uses the ffmpeg in its _internal folder, and only the tested one goes into a build."""
     import appinfo
     d = tempfile.mkdtemp(dir=TMP)
-    exe = os.path.join(d, "ffmpeg.exe")
+    os.mkdir(os.path.join(d, "_internal"))
+    exe = os.path.join(d, "_internal", "ffmpeg.exe")
     assert "missing" in appinfo.ffmpeg_problem(exe)
     touch(exe)
     assert "tested" in appinfo.ffmpeg_problem(exe)

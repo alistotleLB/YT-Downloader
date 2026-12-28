@@ -39,9 +39,9 @@ def app_dir() -> str:
 
 
 def find_ffmpeg() -> Optional[str]:
-    """The built app has its own next to the exe. From source: tools\\ffmpeg.exe (what the build ships) if it is
+    """The built app has its own in _internal. From source: tools\\ffmpeg.exe (what the build ships) if it is
     there, else the one inside the imageio-ffmpeg wheel."""
-    own = os.path.join(app_dir(), *([] if getattr(sys, "frozen", False) else ["tools"]), "ffmpeg.exe")
+    own = os.path.join(app_dir(), "_internal" if getattr(sys, "frozen", False) else "tools", "ffmpeg.exe")
     if os.path.isfile(own):
         return own
     try:

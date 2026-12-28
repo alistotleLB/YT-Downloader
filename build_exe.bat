@@ -38,9 +38,10 @@ copy /y "%VENV%\Scripts\deno.exe" "dist\YT Downloader\deno.exe" >nul
 if errorlevel 1 goto fail_deno
 "dist\YT Downloader\deno.exe" --version >nul 2>&1
 if errorlevel 1 goto fail_deno
-copy /y "tools\ffmpeg.exe" "dist\YT Downloader\ffmpeg.exe" >nul
+rem In _internal: the installer takes that folder as a whole.
+copy /y "tools\ffmpeg.exe" "dist\YT Downloader\_internal\ffmpeg.exe" >nul
 if errorlevel 1 goto fail
-"dist\YT Downloader\ffmpeg.exe" -version >nul 2>&1
+"dist\YT Downloader\_internal\ffmpeg.exe" -version >nul 2>&1
 if errorlevel 1 goto fail
 
 echo Building the installer ...
@@ -65,7 +66,7 @@ set "VERSIONS=dist\release\versions.txt"
 >>"%VERSIONS%" "%VENV%\Scripts\python.exe" -c "import platform; print('Python', platform.python_version(), platform.architecture()[0])"
 if errorlevel 1 goto fail
 >>"%VERSIONS%" "dist\YT Downloader\deno.exe" --version
-"dist\YT Downloader\ffmpeg.exe" -version | findstr /b /c:"ffmpeg version" >>"%VERSIONS%"
+"dist\YT Downloader\_internal\ffmpeg.exe" -version | findstr /b /c:"ffmpeg version" >>"%VERSIONS%"
 if errorlevel 1 goto fail
 <nul set /p "=NSIS " >>"%VERSIONS%"
 "%NSIS%" /VERSION >>"%VERSIONS%"
