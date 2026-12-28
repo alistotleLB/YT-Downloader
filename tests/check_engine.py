@@ -2743,7 +2743,6 @@ class StandIn {
             string code = a.Length > i + 1 ? a[i + 1] : "";
             if (code.Contains("version_info")) return old ? 1 : 0;
             if (code.Contains("platform")) Console.WriteLine("Python 3.99.0 64bit");
-            if (code.Contains("get_ffmpeg_exe")) Console.WriteLine(Env("STANDIN_FFMPEG"));
             if (code.Contains("yt_dlp.version")) Console.WriteLine("2099.1.1");
             return 0;
         }
@@ -2971,11 +2970,12 @@ def build_writes_versions():
     b = _Bat("build_exe.bat", "requirements.txt", "appinfo.py")
     b.have_venv("full", "loads")
     shutil.copy(b.console, os.path.join(b.venv, "Scripts", "deno.exe"))
-    shutil.copy(b.console, os.path.join(b.bin, "ffmpeg.exe"))
+    os.makedirs(os.path.join(b.app, "tools"))
+    shutil.copy(b.console, os.path.join(b.app, "tools", "ffmpeg.exe"))
     pf = os.path.join(b.base, "Program Files")
     os.makedirs(os.path.join(pf, "NSIS"))
     shutil.copy(b.console, os.path.join(pf, "NSIS", "makensis.exe"))
-    env = {"ProgramFiles(x86)": pf, "STANDIN_FFMPEG": os.path.join(b.bin, "ffmpeg.exe")}
+    env = {"ProgramFiles(x86)": pf}
     code, out, asked = b.run("build_exe.bat", "nopause", launches=False, BAD_PINS="1", **env)
     assert code == 1 and "differ from requirements.txt" in out and "PyInstaller" not in asked, (code, out, asked)
     code, out, asked = b.run("build_exe.bat", "nopause", launches=False, **env)
@@ -2986,6 +2986,28 @@ def build_writes_versions():
     for part in ("YT Downloader 9.9.9", "Python 3.99.0 64bit", "deno 9.9.9", "ffmpeg version 9.9.9", "NSIS v9.99",
                  "pyinstaller==6.22.3"):
         assert part in text, (part, text)
+    assert "ffmpeg-check" in asked and os.path.isfile(os.path.join(b.app, "dist", "YT Downloader", "ffmpeg.exe")), asked
+
+
+@check
+def own_ffmpeg():
+    """The built app uses the ffmpeg next to the exe, and only the tested one goes into a build."""
+    import appinfo
+    d = tempfile.mkdtemp(dir=TMP)
+    exe = os.path.join(d, "ffmpeg.exe")
+    assert "missing" in appinfo.ffmpeg_problem(exe)
+    touch(exe)
+    assert "tested" in appinfo.ffmpeg_problem(exe)
+    was = sys.executable
+    sys.frozen, sys.executable = True, os.path.join(d, "YT Downloader.exe")
+    try:
+        assert engine.find_ffmpeg() == exe, engine.find_ffmpeg()
+    finally:
+        sys.executable = was
+        del sys.frozen
+    tools = os.path.join(engine.app_dir(), "tools", "ffmpeg.exe")
+    if os.path.isfile(tools):
+        assert engine.find_ffmpeg() == tools and appinfo.ffmpeg_problem(tools) == "", tools
 
 
 # --------------------------------------------------------------------------- #

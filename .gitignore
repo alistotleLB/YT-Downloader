@@ -3,6 +3,9 @@
 __pycache__/
 *.pyc
 
+# ffmpeg for the build (see docs/DEVELOPING.md)
+tools/
+
 # PyInstaller output
 build/
 dist/

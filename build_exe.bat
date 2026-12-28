@@ -18,6 +18,9 @@ if errorlevel 1 goto fail
 rem The window libraries must be the ones requirements.txt names.
 "%VENV%\Scripts\python.exe" appinfo.py setup-check requirements.txt
 if errorlevel 1 goto fail_libs
+rem The app ships this ffmpeg, not the older one inside imageio-ffmpeg.
+"%VENV%\Scripts\python.exe" appinfo.py ffmpeg-check "tools\ffmpeg.exe"
+if errorlevel 1 goto fail
 for /f "delims=" %%v in ('call "%VENV%\Scripts\python.exe" -c "import yt_dlp; print(yt_dlp.version.__version__)"') do set "YTV=%%v"
 echo Bundling yt-dlp %YTV%
 
@@ -25,7 +28,7 @@ echo Building "YT Downloader.exe" (a few minutes) ...
 "%VENV%\Scripts\python.exe" -m PyInstaller --noconfirm --clean --windowed ^
   --name "YT Downloader" --icon "assets\icon.ico" ^
   --add-data "assets;assets" --add-data "CHANGELOG.md;." ^
-  --collect-all customtkinter --collect-all yt_dlp_ejs --collect-all imageio_ffmpeg ^
+  --collect-all customtkinter --collect-all yt_dlp_ejs --exclude-module imageio_ffmpeg ^
   --collect-submodules yt_dlp ^
   app.py
 if errorlevel 1 goto fail
@@ -35,6 +38,10 @@ copy /y "%VENV%\Scripts\deno.exe" "dist\YT Downloader\deno.exe" >nul
 if errorlevel 1 goto fail_deno
 "dist\YT Downloader\deno.exe" --version >nul 2>&1
 if errorlevel 1 goto fail_deno
+copy /y "tools\ffmpeg.exe" "dist\YT Downloader\ffmpeg.exe" >nul
+if errorlevel 1 goto fail
+"dist\YT Downloader\ffmpeg.exe" -version >nul 2>&1
+if errorlevel 1 goto fail
 
 echo Building the installer ...
 set "NSIS=%ProgramFiles(x86)%\NSIS\makensis.exe"
@@ -58,10 +65,7 @@ set "VERSIONS=dist\release\versions.txt"
 >>"%VERSIONS%" "%VENV%\Scripts\python.exe" -c "import platform; print('Python', platform.python_version(), platform.architecture()[0])"
 if errorlevel 1 goto fail
 >>"%VERSIONS%" "dist\YT Downloader\deno.exe" --version
-set "FFMPEG="
-for /f "delims=" %%f in ('call "%VENV%\Scripts\python.exe" -c "import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())"') do set "FFMPEG=%%f"
-if not defined FFMPEG goto fail
-"%FFMPEG%" -version | findstr /b /c:"ffmpeg version" >>"%VERSIONS%"
+"dist\YT Downloader\ffmpeg.exe" -version | findstr /b /c:"ffmpeg version" >>"%VERSIONS%"
 if errorlevel 1 goto fail
 <nul set /p "=NSIS " >>"%VERSIONS%"
 "%NSIS%" /VERSION >>"%VERSIONS%"

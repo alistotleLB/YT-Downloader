@@ -371,6 +371,30 @@ def setup_problems(requirements: str, pins: bool = True) -> list[str]:
     return problems
 
 
+# The ffmpeg that goes into the build, as tools\\ffmpeg.exe. The one inside imageio-ffmpeg is older: 9.1 fixed
+# CVE-2026-107678 and CVE-2026-125183.
+FFMPEG = ("9.1", "ed8f66cb877087a96f5bbb40a2944f0e764f2ad8870d5cb647360d912e62bc07",
+          "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.7z")
+
+
+def ffmpeg_problem(path: str) -> str:
+    """Why this file can't go into the build, or ""."""
+    version, digest, url = FFMPEG
+    try:
+        with open(path, "rb") as f:
+            if hashlib.file_digest(f, "sha256").hexdigest() == digest:
+                return ""
+        why = f"{path} is not the ffmpeg {version} this version was tested with."
+    except OSError:
+        why = f"{path} is missing."
+    return f"{why}\n  Take bin\\ffmpeg.exe out of {url}"
+
+
+if __name__ == "__main__" and sys.argv[1:2] == ["ffmpeg-check"]:  # build_exe.bat: ffmpeg-check tools\ffmpeg.exe
+    problem = ffmpeg_problem(sys.argv[2])
+    if problem:
+        print("  " + problem)
+    sys.exit(1 if problem else 0)
 if __name__ == "__main__" and sys.argv[1:2] == ["setup-check"]:
     # run.bat and build_exe.bat: python appinfo.py setup-check requirements.txt [imports]
     found = setup_problems(sys.argv[2], pins="imports" not in sys.argv[3:])

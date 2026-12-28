@@ -1,6 +1,6 @@
 # YT Downloader
 
-Ali's portable Windows app: paste a YouTube or TikTok link, pick a version, download. Python + customtkinter around yt-dlp. Started with `run.bat` (private `.venv`, daily yt-dlp check). `build_exe.bat` builds the exe, the installer (NSIS, `installer\`) and the portable zip into `dist\release\`.
+Ali's portable Windows app: paste a YouTube or TikTok link, pick a version, download. Python + customtkinter around yt-dlp. Started with `run.bat` (private `.venv`, daily yt-dlp check). `build_exe.bat` builds the exe, the installer (NSIS, `installer\`) and the portable zip into `dist\release\`. The app ships `tools\ffmpeg.exe` (git-ignored, version and checksum in `appinfo.FFMPEG`), not the one inside imageio-ffmpeg.
 
 ## Map
 - `app.py` - the window, queue, lookups, settings, log. `APP_VERSION` here is the only place the version is written.
