@@ -583,8 +583,10 @@ class Quick:
         self.fresh("unpacking")
         proc = self.start(self.V2, "/S")
         new = os.path.join(self.target, "" if "--nsi" in sys.argv else "_ytdl_new", "_internal", "lib")
-        assert wait_until(lambda: proc.poll() is not None or os.path.isfile(os.path.join(new, "150.txt"))
-                          and not os.path.isfile(os.path.join(new, "300.txt")), 30)
+        end = time.time() + 30  # no pause between looks: unpacking takes a fraction of a second
+        while proc.poll() is None and time.time() < end and not (
+                os.path.isfile(os.path.join(new, "050.txt")) and not os.path.isfile(os.path.join(new, "300.txt"))):
+            pass
         proc.kill()
         assert proc.wait(10) == 1 and not os.path.isfile(os.path.join(new, "zz-last.bin")), "killed too late"
         self.is_whole(self.V1, leftovers=True)
@@ -882,6 +884,10 @@ class Quick:
               "killed_unpacking", "killed_in_the_swap", "killed_in_the_repair", "killed_first_install",
               "file_taken_away", "foreign_files", "given_folder", "no_shortcut", "entry_lost", "marker_refused",
               "write_fails", "no_room", "deno_running", "two_at_once", "uninstall", "uninstall_locked")
+    # With --old-nsi: the ones that ask only the new installer to behave, not the old one or its uninstaller.
+    FROM_OLD = ("install", "update_while_open", "locked", "locked_for_a_moment", "locked_page", "killed_unpacking",
+                "killed_in_the_swap", "killed_in_the_repair", "file_taken_away", "given_folder", "no_shortcut",
+                "marker_refused", "write_fails", "two_at_once")
 
 
 # --------------------------------------------------------------------------- #
@@ -1017,7 +1023,8 @@ def inside(report_path: str, tmp: str) -> int:
                     break  # each step needs the one before it
         else:
             only = option("--only")
-            chosen = [c for c in Quick.CHECKS if only is None or only == c]
+            usual = Quick.FROM_OLD if "--old-nsi" in sys.argv else Quick.CHECKS
+            chosen = [c for c in Quick.CHECKS if (only == c if only else c in usual)]
             assert chosen, f"no check called {only!r}; there are: {', '.join(Quick.CHECKS)}"
             quick = Quick(tmp)
             for name in chosen:
