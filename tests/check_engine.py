@@ -2081,8 +2081,8 @@ def helper_cancel_late_step():
     import json
 
     out = tempfile.mkdtemp(dir=TMP)
-    src = os.path.join(out, "Song [abc].webm")
-    touch(src, os.path.join(out, "Song [abc].mp3"))
+    src = os.path.join(out, f"Song [abc {TAG}].webm")
+    touch(src, os.path.join(out, f"Song [abc {TAG}].mp3"))
     lines = [json.dumps(x) for x in ({"file": src, "status": "downloading"},
                                      {"status": "processing", "stage": "ExtractAudio"},
                                      {"status": "processing", "stage": "Metadata", "detail": "late"})]
@@ -2090,7 +2090,7 @@ def helper_cancel_late_step():
     real = engine.child_cmd
     engine.child_cmd = lambda: [sys.executable, "-c", code]
     try:
-        proc = engine.JobProcess(Job(1, "https://youtu.be/x", Options(out_dir=out, mode="audio", audio_format="mp3"),
+        proc = engine.JobProcess(Job(1, "https://youtu.be/x", Options(out_dir=out, mode="audio", tag=TAG),
                                      cancel=threading.Event()))
         ev: list[dict] = []
 

@@ -1919,15 +1919,15 @@ def subtitle_menu(t):
 def quit_right_after_cancel(t):
     """Step 1: Cancel, then Quit before the download has really stopped."""
     import procs
-    part = t.path("V [x].mp4")
-    code = ("import json, time; "
-            f"print(json.dumps(dict(status='downloading', progress=0.3, detail='x', file={part!r})), flush=True); "
-            "time.sleep(60)")
+    # Like the real helper: the download's own code is in the file's name.
+    code = ("import json, sys, time; tag = json.load(open(sys.argv[-1]))['opts']['tag']; "
+            f"f = {t.path('V [x ')!r} + tag + '].mp4'; open(f + '.part', 'w').close(); "
+            "print(json.dumps(dict(status='downloading', progress=0.3, detail='x', file=f)), flush=True); time.sleep(60)")
     t.engine.child_cmd = lambda: [sys.executable, "-c", code]
     t.start()
-    open(part + ".part", "w").close()
     row = t.add("V")
     t.wait("the download", lambda: row.status == "downloading")
+    assert os.path.exists(t.path(f"V [x {row.job.opts.tag}].mp4.part")) and row.job.opts.tag
     t.write("helper.json", procs.tree(next(iter(t.a.active.values())).proc.pid))
     t.a._cancel_row(row)
     t.a._quit_now()  # ends this process
@@ -1939,7 +1939,8 @@ def stayed_cancelled(t):
     t.engine.JobProcess = Held
     t.start()
     assert t.rows() == {"V": "cancelled"}, f"a cancelled download came back: {t.rows()}"
-    assert not left and not os.path.exists(t.path("V [x].mp4.part")), left
+    files = [f for f in os.listdir(t.path("")) if f.startswith("V [x")]
+    assert not left and not files, (left, files)
 
 
 CHECKS["quit_right_after_cancel"] += (stayed_cancelled,)
