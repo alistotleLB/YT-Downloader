@@ -1605,6 +1605,9 @@ def ahead_second_address():
 def parts_read_ahead():
     """The same cut, read ahead: the same length, only the part is fetched, and a lost line is an error."""
     from yt_dlp.networking import Request
+    why = engine.parts_mod._why
+    assert "Network" in why("[in#1 @ 0000023f40303ac0] Error opening http://127.0.0.1:54033/: I/O error")
+    assert "refused" in why("Server returned 403") and "refused" in why("HTTP error 403 Forbidden")
     s, ff, out = local_server(), engine.find_ffmpeg(), tempfile.mkdtemp(dir=TMP)
     chunk = {"downloader_options": {"http_chunk_size": 10485760}}
     with engine.yt_dlp.YoutubeDL({"quiet": True}) as ydl:

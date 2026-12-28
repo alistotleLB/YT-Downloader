@@ -243,7 +243,7 @@ def _why(text: str) -> str:
     low = text.lower()
     if "no space left" in low:
         return "The disk is full."
-    if "403" in low or "forbidden" in low:
+    if re.search(r"(error|returned) 403\b|forbidden", low):  # not just any 403: addresses and ports have it too
         return REFUSED
     if any(w in low for w in ("connection", "timed out", "resolve", "i/o error", "tls", "end of file",
                               "network", "5xx", "server returned")):
