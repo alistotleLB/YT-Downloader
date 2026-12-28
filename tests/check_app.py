@@ -470,6 +470,78 @@ def read_again_keeps_choices(t):
 
 
 @check
+def read_again_loses_the_parts(t):
+    """A video read again that no longer has any of the chosen parts, or can't be cut at all: Part of it stays
+    on and Add to queue waits for new parts or a click on Whole video. It never takes the whole video by itself."""
+    t.engine.JobProcess = Held
+    a = t.start()
+    answer = {**info(1080), "duration": 600}
+    a._probe = lambda *_: dict(answer)
+
+    def read_again(**k):
+        old = a.info
+        answer.update(k)
+        a._signin_changed()
+        t.wait("the video read again", lambda: a.info is not old)
+        t.settle(0.3)
+
+    def held(why):
+        a._download()
+        t.settle(0.2)
+        assert not a.rows, f"{why}: queued {[r.job.opts.parts for r in a.rows.values()]}"
+        said = a.p_state.cget("text")
+        assert "Whole video" in said, (why, said)
+
+    pasted(t, **answer)
+    a._set_part_mode(True)
+    a.time_vars["in"].set("1:00"), a.time_vars["out"].set("2:00")
+    a._take_times()
+    read_again(duration=30)  # both ends are past it now
+    assert a.part_on, "Part of it was switched off"
+    held("no part left")
+    read_again()  # read once more: the range shown now is not one the user chose
+    held("read a second time")
+    a.time_vars["in"].set("0:05"), a.time_vars["out"].set("0:20")
+    a._download()
+    assert [r.job.opts.parts for r in a.rows.values()] == [[[5, 20]]], a.p_state.cget("text")
+
+    a.rows.clear()
+    read_again(duration=600, live=True)  # can't be cut at all
+    assert str(a.part_btns[True].cget("fg_color")) != "transparent", "Part of it no longer shows as chosen"
+    assert a.part_btns[False].cget("state") == "normal", "Whole video can't be clicked"
+    held("can't be cut")
+    a.part_btns[False].invoke()
+    assert str(a.part_btns[True].cget("fg_color")) == "transparent" and "Ready" in a.p_state.cget("text")
+    a._download()
+    assert [r.job.opts.parts for r in a.rows.values()] == [[]], a.p_state.cget("text")
+
+
+@check
+def typed_time_survives_a_new_read(t):
+    """A time typed but not used yet is still there when the video has been read again."""
+    t.engine.JobProcess = Held
+    a = t.start()
+    go = threading.Event()
+
+    def probe(*_):
+        go.wait(20)
+        return {**info(1080), "duration": 600}
+    a._probe = probe
+    pasted(t, duration=600)
+    a._set_part_mode(True)
+    old = a.info
+    a._signin_changed()
+    t.settle(0.2)
+    a.time_vars["in"].set("1:00")  # still in its box when the answer comes
+    go.set()
+    t.wait("the video read again", lambda: a.info is not old)
+    t.settle(0.2)
+    assert a.time_vars["in"].get() == "1:00", a.time_vars["in"].get()
+    a._download()
+    assert [r.job.opts.parts for r in a.rows.values()] == [[[60, 600]]], a.p_state.cget("text")
+
+
+@check
 def panel_settles(t):
     """No window height makes the left panel switch back and forth between its two spacings."""
     a = t.start()
@@ -1006,6 +1078,36 @@ def preview_picture_late(t):
     go.set()
     t.wait("its row's picture", lambda: other.thumb_img is not None)
     assert a._preview_img is None, "the picture of another video was shown"
+
+
+@check
+def newer_picture_stays(t):
+    """Two readings of the same video: the first one's picture, arriving late, doesn't replace the second's."""
+    import io
+    from PIL import Image
+    a = t.start()
+    go, came, colour = threading.Event(), [], ["red"]
+
+    def fetch(url):
+        name = url.rsplit("/", 1)[1]
+        if name == "red":
+            go.wait(20)
+        b = io.BytesIO()
+        Image.new("RGB", (64, 36), name).save(b, "PNG")
+        came.append(name)
+        return b.getvalue()
+    t.engine.fetch_thumbnail = fetch
+    a._probe = lambda *_: {**info(1080), "duration": 600, "thumbnail": "https://i.example/" + colour[0]}
+    shown = lambda: a._preview_img.convert("RGB").getpixel((a._preview_img.width // 2, a._preview_img.height // 2))
+    a._set_url_text(URL)
+    t.wait("the first details", lambda: a.info is not None)
+    colour[0], old = "blue", a.info
+    a._signin_changed()
+    t.wait("the second picture", lambda: a.info is not old and a._preview_img is not None)
+    go.set()
+    t.wait("the first picture", lambda: "red" in came)
+    t.settle(0.8)
+    assert shown()[2] > 200 > shown()[0], f"the older picture replaced the newer one: {shown()}"
 
 
 @check
@@ -1710,6 +1812,31 @@ def one_lookup(t):
     t.settle(0.2)
     assert a.info_url != URL + "slow", "the answer for the earlier link was shown"
     t.wait("the newer link", lambda: a.info_url == URL + "next")
+
+
+@check
+def held_lookup_once(t):
+    """A lookup held for an engine update, let go while the box's newest text still waits for its own: one lookup.
+    And a new sign-in disowns the answer that is on its way at once."""
+    a = t.start()
+    seen = []
+
+    def probe(token, url, *_):
+        seen.append(url)
+        return {**info(1080), "duration": 600}
+    a._probe = probe
+    a.engine_free.clear()
+    a._set_url_text(URL)
+    t.settle(1.0)
+    assert not seen, seen
+    a._set_url_text(URL + "b")
+    t.settle(0.2)  # seen in the box: its own lookup is half a second away
+    a._release_engine()
+    t.settle(1.5)
+    assert seen == [URL + "b"], f"looked up {seen}"
+    token = a.fetch_token
+    a._signin_changed()
+    assert a.fetch_token != token, "the answer for the old sign-in could still be shown"
 
 
 @check

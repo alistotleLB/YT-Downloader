@@ -1054,6 +1054,10 @@ def describe_options(o: Options) -> str:
 LEFT_W = 400  # the New download panel
 READ_FIRST = "Reading the new link first. Then choose the part."
 READ_AGAIN = "Reading the video again. Your parts stay."
+# The video was read again and the chosen parts no longer exist on it: Add to queue waits for the user.
+PARTS_NO_CUT = "This video can't be cut as it was read now. Click Whole video to add all of it."
+PARTS_PAST_END = "Your parts are past the end of the video now. Choose new ones, or click Whole video."
+PARTS_AGAIN = "Choose your parts again, or click Whole video."
 TITLE_BAR = 32  # Windows' title bar, in customtkinter's units
 COMPACT_SAVES = 80  # more than the tight spacing ever gains (54 to 58), or it would flip back and forth
 PREVIEW_W = LEFT_W - 40
@@ -1846,6 +1850,8 @@ class App(ctk.CTk):
         self._thumb_ref = None
         self._added, self._added_at = None, 0.0  # what was last added to the queue, see _choice
         self._want_part = None  # a link whose timeline opens as soon as it was read
+        self._parts_gone = ""  # why Add to queue waits after a new read took the parts away (see PARTS_…)
+        self._info_token = 0  # the lookup whose answer is on screen: only its picture goes into the preview
         self._lookup_url = None  # the link of the lookup that is running or was made for the text in the box
         self._hand_pick = None  # (resolution, format family) chosen by hand, kept when the video is read again
         self._left_top = 0  # how far the left panel is scrolled, in pixels (only in a short window)
@@ -2287,10 +2293,12 @@ class App(ctk.CTk):
 
     def _paint_part_switch(self):
         can = self._parts_possible()
+        gone = bool(self._parts_gone)  # Part of it stays chosen, and Whole video is the way out of it
         for on, b in self.part_btns.items():
-            chosen = on == self.part_on
+            chosen = on == (self.part_on or gone)
             b.configure(fg_color=(ACCENT if can else CARD2) if chosen else "transparent",
-                        hover_color=ACCENT_HOVER if chosen else BORDER, state="normal" if can else "disabled",
+                        hover_color=ACCENT_HOVER if chosen else BORDER,
+                        state="normal" if can or gone and not on else "disabled",
                         text_color=(ON_ACCENT if can else MUTED) if chosen else TEXT, text_color_disabled=MUTED,
                         font=font(14, "bold") if chosen and can else font(14))
 
@@ -2298,6 +2306,10 @@ class App(ctk.CTk):
         """Whole video / Part of it, chosen by hand."""
         if not on:
             self._want_part = None  # the whole video is wanted, so Add to queue needn't wait for a timeline
+            if self._parts_gone:
+                self._parts_gone = ""
+                self._paint_part_switch()
+                self._show_ready()
         self._set_part_mode(on)
 
     def _set_part_mode(self, on: bool):
@@ -2338,6 +2350,7 @@ class App(ctk.CTk):
         if self.frames is not None:
             self.frames.close()
         self.frames = None
+        self._parts_gone = ""
         self._set_part_mode(False)
         self.parts = []
         self.timeline.load(0.0, self.parts, None)
@@ -2345,6 +2358,8 @@ class App(ctk.CTk):
 
     def _part_moved(self, what: str):
         """The timeline changed a part ("in", "out", "move") or another one was chosen ("choose")."""
+        if what != "choose":
+            self._parts_gone = ""  # the user's own parts again
         self._paint_parts()
         a, b = self.parts[self.timeline.active]
         out = self.timeline.handle == "out"
@@ -2505,6 +2520,10 @@ class App(ctk.CTk):
     def _show_ready(self):
         """'Ready to download · about 200 MB', or what is selected and about how large that is."""
         if not self.info or self.info.get("problem") or self.info.get("is_playlist"):
+            return
+        if self._parts_gone:  # not "ready": Add to queue waits
+            self._set_state("⚠ " + self._parts_gone, AMBER)
+            self._ready_shown = True
             return
         size, dur = self._size_now(), self._length()
         about = f"  ·  about {engine.fmt_size(size)}" if size else ""
@@ -3161,6 +3180,7 @@ class App(ctk.CTk):
 
     def _schedule_fetch_now(self):
         self._last_text = self._url_text()  # one lookup: the next look at the box must not start another
+        self.fetch_token += 1  # an answer still on its way belongs to what was there before
         if self._debounce:
             self.after_cancel(self._debounce)
         self._debounce = self.after(10, self._start_fetch)
@@ -3211,6 +3231,8 @@ class App(ctk.CTk):
             LOG.error("thumbnail reset failed:\n%s", traceback.format_exc())
 
     def _start_fetch(self):
+        if self._debounce:  # called straight (a held lookup let go) while a timer still waits: one lookup
+            self.after_cancel(self._debounce)
         self._debounce = None
         self.fetch_token += 1  # first, so an older lookup that is only just starting gives up by itself
         self._kill_probes()
@@ -3262,7 +3284,7 @@ class App(ctk.CTk):
                         img = engine.prepare_thumbnail(engine.fetch_thumbnail(info["thumbnail"]), size=(384, 216))
                     except Exception as e:  # noqa: BLE001 - the preview is optional
                         LOG.info("lookup #%d: no preview picture (%s)", token, e)
-                    self.events.put(("info_pic", url, img))
+                    self.events.put(("info_pic", token, url, img))
             except _Superseded:
                 LOG.info("lookup #%d superseded by a newer one", token)
             except Exception as e:  # noqa: BLE001
@@ -3336,7 +3358,7 @@ class App(ctk.CTk):
         if kept and img is None:
             img = self._preview_img  # the same video: its picture stays until the new one is in
         self._drop_parts()
-        self.info, self.info_url = info, url
+        self.info, self.info_url, self._info_token = info, url, self.fetch_token
         self._paint_part_switch()
         self.last_report = info
         self.title_var.set(info["title"])
@@ -3372,8 +3394,11 @@ class App(ctk.CTk):
         if self.info is None or self.info_url != url:
             return None
         typed = self.title_var.get()
+        now = self.parts[self.timeline.active] if self.part_on else []
         return {"part_on": self.part_on, "parts": [list(p) for p in self.parts], "duration": self._length(),
-                "active": self.timeline.active, "version": self._hand_pick,
+                "active": self.timeline.active, "version": self._hand_pick, "gone": bool(self._parts_gone),
+                "typing": {w: self.time_vars[w].get() for w, sec in zip(("in", "out"), now)  # not used yet
+                           if self.time_vars[w].get().strip() != parts_mod.fmt_time(sec)},
                 "title": typed if typed != self.info.get("title") else None}
 
     def _restore_choices(self, kept) -> Optional[str]:
@@ -3385,31 +3410,45 @@ class App(ctk.CTk):
             same = self.versions.get(res)
             if same:
                 self._pick_version(next((v for v in same if v["family"] == family), same[0]))
-        old, dur = kept["parts"], self._length()
-        if not old:
+        old, dur, gone = kept["parts"], self._length(), kept["gone"]
+        if not old and not gone:
             return None
         if not self._parts_possible():
-            return "Your parts can't be used on the video as it was read now." if kept["part_on"] else None
-        was_whole = parts_mod.is_whole(old, kept["duration"])
+            return self._lose_parts(PARTS_NO_CUT) if kept["part_on"] or gone else None
+        was_whole = bool(old) and parts_mod.is_whole(old, kept["duration"])
         self.parts = [[0.0, dur]] if was_whole else parts_mod.clean(old, dur)
+        if gone or kept["part_on"] and not self.parts:
+            # Nothing the user chose is left: the timeline shows the whole video, and Add to queue waits.
+            self.parts = []
+            self._set_part_mode(True)
+            return self._lose_parts(PARTS_AGAIN if gone else PARTS_PAST_END)
         lost = not was_whole and (len(self.parts) != len(old)
                                   or any(abs(a - b) > 0.5 for p, q in zip(old, self.parts) for a, b in zip(p, q)))
         self.timeline.active, self.timeline.handle = max(0, min(kept["active"], len(self.parts) - 1)), "in"
         if kept["part_on"]:
             self._set_part_mode(True)
+            for which, text in kept["typing"].items():  # typed but not used yet: back in its box, for Add
+                self.time_vars[which].set(text)
+                self.time_entries[which].icursor("end")
         self._want_part = None  # it has its timeline back (or the user chose Whole video meanwhile)
         return "The video's length changed, so check your parts." if lost else None
 
-    def _picture_arrived(self, url, img):
-        """The preview picture, some time after the rest: for the video if it is still the one on screen, and
-        for any row that was added meanwhile."""
+    def _lose_parts(self, why: str) -> str:
+        """Part of it stays chosen without parts of the user's own: held until they choose, or take it all."""
+        self._parts_gone, self._want_part = why, None
+        self._paint_part_switch()
+        return why
+
+    def _picture_arrived(self, token, url, img):
+        """The preview picture, some time after the rest: for the video if its answer is still the one on screen,
+        and for any row that was added meanwhile."""
         if img is not None:
             for row in self.rows.values():
                 if row.job.url == url and row.thumb_img is None:
                     row.thumb_url_seen = True
                     row.set_picture(img)
                     self._queue_changed()
-        if url != self.info_url:
+        if url != self.info_url or token != self._info_token:
             return
         if img is not None:
             self._preview_img = img
@@ -3476,7 +3515,7 @@ class App(ctk.CTk):
         if problem:
             self._answer("⚠ " + problem, AMBER)
             return
-        if not known and self.part_on or self._want_part == url:
+        if not known and (self.part_on or self._parts_gone) or self._want_part == url:
             # Another link was just typed (the timeline is still the old video's), or this one is being read and
             # parts were chosen for it.
             if self._want_part != url:
@@ -3486,6 +3525,9 @@ class App(ctk.CTk):
             return
         if known and not self._take_times():
             self._reveal(self.state_row)
+            return
+        if known and self._parts_gone:  # (after _take_times: a time just typed is a choice)
+            self._answer("⚠ " + self._parts_gone, AMBER)
             return
         opts = self._collect_options(use_versions=known)
         if known and self.info.get("is_playlist"):
