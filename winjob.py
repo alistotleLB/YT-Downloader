@@ -4,6 +4,7 @@ app is gone, even after a crash. Only what is started with start() is in one: ne
 code."""
 from __future__ import annotations
 
+import logging
 import subprocess
 import sys
 from typing import Optional
@@ -35,6 +36,9 @@ if sys.platform == "win32":
     _k.AssignProcessToJobObject.argtypes = [W.HANDLE, W.HANDLE]
     _k.TerminateJobObject.argtypes = [W.HANDLE, W.UINT]
     _k.CloseHandle.argtypes = [W.HANDLE]
+    _nt = ctypes.WinDLL("ntdll")
+    _nt.NtResumeProcess.argtypes = [W.HANDLE]
+    SUSPENDED = 0x4  # CREATE_SUSPENDED
 
 
 class Group:
@@ -73,14 +77,21 @@ class Group:
 
 
 def start(cmd: list, **kw) -> subprocess.Popen:
-    """subprocess.Popen for a helper. Its `group` is None when Windows refused one (then it is an ordinary process).
+    """subprocess.Popen for a helper. It is put in its group before its first instruction, so nothing it starts can
+    be outside. Its `group` is None when Windows refused one (then it is an ordinary process, and the log says so).
     The group ends with the Popen object, so keep that for as long as the helper should run."""
-    proc = subprocess.Popen(cmd, **kw)
+    if sys.platform != "win32":
+        proc = subprocess.Popen(cmd, **kw)
+        proc.group = None  # type: ignore[attr-defined]
+        return proc
+    proc = subprocess.Popen(cmd, **{**kw, "creationflags": kw.get("creationflags", 0) | SUSPENDED})
     group: Optional[Group] = None
-    if sys.platform == "win32":
-        try:
-            group = Group(proc)
-        except OSError:  # also when it has ended already
-            pass
+    try:
+        group = Group(proc)
+    except OSError as e:
+        logging.getLogger("ytdl").warning("helper %d has no job object (%s): after a crash it could go on", proc.pid, e)
     proc.group = group  # type: ignore[attr-defined]
+    if _nt.NtResumeProcess(int(proc._handle)) < 0:
+        proc.kill()
+        raise OSError("Windows didn't let it start")
     return proc
