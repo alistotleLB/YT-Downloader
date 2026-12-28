@@ -328,7 +328,8 @@ def inside(argv) -> int:
         row("Night exterior lighting: three setups compared", picture("#1d3b2a", "#2f5d3a", 440), 1124,
             "~201.3 MB", status="downloading", progress=0.42, speed="6.8 MB/s", eta=21)
         row("Interview tips for documentary producers", picture("#3a2f4d", "#6b4f3a", 120), 845, status="done",
-            progress=1.0, detail="Done · 1080p H.264 · 153.1 MB", size="153.1 MB", filepath=out_dir)
+            progress=1.0, detail="Done · 1080p H.264 · 153.1 MB", size="153.1 MB",
+            filepath=os.path.join(out_dir, "x.mp4"))
         row("Location sound basics (full course)", picture("#20364d", "#455a64", 300), None,
             opts=Options(out_dir=out_dir, playlist=True), status="done", progress=1.0,
             detail="Done · 48 of 50 videos · 2 unavailable", filepath=out_dir)
@@ -743,6 +744,19 @@ def inside(argv) -> int:
         settle(0.3)
         a.list._parent_canvas.yview_moveto(0.35)
         shot("09", "small-window")
+        # A long list: its pages
+        a.geometry("1320x840")
+        for n in range(64, 0, -1):
+            row(f"Interview {n}: on set with the camera team", picture("#3a2f4d", "#6b4f3a", 60 + n * 7), 600 + n,
+                status="done", progress=1.0, detail="Done · 1080p H.264 · 153.1 MB", size="153.1 MB",
+                filepath=os.path.join(out_dir, "x.mp4"))
+        settle(0.5)
+        a.list._parent_canvas.yview_moveto(1.0)
+        shot("50", "long-list-end")
+        a._turn_page(1)
+        settle(0.3)
+        a.list._parent_canvas.yview_moveto(0.0)
+        shot("50b", "long-list-second-page")
         # README pictures: a typical moment, and About with everything up to date
         a.geometry("1320x840")
         for jid in list(a.rows):

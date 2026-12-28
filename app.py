@@ -4650,14 +4650,14 @@ class App(ctk.CTk):
         finishing = sum(1 for r in running if r.can_pause and r.status == "processing")
         said = []
         if paused:
-            said.append("Your running download is paused, and you can resume it." if paused == 1 else
-                        f"Your {paused} running downloads are paused, and you can resume them.")
+            said.append("Your running download will be paused, and you can resume it." if paused == 1 else
+                        f"Your {paused} running downloads will be paused, and you can resume them.")
         if parts:
-            said.append("The download of parts of a video starts again from the beginning." if parts == 1 else
-                        "Downloads of parts of a video start again from the beginning.")
+            said.append("The download of parts of a video will start again from the beginning." if parts == 1 else
+                        "Downloads of parts of a video will start again from the beginning.")
         if finishing:
-            said.append("A download that is just being finished starts again from the beginning." if finishing == 1
-                        else "Downloads that are just being finished start again from the beginning.")
+            said.append("A download that is just being finished will start again from the beginning." if finishing == 1
+                        else "Downloads that are just being finished will start again from the beginning.")
         end = ("YT Downloader opens again by itself in about a minute. Your list and the downloads waiting in it "
                "are kept.")
         return " ".join(said) + "\n\n" + end if said else end
