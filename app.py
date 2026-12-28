@@ -2823,14 +2823,13 @@ class App(ctk.CTk):
         """Run the lookup in its own process so it can never be blocked by a running download, and can be killed."""
         fd, out = tempfile.mkstemp(prefix="ytdl_probe_", suffix=".json")
         os.close(fd)
-        cmd = engine.child_cmd() + ["--probe", url, "1" if playlist else "0", cookies or "None", out]
+        args = ["--probe", url, "1" if playlist else "0", cookies or "None", out]
         try:
             # Start and register under one lock, so a newer lookup (or quitting) can't miss this one.
             with self._probe_lock:
                 if token != self.fetch_token or self._closing:
                     raise _Superseded()
-                proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                        stderr=subprocess.DEVNULL, cwd=APP_DIR, creationflags=engine.NO_WINDOW)
+                proc = engine.start_helper(args, stdout=subprocess.DEVNULL)
                 self._probes[token] = proc
             try:
                 proc.wait(timeout=LOOKUP_TIMEOUT)

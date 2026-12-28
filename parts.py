@@ -10,10 +10,12 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.request
 import uuid
 from typing import Callable, Optional
 
 import ahead
+import winjob
 
 MIN_PART = 1.0  # seconds: the shortest part
 MAX_PARTS = 10
@@ -95,7 +97,7 @@ def file_words(parts) -> str:
 
 
 def tag() -> str:
-    """A code of its own for every run: no two jobs, and no earlier run, can share an unfinished file."""
+    """A code of a download's own: no two of them can share an unfinished file."""
     return "p" + uuid.uuid4().hex[:12]
 
 
@@ -116,32 +118,43 @@ def _has(codec) -> bool:
     return bool(codec) and codec != "none"
 
 
-def input_args(fmt: dict, cookie: Optional[str] = None) -> list:
-    """ffmpeg options for reading one of the site's streams over the internet."""
+_SECRET = ("cookie", "authorization")
+_RECONNECT = ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_on_network_error", "1",
+              "-reconnect_delay_max", "10", "-reconnect_max_retries", "5"]
+# -http_proxy "": a proxy set on this PC is for the internet, never for this address.
+_LOCAL = ["-rw_timeout", "120000000", "-http_proxy", ""]
+
+
+def input_args(fmt: dict) -> list:
+    """ffmpeg options for reading one of the site's streams over the internet. Never a cookie: other programs on
+    this PC can read a command line. A stream that needs one is read through relay_args."""
     url = fmt.get("url") or ""
     if not re.match(r"^https?://", url, re.I):
         raise CutError("This version of the video can't be cut. Choose another resolution.")
     args = ["-rw_timeout", "30000000"]
     if "m3u8" not in (fmt.get("protocol") or ""):
-        args += ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_on_network_error", "1",
-                 "-reconnect_delay_max", "10", "-reconnect_max_retries", "5"]
+        args += _RECONNECT
         # YouTube slows a single long request down to about 2.5x playing speed; asked for in pieces (as
         # yt-dlp does), the same stream arrives many times faster.
         size = (fmt.get("downloader_options") or {}).get("http_chunk_size")
         if size:
             args += ["-request_size", str(int(size))]
-    if cookie:
-        args += ["-cookies", cookie]
-    headers = dict(fmt.get("http_headers") or {})
+    headers = {k: v for k, v in (fmt.get("http_headers") or {}).items() if k.lower() not in _SECRET}
     if headers:
         clean_ = {k: re.sub(r"[\r\n]+", " ", str(v)) for k, v in headers.items()}
         args += ["-headers", "".join(f"{k}: {v}\r\n" for k, v in clean_.items())]
     return args
 
 
+def relay_args(server: "ahead.Server", fmt: dict, open_url: Callable) -> list:
+    """The same for a stream that needs cookies: through our own server, which asks with open_url(url, headers)."""
+    again = [] if "m3u8" in (fmt.get("protocol") or "") else _RECONNECT
+    return [*_LOCAL, *again, "-i", server.relay(fmt["url"], fmt.get("http_headers"), open_url)]
+
+
 def cookies(jar, url: str, only: tuple = ()) -> Optional[str]:
-    """The cookies this address may see, each with the site it belongs to, so ffmpeg never sends one to
-    another site it is redirected to. `only`: just the cookies with these names."""
+    """The cookies this address may see, each with the site it belongs to. `only`: just the cookies with these
+    names."""
     return "".join(f"{c.name}={c.value}; path={c.path}; domain={c.domain};\r\n"
                    for c in jar.get_cookies_for_url(url) if not only or c.name in only) or None
 
@@ -211,7 +224,8 @@ def cut(ffmpeg: str, info: dict, parts: list, stem: str, audio: Optional[tuple] 
     the same shape), with uncompressed sound so there is no gap or click where two parts meet; then they are
     joined without touching the picture again. Everything on the way is named stem + '.temp.…', the names
     engine.cleanup_partials removes after Cancel. With `open_url(url, headers)`, YouTube's streams are read
-    ahead through it (see ahead.py)."""
+    ahead through it, and streams that need the cookies of `cookie_for(url)` come through it too (see ahead.py).
+    Every piece and the joined file are measured before the file gets its name."""
     fmts = info.get("requested_formats") or [info]
     vi = next((i for i, f in enumerate(fmts) if _has(f.get("vcodec"))), None)
     ai = next((i for i, f in enumerate(fmts) if _has(f.get("acodec"))), None)
@@ -228,10 +242,13 @@ def cut(ffmpeg: str, info: dict, parts: list, stem: str, audio: Optional[tuple] 
     hdr = vi is not None and (used[vi].get("dynamic_range") or "SDR") != "SDR"
     length = info.get("duration")
     want = total(parts)
-    temp, before, t0 = [], 0.0, time.monotonic()
+    temp, before, shown, t0 = [], 0.0, 0.0, time.monotonic()
     out_ext = "mp4" if not audio else audio[0]
     joined, listing = f"{stem}.temp.{out_ext}", f"{stem}.temp.txt"
-    server, near, inputs = None, [], [input_args(f, cookie_for(f.get("url") or "")) + ["-i", f["url"]] for f in used]
+    server, near, inputs = None, [], [input_args(f) + ["-i", f["url"]] for f in used]
+    kinds = ["v"] * (vi is not None) + ["a"] * (ai is not None)
+    frame = 1.5 / ((used[vi].get("fps") if vi is not None else None) or 10)
+    got_all: list = []  # per piece: the seconds of its picture and sound
     try:
         for n, f in enumerate(used):
             if open_url and (f.get("downloader_options") or {}).get("http_chunk_size"):
@@ -239,8 +256,12 @@ def cut(ffmpeg: str, info: dict, parts: list, stem: str, audio: Optional[tuple] 
                 near.append(ahead.Stream(f["url"], f.get("http_headers"), open_url, f.get("tbr") or 0,
                                          ahead.second_address(f["url"])))
                 local = server.add(near[-1])
-                # -http_proxy "": a proxy set on this PC is for the internet, never for this address.
-                inputs[n] = ["-rw_timeout", "120000000", "-http_proxy", "", "-i", local]
+                inputs[n] = [*_LOCAL, "-i", local]
+            elif cookie_for(f["url"]) or any(k.lower() in _SECRET for k in f.get("http_headers") or {}):
+                if not open_url:
+                    raise CutError("This version of the video can't be cut. Choose another resolution.")
+                server = server or ahead.Server()
+                inputs[n] = relay_args(server, f, open_url)
         for n, (a, b) in enumerate(parts, 1):
             piece = f"{stem}.temp.{n}.mov"
             temp.append(piece)
@@ -254,8 +275,9 @@ def cut(ffmpeg: str, info: dict, parts: list, stem: str, audio: Optional[tuple] 
             for args in inputs:
                 cmd += [*args[:-2], "-ss", f"{a:.3f}", *size, *args[-2:]]
             if vi is not None:
-                cmd += ["-map", f"{vi}:v:0", "-vf", f"trim={end},setpts=PTS-STARTPTS" if end else
-                        "setpts=PTS-STARTPTS"]
+                # These encoders need an even width and height: an odd one loses its last line.
+                cmd += ["-map", f"{vi}:v:0", "-vf", (f"trim={end}," if end else "") +
+                        "setpts=PTS-STARTPTS,crop=trunc(iw/2)*2:trunc(ih/2)*2"]
                 if hdr:  # keep the 10-bit colours; H.264 players can't show them
                     cmd += ["-c:v", "libx265", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p10le",
                             "-tag:v", "hvc1", "-x265-params", "log-level=error"]
@@ -266,33 +288,52 @@ def cut(ffmpeg: str, info: dict, parts: list, stem: str, audio: Optional[tuple] 
             cmd += ["-map_metadata", "-1", "-map_chapters", "-1", piece]
 
             def tick(sec, n=n, before=before, size=b - a):
-                done = before + min(sec, size)
+                nonlocal shown
+                done = shown = max(shown, before + min(sec, size))  # a second try doesn't take the bar back
                 spent = time.monotonic() - t0
                 left = (want - done) * spent / done if done > 0.5 and spent > 1 else None
                 progress(done=done / want, part=n, eta=left)
             tick(0.0)
-            for s in near:
-                s.broken = 0
-            code, got, err = run_ffmpeg(cmd, tick)
-            broken = next((s.broken for s in near if s.broken), 0)
-            if broken:  # ffmpeg only knows that it ended too early
-                err = f"Server returned {broken}"
-            # ffmpeg can end "well" after a lost connection, with a part that is too short, or with only its
-            # picture or only its sound too short. (The very end of a video may be a little earlier than the length
-            # the site gives, and a video's sound can really end before its picture: then ffmpeg has no complaint.)
-            slack = 2.5 if length and b >= length - 2 else 1.0
-            if code != 0 or not os.path.isfile(piece):
-                raise CutError(_why(err))
-            if got < min(b - a - slack, (b - a) * 0.98) and got < b - a - 0.5:
-                raise CutError(_why(err) if err else "Network problem — check your connection and try again.")
-            if vi is not None and got < 0.01:
-                raise CutError("There is no picture in the part you chose. Choose it again.")
-            if err:
-                for kind in ["v"] * (vi is not None) + ["a"] * (ai is not None):
-                    # Away from the end of the video everything has to be there, to about a frame.
-                    miss = 1.25 if slack > 1 else max(0.1, 1.5 / ((used[vi].get("fps") or 10) if kind == "v" else 25))
-                    if track_length(ffmpeg, piece, kind) < max((b - a) / 2, b - a - miss):
-                        raise CutError(_why(err))
+            first, tries = None, 0
+            while True:
+                tries += 1
+                for s in near:
+                    s.broken = 0
+                code, _, err = run_ffmpeg(cmd, tick)
+                broken = next((s.broken for s in near if s.broken), 0)
+                if broken:  # ffmpeg only knows that it ended too early
+                    err = f"Server returned {broken}"
+                if code != 0 or not os.path.isfile(piece):
+                    raise CutError(_why(err))
+                got = {k: track_length(ffmpeg, piece, k) for k in kinds}
+                if got.get("a") == 0 and vi is not None and used[ai].get("acodec") is None:
+                    kinds.remove("a")  # the site didn't say whether there is any sound: there is none
+                if vi is not None and got["v"] < 0.01 and (err or not got.get("a")):
+                    raise CutError(_why(err) if err else "There is no picture in the part you chose. Choose it again.")
+                # ffmpeg can end "well" after a lost connection, with a part that is too short, or with only its
+                # picture or only its sound too short. Everything has to be there, to about a frame. Only the very
+                # end of a video may be a little earlier than the length the site gives.
+                near_end = not length or b >= length - 2
+
+                def least(kind, allowed, size=b - a, near_end=near_end):
+                    exact = max(0.1, frame if kind == "v" else 0.0)
+                    return max(size / 2, size - allowed) if near_end else size - exact
+                if max(got.values()) < least(kinds[0], 2.5 if length else 1.0):
+                    raise CutError(_why(err) if err else "Network problem — check your connection and try again.")
+                if all(got[k] >= least(k, 1.25) for k in kinds):
+                    break
+                if err:
+                    raise CutError(_why(err))
+                # The picture or the sound alone is short and ffmpeg has no complaint. Many videos are like that (the
+                # sound really ends before the picture): then a second try gives the same again.
+                if first and all(abs(got[k] - first[k]) < 0.05 for k in kinds):
+                    if vi is not None and got["v"] < (b - a) / 2:
+                        raise CutError("There is no picture in the part you chose. Choose it again.")
+                    break
+                if tries == 3:
+                    raise CutError("Network problem — check your connection and try again.")
+                first = got
+            got_all.append(got)
             before += b - a
 
         # Whole frames make a piece up to one frame longer or shorter than asked; subtitles follow the real lengths.
@@ -323,6 +364,10 @@ def cut(ffmpeg: str, info: dict, parts: list, stem: str, audio: Optional[tuple] 
         code, _, err = run_ffmpeg(cmd + [joined])
         if code != 0 or not os.path.isfile(joined):
             raise CutError(_why(err))
+        for kind in kinds:  # each join may shift things by a frame, not more
+            slack = 0.1 + len(parts) * (frame if kind == "v" else 0.05)
+            if track_length(ffmpeg, joined, kind) < sum(g.get(kind, 0) for g in got_all) - slack:
+                raise CutError(_why(err) if err else "The parts couldn't be joined completely. Try again.")
         final = f"{stem}.{out_ext}"
         os.replace(joined, final)
         return final
@@ -343,7 +388,8 @@ _SRT_TIME = re.compile(r"(\d+):(\d\d):(\d\d)[,.](\d{1,3})\s*-->\s*(\d+):(\d\d):(
 
 
 def cut_srt(text: str, parts: list, lengths: Optional[list] = None) -> str:
-    """The subtitles of the parts only, moved to where each part is in the new video."""
+    """The subtitles of the parts only, moved to where each part is in the new video. `lengths`: how long the pieces
+    really are; nothing is shown beyond the end of its piece."""
     cues = []
     for block in re.split(r"\r?\n[ \t]*\r?\n", text.lstrip("\ufeff")):
         lines = block.strip("\r\n").splitlines()
@@ -363,7 +409,7 @@ def cut_srt(text: str, parts: list, lengths: Optional[list] = None) -> str:
     out, offset = [], 0.0
     for (start, end), size in zip(parts, lengths or [b - a for a, b in parts]):
         for a, b, words_ in cues:
-            x, y = max(a, start), min(b, end)
+            x, y = max(a, start), min(b, end, start + size)
             if y - x > 0.05 and words_.strip():
                 out.append(f"{len(out) + 1}\n{stamp(x - start + offset)} --> {stamp(y - start + offset)}\n{words_}\n")
         offset += size
@@ -417,6 +463,13 @@ def small_stream(info: dict, cookie_for: Callable[[str], Optional[str]]) -> Opti
     return {"url": f["url"], "http_headers": f.get("http_headers") or {}, "cookie": cookie_for(f["url"]),
             "protocol": f.get("protocol"), "downloader_options": f.get("downloader_options"),
             "w": f.get("width"), "h": f.get("height")}
+
+
+def _open_with_cookie(url: str, headers: dict, cookie: str):
+    """`cookie` as cookies() writes it. Not sent on to another address the site names."""
+    req = urllib.request.Request(url, headers=headers)
+    req.add_unredirected_header("Cookie", "; ".join(x.split(";")[0] for x in cookie.split("\r\n") if x))
+    return urllib.request.urlopen(req, timeout=30)
 
 
 class Frames:
@@ -532,22 +585,26 @@ class Frames:
 
     def _read_stills(self) -> None:
         from PIL import Image
-        s, dur = self.stream, self.duration
+        s, dur, server = self.stream, self.duration, None
         count = max(1, min(STILLS, int(dur * 4)))
         try:
             up = (s.get("h") or 0) > (s.get("w") or 1)
             size = (180, 320) if up else (320, 180)
             box = f"{size[0]}:{size[1]}"
-            cmd = [self._ffmpeg, "-hide_banner", "-nostdin", "-v", "error", *input_args(s, s.get("cookie")),
-                   "-end_offset", str(STILLS_MAX), "-i", s["url"], "-map", "0:v:0", "-vf",
+            source = input_args(s) + ["-i", s["url"]]
+            if s.get("cookie"):
+                server = ahead.Server()
+                source = relay_args(server, s, lambda u, h: _open_with_cookie(u, h, s["cookie"]))
+            cmd = [self._ffmpeg, "-hide_banner", "-nostdin", "-v", "error", *source[:-2],
+                   "-end_offset", str(STILLS_MAX), *source[-2:], "-map", "0:v:0", "-vf",
                    f"fps={count / dur:.6f}:round=down,scale={box}:force_original_aspect_ratio=decrease,"
                    f"pad={box}:(ow-iw)/2:(oh-ih)/2", "-frames:v", str(count), "-f", "rawvideo", "-pix_fmt", "rgb24",
                    "pipe:1"]
             with self._lock:
                 if self._closed:
                     return
-                self._proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                              stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
+                self._proc = winjob.start(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                          stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
             data = self._proc.stdout.read()
             self._proc.wait()
             one = size[0] * size[1] * 3
@@ -558,5 +615,8 @@ class Frames:
             self._stills = got
         except Exception:  # noqa: BLE001 - optional, as above
             self.stream = None
+        finally:
+            if server:
+                server.close()
         if not self._closed:
             self._ready()

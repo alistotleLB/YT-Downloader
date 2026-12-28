@@ -2,7 +2,8 @@
 pull in first arrives at some 0.1 MB/s, always the same stretch however often it is asked for, and ffmpeg, which reads
 one piece at a time, waited about 20 seconds for each. So ffmpeg reads from this small server on 127.0.0.1, which
 fetches several pieces at once and gets the rest of a crawling one from the second server YouTube's own address
-names. Only what is just ahead of the reader is fetched. No window code."""
+names. Only what is just ahead of the reader is fetched. Streams that need a cookie also come through here (Relay):
+ffmpeg would have to be given it on its command line, which other programs on the PC can read. No window code."""
 from __future__ import annotations
 
 import http.server
@@ -12,7 +13,7 @@ import time
 import uuid
 from collections import deque
 from typing import Callable, Optional
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 PIECES = 6  # fetched at once
 PIECE_SECONDS = 0.8  # of the stream in one piece, so little is fetched in vain after the end of a part
@@ -32,6 +33,13 @@ def second_address(url: str) -> Optional[str]:
             or not re.fullmatch(r"sn-[a-z0-9-]+", names[1]):
         return None
     return u._replace(netloc=f"rr{n}---{names[1]}.googlevideo.com").geturl()
+
+
+def _status(e: Exception) -> int:
+    """The HTTP status of a failed request, 502 for a lost connection."""
+    if hasattr(e, "close"):  # yt-dlp's HTTPError still holds the connection
+        e.close()
+    return getattr(e, "status", None) or 502
 
 
 class Refused(Exception):
@@ -81,12 +89,6 @@ class _Piece:
                 self.data = data
                 self.over.set()
 
-    @staticmethod
-    def _status(e: Exception) -> int:
-        if hasattr(e, "close"):  # yt-dlp's HTTPError still holds the connection
-            e.close()
-        return getattr(e, "status", None) or 502
-
     def _main(self) -> None:
         begun, status = time.monotonic(), 502
         for n in range(TRIES):
@@ -97,7 +99,7 @@ class _Piece:
                     self.s.rates.append(len(self.buf) / max(0.05, time.monotonic() - t0))
                 return self._finish(bytes(self.buf))
             except Exception as e:  # noqa: BLE001 - the site or the connection: try again
-                status = self._status(e)
+                status = _status(e)
             self.trouble.set()
             if 400 <= status < 500 and n or time.monotonic() - begun > GIVE_UP - 30:
                 break
@@ -131,7 +133,7 @@ class _Piece:
                     self.s.rates.append(len(rest) / max(0.05, time.monotonic() - t0))
                 self._finish(head + rest)
             except Exception as e:  # noqa: BLE001 - the first server is still at it
-                self._status(e)
+                _status(e)
 
 
 class Stream:
@@ -201,11 +203,74 @@ class Stream:
                 p.over.set()
 
 
+class Relay:
+    """Passes one address on as it is, asked for with open_url, which knows the cookies. In an HLS playlist every
+    address is replaced by one of this server, so that its pieces come the same way."""
+
+    def __init__(self, server: "Server", url: str, headers: Optional[dict], open_url: Callable):
+        self.server, self.url, self.open_url = server, url, open_url
+        self.headers = {**(headers or {}), "Accept-Encoding": "identity"}
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
+
+    def _open(self, headers: dict):
+        for n in range(4):
+            try:
+                return self.open_url(self.url, headers)
+            except Exception as e:  # noqa: BLE001 - the site or the connection
+                status = _status(e)
+                if status < 500 or n == 3 or self.closed:
+                    raise Refused(status) from None
+                time.sleep(2 ** n)
+
+    def answer(self, h: http.server.BaseHTTPRequestHandler) -> None:
+        asked = h.headers.get("Range")
+        try:
+            r = self._open({**self.headers, **({"Range": asked} if asked else {})})
+        except Refused as e:
+            return h.send_error(e.status)
+        try:
+            data = r.read(65536)
+            if data.lstrip(b"\xef\xbb\xbf").startswith(b"#EXTM3U"):
+                while more := r.read(65536):
+                    data += more
+                text = self._playlist(data.decode("utf-8-sig", "replace"), getattr(r, "url", None) or self.url)
+                return self._send(h, 200, {"Content-Type": "application/vnd.apple.mpegurl"}, text.encode())
+            keep = ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges")
+            self._send(h, r.status, {k: r.headers.get(k) for k in keep if r.headers.get(k)}, data, whole=False)
+            while data and not self.closed:
+                data = r.read(65536)
+                h.wfile.write(data)
+        except Exception:  # noqa: BLE001 - ffmpeg hung up, or the site did: ffmpeg sees that bytes are missing
+            pass
+        finally:
+            r.close()
+
+    @staticmethod
+    def _send(h, status: int, headers: dict, data: bytes, whole: bool = True) -> None:
+        h.send_response(status)
+        for k, v in {**headers, **({"Content-Length": len(data)} if whole else {}), "Connection": "close"}.items():
+            h.send_header(k, str(v))
+        h.end_headers()
+        h.wfile.write(data)
+
+    def _playlist(self, text: str, base: str) -> str:
+        def local(address: str) -> str:
+            url = urljoin(base, address)
+            return self.server.relay(url, self.headers, self.open_url) if re.match(r"https?://", url, re.I) else address
+        return "\n".join(re.sub(r'URI="([^"]+)"', lambda m: f'URI="{local(m.group(1))}"', line)
+                         if line.startswith("#") else local(line.strip()) if line.strip() else ""
+                         for line in text.splitlines()) + "\n"
+
+
 class Server:
     """Gives ffmpeg a local address for each stream, until close()."""
 
     def __init__(self):
         streams = self._streams = {}
+        self._relays: dict = {}  # address -> its local address
 
         class H(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -227,13 +292,21 @@ class Server:
         self._http.handle_error = lambda *a: None
         threading.Thread(target=self._http.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
 
-    def add(self, stream: Stream) -> str:
-        path = f"/{uuid.uuid4().hex}"  # other programs on this PC can't guess it
+    def relay(self, url: str, headers: Optional[dict], open_url: Callable) -> str:
+        """A local address for one that needs cookies."""
+        if url not in self._relays:
+            # ffmpeg goes by the ending when it reads HLS.
+            end = re.search(r"\.[A-Za-z0-9]{1,5}$", urlsplit(url).path)
+            self._relays[url] = self.add(Relay(self, url, headers, open_url), end.group(0) if end else "")
+        return self._relays[url]
+
+    def add(self, stream, ending: str = "") -> str:
+        path = f"/{uuid.uuid4().hex}{ending}"  # other programs on this PC can't guess it
         self._streams[path] = stream
         return f"http://127.0.0.1:{self._http.server_port}{path}"
 
     def close(self) -> None:
-        for s in self._streams.values():
+        for s in list(self._streams.values()):
             s.close()
         self._http.shutdown()
         self._http.server_close()
