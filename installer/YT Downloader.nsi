@@ -11,7 +11,8 @@
 ;   /S        silent (tests). /D=<folder> must come last.
 ; Exit codes: 0 installed, 1 cancelled, 2 the app was still open or Windows stopped the unpacking,
 ;             3 not installed (the old version, if there was one, is back in place), 4 installed, but a shortcut
-;             or the Installed apps entry is missing (the next start finishes that), 5 the app didn't open.
+;             or the Installed apps entry is missing, 5 Windows refused to start the app (whether its window then
+;             comes up is not checked).
 ; Uninstaller (seen only with _?=<folder>): 0 removed, 2 something was in use; the entry stays for another try.
 ;
 ; An install either finishes or leaves the old copy working:
@@ -20,9 +21,10 @@
 ;      and arrives last, so an exe in its place always has all its own files next to it;
 ;   3. if a step fails, everything moves back. If the installer is killed in the middle, the next start of any
 ;      installer finds the exe in OLDDIR but not in its place, and moves everything back first;
-;   4. shortcuts and the Installed apps entry come last. OLDDIR\pending, written just before the exe arrives,
-;      makes the next start finish them if this one is killed before that.
-; Both folders carry a file MINE; without it they aren't ours and are never emptied.
+;   4. shortcuts and the Installed apps entry come last. If the installer is killed before that, the next start
+;      of any installer sees that the entry doesn't fit the version in place, and makes them (MendEntry).
+; Both folders carry a file MINE; without it they aren't ours and are never emptied. Nothing is unpacked or moved
+; before it is written.
 ;
 ; Test builds: /DTESTNAME=<name> gives the installer its own name, Installed apps entry, shortcuts and install
 ; folder, so it can't touch a real copy, plus the switches /PAUSEAT= and /NEEDMB= below. /DSRC=<folder> packs
@@ -35,7 +37,6 @@ SetCompressor /SOLID lzma
 !include MUI2.nsh
 !include FileFunc.nsh
 !include LogicLib.nsh
-!include TextFunc.nsh
 
 !ifndef VERSION | ROOT | ART | OUT
   !error "build_exe.bat passes /DVERSION, /DROOT, /DART and /DOUT"
@@ -231,7 +232,9 @@ Function .onInit
   ${EndIf}
   StrCpy $R8 5
   Call PutBackInterrupted  ; here already, so that the old version is back even if the user now cancels
-  Call FinishPending
+  ${If} $STUCK == ""
+    Call MendEntry
+  ${EndIf}
 FunctionEnd
 
 Function SkipWhenUpdating
@@ -306,7 +309,6 @@ FunctionEnd
 ; Empties one of the two folders, if it is ours. MINE goes last, so what is in use now is still ours next time.
 !macro CLEAR DIR
   ${If} ${FileExists} "${DIR}\${MINE}"
-    Delete "${DIR}\pending"
     Delete "${DIR}\${EXE}"  ; first: without it the rest never counts as a half swap
     Delete "${DIR}\deno.exe"
     Delete "${DIR}\${UNINST}"
@@ -321,8 +323,10 @@ FunctionEnd
   RMDir "${DIR}"  ; only if it is empty
 !macroend
 
+; The error flag tells whether it worked.
 !macro MAKE_MINE DIR
   CreateDirectory "${DIR}"
+  ClearErrors
   FileOpen $R9 "${DIR}\${MINE}" w
   FileClose $R9
 !macroend
@@ -415,6 +419,10 @@ Function SwapIn
   ${EndIf}
   StrCpy $STUCK ""
   !insertmacro MAKE_MINE "${OLDDIR}"
+  ${If} ${Errors}
+    StrCpy $STUCK "${OLDDIR}"
+    Return
+  ${EndIf}
   !insertmacro PAUSEPOINT 1
   !insertmacro TAKE_OUT "${EXE}"
   !insertmacro PAUSEPOINT 2
@@ -435,13 +443,6 @@ Function SwapIn
     ${OrIfNot} ${FileExists} "$INSTDIR\${UNINST}"
       StrCpy $STUCK "gone"
       Return
-    ${EndIf}
-    ClearErrors
-    FileOpen $R9 "${OLDDIR}\pending" w
-    FileWrite $R9 "${VERSION}$\n$DESKTOPTOO$\n"
-    FileClose $R9
-    ${If} ${Errors}
-      StrCpy $STUCK "${OLDDIR}\pending"
     ${EndIf}
   ${EndIf}
   !insertmacro BRING_IN "${EXE}" $EXE_IN
@@ -530,29 +531,38 @@ Function Register
   ${EndIf}
 FunctionEnd
 
-; An earlier run was killed after its new version was in place but before Register was done: do that now, with the
-; version it installed. (Without the exe in its place PutBackInterrupted has the say; with one still in NEWDIR
-; the swap was undone.)
-Function FinishPending
-  ${If} ${FileExists} "${OLDDIR}\pending"
-  ${AndIf} ${FileExists} "${OLDDIR}\${MINE}"
-  ${AndIf} ${FileExists} "$INSTDIR\${EXE}"
-  ${AndIfNot} ${FileExists} "${NEWDIR}\${EXE}"
-    Push $DESKTOPTOO
-    FileOpen $R9 "${OLDDIR}\pending" r
-    FileRead $R9 $REGVERSION
-    FileRead $R9 $DESKTOPTOO
-    FileClose $R9
-    ${TrimNewLines} $REGVERSION $REGVERSION
-    ${TrimNewLines} $DESKTOPTOO $DESKTOPTOO
-    ${If} $REGVERSION != ""
-      Call Register
-      ${If} $R3 == 1
-        Delete "${OLDDIR}\pending"
-      ${EndIf}
-    ${EndIf}
-    Pop $DESKTOPTOO
+; A complete copy without its Installed apps entry, or with one that names another version: an earlier run was
+; killed before Register was done, or Windows refused it. The uninstaller knows the version it came with.
+; An entry of a copy in another folder is left alone.
+Function MendEntry
+  ${IfNot} ${FileExists} "$INSTDIR\${EXE}"
+  ${OrIfNot} ${FileExists} "$INSTDIR\${UNINST}"
+    Return
   ${EndIf}
+  ClearErrors
+  GetDLLVersion "$INSTDIR\${UNINST}" $0 $1
+  ${If} ${Errors}
+    Return
+  ${EndIf}
+  IntOp $2 $0 >> 16
+  IntOp $3 $0 & 0xFFFF
+  IntOp $4 $1 >> 16
+  StrCpy $REGVERSION "$2.$3.$4"
+  ReadRegStr $0 HKCU "${REGKEY}" "InstallLocation"
+  ReadRegStr $1 HKCU "${REGKEY}" "DisplayVersion"
+  ${If} $0 != ""
+    ${If} $0 != $INSTDIR
+    ${OrIf} $1 == $REGVERSION
+      Return
+    ${EndIf}
+  ${EndIf}
+  Push $DESKTOPTOO
+  ${If} $0 != ""  ; only a first install that was killed still needs its desktop shortcut
+  ${OrIfNot} ${FileExists} "${OLDDIR}\${MINE}"
+    StrCpy $DESKTOPTOO 0
+  ${EndIf}
+  Call Register
+  Pop $DESKTOPTOO
 FunctionEnd
 
 ; The two folders of the swap. Waits a little for a virus scanner that still looks at them; what can't be
@@ -724,7 +734,11 @@ Section "Install"
   ; "try": a file that can't be made is counted as an error instead of asking the user about it.
   SetOverwrite try
   !insertmacro MAKE_MINE "${NEWDIR}"
-  ClearErrors
+  ${If} ${Errors}
+    StrCpy $WHY "Windows didn't allow new files in $INSTDIR. The disk may be full, or a virus scanner may protect the folder. Check both."
+    Call GiveUp
+    Return
+  ${EndIf}
   SetOutPath "${NEWDIR}"
   File "${SRC}\${EXE}"
   File "${SRC}\deno.exe"
@@ -781,10 +795,9 @@ Section "Install"
   StrCpy $STAGED 0
   StrCpy $REGVERSION "${VERSION}"
   Call Register
-  ${If} $R3 == 1
-    !insertmacro PAUSEPOINT 8
-    Call RemoveLeftovers
-  ${Else}  ; keep "pending": the next start tries again
+  StrCpy $R6 $R3
+  Call RemoveLeftovers
+  ${If} $R6 != 1
     SetErrorLevel 4
     StrCpy $TELL 1
     StrCpy $LastTitle "${APP} is installed"
