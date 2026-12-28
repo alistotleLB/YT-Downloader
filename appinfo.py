@@ -75,12 +75,15 @@ def changes_between(text: str, since: Optional[str], upto: str) -> tuple[list, b
 
 
 def looks_like_version(v) -> bool:
-    return isinstance(v, str) and re.fullmatch(r"\d+\.\d+\.\d+", v) is not None
+    return isinstance(v, str) and re.fullmatch(r"[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}", v) is not None
 
 
 def version_tuple(v: str) -> tuple:
     """'2026.01.05' and PyPI's '2026.1.5' compare equal; anything that isn't a number counts as 0."""
-    return tuple(int(p) if p.isdigit() else 0 for p in re.split(r"[.\-+]", (v or "").strip()) if p)
+    # Only short plain digits are read: int() refuses "²" and very long numbers, and a damaged settings file
+    # must not keep the app from opening.
+    return tuple(int(p) if p.isascii() and p.isdigit() and len(p) < 20 else 0
+                 for p in re.split(r"[.\-+]", (v or "").strip()) if p)
 
 
 def is_newer(latest: str, installed: str) -> bool:
@@ -227,7 +230,10 @@ def _check_installer(path: str, digest: Optional[str], size: Optional[int]) -> N
         raise OSError("the downloaded file isn't an installer")
 
 
-def verify_installer(path: str, digest: Optional[str] = None, size: Optional[int] = None) -> bool:
+def verify_installer(path: str, digest: Optional[str], size: Optional[int] = None) -> bool:
+    """May this file be run? Only with GitHub's SHA-256 to compare: without one the answer is no."""
+    if not digest:
+        return False
     try:
         _check_installer(path, digest, size)
         return True
@@ -257,10 +263,10 @@ def remove_old_installers(folder: str, keep: Optional[str] = None) -> list[str]:
 
 
 def download_file(url: str, dest: str, progress=None, timeout: float = 30, digest: Optional[str] = None,
-                  size: Optional[int] = None) -> str:
+                  size: Optional[int] = None, publish=os.replace) -> str:
     """Download url to dest (through a .part file, so a half file is never mistaken for a whole one).
     progress(fraction or None) is called as it goes. Raises on any problem; Damaged when the file doesn't match
-    the size or checksum given."""
+    the size or checksum given. publish(part, dest) puts the checked file in its place."""
     req = urllib.request.Request(url, headers={"User-Agent": "YT-Downloader-updater"})
     part = f"{dest}.{os.urandom(3).hex()}.part"  # its own name: a superseded download may still be writing
     try:
@@ -278,7 +284,7 @@ def download_file(url: str, dest: str, progress=None, timeout: float = 30, diges
         if total and done != total:
             raise OSError(f"download stopped early ({done} of {total} bytes)")
         _check_installer(part, digest, size)
-        os.replace(part, dest)
+        publish(part, dest)
         return dest
     except BaseException:
         try:
@@ -302,16 +308,36 @@ def startup_screen(settings: dict, had_settings_file: bool, app_version: str) ->
 # --------------------------------------------------------------------------- #
 # run.bat's private environment (.venv)
 # --------------------------------------------------------------------------- #
-SETUP_MARK = "setup-done.txt"  # in .venv: a copy of requirements.txt, written by run.bat once all of it works
 SETUP_IMPORTS = ("yt_dlp", "customtkinter", "PIL.Image", "imageio_ffmpeg")
 
 
-def forget_setup(venv: str) -> None:
-    """Something in the environment is broken: run.bat checks and repairs it at its next start."""
-    try:
-        os.remove(os.path.join(venv, SETUP_MARK))
-    except OSError:
-        pass
+def lock_setup(venv: str) -> Optional[int]:
+    """The lock on .venv that run.bat holds while it checks, sets up or updates it (it redirects a handle to the
+    file "<venv>.lock", which no one else can then write). Returns a handle for unlock_setup, None while someone
+    else holds it, and 0 where no lock can be made at all (then nothing is held up)."""
+    if sys.platform != "win32":
+        return 0
+    import ctypes
+    from ctypes import wintypes as W
+
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateFileW.restype = W.HANDLE
+    k.CreateFileW.argtypes = [W.LPCWSTR, W.DWORD, W.DWORD, ctypes.c_void_p, W.DWORD, W.DWORD, W.HANDLE]
+    # write access, others may only read, open or create; not inherited by what we start
+    h = k.CreateFileW(venv + ".lock", 0x40000000, 1, None, 4, 0x80, None)
+    if h == W.HANDLE(-1).value:
+        return None if ctypes.get_last_error() == 32 else 0  # ERROR_SHARING_VIOLATION
+    return h
+
+
+def unlock_setup(handle: Optional[int]) -> None:
+    if handle:
+        import ctypes
+        from ctypes import wintypes as W
+
+        k = ctypes.WinDLL("kernel32")
+        k.CloseHandle.argtypes = [W.HANDLE]
+        k.CloseHandle(handle)
 
 
 def setup_problems(requirements: str, pins: bool = True) -> list[str]:
@@ -335,6 +361,8 @@ def setup_problems(requirements: str, pins: bool = True) -> list[str]:
             continue
         if pins and pin and have != pin:
             problems.append(f"{name} is {have}, requirements.txt says {pin}")
+        if pins and name == "deno" and not os.path.isfile(os.path.join(sys.prefix, "Scripts", "deno.exe")):
+            problems.append("deno.exe is missing")  # the package can look installed without its program
     for module in SETUP_IMPORTS:
         try:
             loaded = importlib.import_module(module)

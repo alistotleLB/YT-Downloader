@@ -50,6 +50,7 @@ from PIL import Image
 import appinfo
 import engine
 import parts as parts_mod
+import winjob
 from engine import Job, Options
 
 LOOKUP_TIMEOUT = 60  # seconds before a lookup is abandoned
@@ -1764,8 +1765,8 @@ class AboutWindow(ctk.CTkToplevel):
             button, notes = ("Try again", a._download_update), True
         elif upd[0] == "available":
             page = upd[2]
-            if INSTALLED and a.app_release.get("setup_url"):
-                text, color = f"Version {upd[1]} is out.", AMBER
+            if INSTALLED and a.app_release.get("setup_url") and a.app_release.get("digest"):
+                text, color = f"Version {upd[1]} is out.", AMBER  # being fetched
             elif INSTALLED:
                 text, color = f"Version {upd[1]} is out.", AMBER
                 button = (f"Get {upd[1]}", lambda: webbrowser.open(page))
@@ -3311,6 +3312,9 @@ class App(ctk.CTk):
             with self._probe_lock:
                 if token != self.fetch_token or self._closing:
                     raise _Superseded()
+                if not self.engine_free.is_set():  # the update began a moment ago: looked up when it's done
+                    self._held_lookup = True
+                    raise _Superseded()
                 proc = engine.start_helper(args, stdout=subprocess.DEVNULL)
                 self._probes[token] = proc
             try:
@@ -4244,9 +4248,6 @@ class App(ctk.CTk):
                 self.events.put(("app_latest", seq, None, None, str(e)))
                 return
             newer = bool(r["version"]) and appinfo.is_newer(r["version"], APP_VERSION)
-            if INSTALLED:  # earlier updates' installers, about 90 MB each
-                temp = tempfile.gettempdir()
-                appinfo.remove_old_installers(temp, appinfo.installer_path(temp, r["version"]) if newer else None)
             if newer:
                 r["changes"] = appinfo.release_changes(GITHUB_REPO, r, APP_VERSION)
             self.events.put(("app_latest", seq, r["version"], r["page"], None, r["setup_url"], r["notes"], r))
@@ -4263,26 +4264,38 @@ class App(ctk.CTk):
             self.app_update = ("available", version, page)
             self.app_release = {**(more or {}), "version": version, "setup_url": setup_url,
                                 "notes": list(notes or [])}
+            # What was fetched stays only while the release still offers that very file: same version, asset
+            # and checksum. Without a checksum nothing is fetched or started: About offers the release page.
+            digest = self.app_release.get("digest")
             dl = self.app_dl
-            same = (dl[0] != "idle" and dl[1] == version
-                    and self.app_dl_release.get("digest") == self.app_release.get("digest"))
-            if dl[0] != "idle" and dl[1] != version:
-                self._drop_download()  # it belongs to an older release
-            if same and setup_url:
+            same = bool(dl[0] != "idle" and dl[1] == version and setup_url and digest
+                        and self.app_dl_release.get("digest") == digest)
+            if same:
                 self.app_dl_release = dict(self.app_release)
+            elif dl[0] != "idle":
+                self._drop_download()
             # A damaged download isn't fetched again by itself, only with "Try again".
             done = same and (dl[0] in ("downloading", "ready") or (dl[0] == "failed" and dl[2] == "damaged"))
-            if INSTALLED and setup_url and not done:
+            if INSTALLED and setup_url and digest and not done:
                 self._download_update()
         else:  # nothing newer than this copy (any more)
             self.app_update = ("current",)
             self.app_release = {}
             self._drop_download()
+        # Earlier updates' installers, about 90 MB each. Only here, by an answer that counts: a late, older
+        # check must not remove what a newer one just fetched.
+        if INSTALLED and version is not None and not self._closing:
+            temp = tempfile.gettempdir()
+            newer = self.app_update[0] == "available"
+            appinfo.remove_old_installers(temp, appinfo.installer_path(temp, version) if newer else None)
         self._render_engine()
 
     # ------------------------------------------- app updates (installed) --- #
+    _dl_lock = threading.Lock()  # around _dl_token and around putting a finished installer in its place
+
     def _drop_download(self):
-        self._dl_token += 1
+        with self._dl_lock:
+            self._dl_token += 1
         self.app_dl, self.app_dl_release = ("idle",), {}
 
     def _download_update(self):
@@ -4290,11 +4303,12 @@ class App(ctk.CTk):
         release = dict(self.app_release)
         v, url = release.get("version"), release.get("setup_url")
         digest, size = release.get("digest"), release.get("size")
-        if not v or not url or (self.app_dl[0] == "downloading" and self.app_dl[1] == v
+        if not v or not url or not digest or (self.app_dl[0] == "downloading" and self.app_dl[1] == v
                                 and self.app_dl_release.get("digest") == digest):
             return
-        self._dl_token += 1
-        token = self._dl_token
+        with self._dl_lock:
+            self._dl_token += 1
+            token = self._dl_token
         dest = appinfo.installer_path(tempfile.gettempdir(), v)
         self.app_dl, self.app_dl_release = ("downloading", v, None), release
         self._render_engine()
@@ -4308,13 +4322,19 @@ class App(ctk.CTk):
                 last[0] = now
                 self.events.put(("app_dl", token, "downloading", v, frac))
 
+        def publish(part, path):
+            with self._dl_lock:  # no newer download can take over between this look and the swap
+                if token != self._dl_token:
+                    raise appinfo.Superseded()
+                os.replace(part, path)
+
         def work():
             try:
                 if appinfo.verify_installer(dest, digest, size):  # fetched at an earlier start
                     LOG.info("app update %s is already downloaded", v)
                 else:
                     LOG.info("downloading app update %s", v)
-                    appinfo.download_file(url, dest, progress, digest=digest, size=size)
+                    appinfo.download_file(url, dest, progress, digest=digest, size=size, publish=publish)
                 self.events.put(("app_dl", token, "ready", v, dest))
             except appinfo.Superseded:
                 LOG.info("app update %s: stopped, a newer download took over", v)
@@ -4409,19 +4429,19 @@ class App(ctk.CTk):
             self._render_engine()
             self.open_about()
             return
-        try:
-            # /UPDATE: the installer skips its welcome page, waits for this window to close, installs over
-            # this copy and opens the new version. Started on its own so it outlives this process.
-            subprocess.Popen([path, "/UPDATE"], close_fds=True,
-                             creationflags=getattr(subprocess, "DETACHED_PROCESS", 0)
-                             | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
-        except OSError as e:
-            LOG.warning("could not start the installer: %s", e)
-            self.app_dl = ("failed", v, str(e))
-            self._render_engine()
-            return
-        LOG.info("restarting to update to %s", v)
-        self._quit_now()
+        def start():
+            try:
+                # /UPDATE: the installer skips its welcome page, waits for this window to close, installs over
+                # this copy and opens the new version. Started on its own so it outlives this process. One string,
+                # not a list: /D= (this copy's folder) has to come last and without quotes, spaces and all.
+                subprocess.Popen(f'"{path}" /UPDATE /D={APP_DIR}', close_fds=True,
+                                 creationflags=getattr(subprocess, "DETACHED_PROCESS", 0)
+                                 | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+                LOG.info("restarting to update to %s", v)
+            except OSError as e:
+                LOG.warning("could not start the installer: %s", e)
+
+        self._quit_now(then=start)  # downloads are stopped and the list saved first
 
     def _engine_checked(self, latest, err):
         if self.engine_state == "updating":
@@ -4454,7 +4474,8 @@ class App(ctk.CTk):
         self._set_state("The video is looked up when the engine update is done.", ACCENT)
 
     def _release_engine(self):
-        self.engine_free.set()
+        with self._probe_lock:
+            self.engine_free.set()
         if self.p_state.cget("text") == HELD_DOWNLOAD:
             self._set_state("")
         if self._held_lookup:
@@ -4469,25 +4490,44 @@ class App(ctk.CTk):
             self._render_engine()
             return
         self._set_engine("updating")
-        lookups = list(self._probes.values())
-        self.engine_free.clear()
+        with self._probe_lock:  # the lock a lookup starts under: none can slip in after this
+            self.engine_free.clear()
+            lookups = list(self._probes.values())
         url = engine.extract_url(self._url_text())
-        if url and url != self.info_url:  # being looked up, or about to be: stopped, and done again afterwards
+        # A link being looked up or read again, or about to be: stopped, and done again afterwards.
+        if lookups or (url and url != self.info_url):
             self._start_fetch()
         py = sys.executable
-        # run.bat then looks the environment over at its next start, also if this is stopped halfway.
-        appinfo.forget_setup(sys.prefix)
 
         def work():
+            # run.bat holds the same lock: never two of us changing .venv at once.
+            lock = appinfo.lock_setup(sys.prefix)
+            if lock is None:
+                why = "another setup or update of YT Downloader is running. Try again when it's done."
+                self.events.put(("update", False, why, None))
+                return
+            try:
+                update()
+            finally:
+                appinfo.unlock_setup(lock)
+
+        def update():
             no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             why = ""
             try:
-                for proc in lookups:
-                    proc.wait(15)
-                r = subprocess.run([py, "-m", "pip", "install", "-U", "-q", "yt-dlp[default]", "deno"],
-                                   capture_output=True, text=True, timeout=300, creationflags=no_window)
-                if r.returncode != 0:
-                    why = (r.stderr.strip().splitlines() or ["unknown reason"])[-1][:160]
+                if not all([engine.kill_tree(p) or p.poll() is not None for p in lookups]):  # or gone already
+                    raise RuntimeError("a lookup didn't stop. Try again in a moment.")
+                # In a job object: pip can't go on after this app is gone. run.bat then repairs what's half done.
+                pip = winjob.start([py, "-m", "pip", "install", "-U", "-q", "yt-dlp[default]", "deno"],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace",
+                                   creationflags=no_window)
+                try:
+                    err = pip.communicate(timeout=300)[1]
+                except subprocess.TimeoutExpired:
+                    engine.kill_tree(pip)
+                    raise
+                if pip.returncode != 0:
+                    why = (err.strip().splitlines() or ["unknown reason"])[-1][:160]
             except Exception as e:  # noqa: BLE001
                 why = str(e)
             try:

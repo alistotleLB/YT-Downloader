@@ -1981,6 +1981,11 @@ def first_run_screen():
     assert s({"version": 1, "mode": "Video"}, True, "1.5.0") == "whats_new", "settings from 1.4.0: What's new"
     assert s({"tour_seen": True, "last_version_seen": "1.5.0"}, True, "1.6.0") == "whats_new"
     assert s({"tour_seen": True, "last_version_seen": "1.6.0"}, True, "1.5.0") is None, "older build: nothing"
+    # A damaged settings file must not keep the app from opening.
+    for bad in ("\u00b2", "1.\u00b2.0", "1" * 5000 + ".0.0", "9" * 30, "x"):
+        assert s({"tour_seen": True, "last_version_seen": bad}, True, "1.6.0") == "whats_new", bad[:20]
+        assert not appinfo.looks_like_version(bad) and appinfo.is_newer("1.6.0", bad), bad[:20]
+        appinfo.changes_between("## 1.6.0 (x)\n- **A:** b\n", bad, "1.6.0")
 
 
 @check
@@ -2062,8 +2067,18 @@ def installer_checked():
             pass
         assert os.listdir(d) == ["src.exe"], ("a damaged download is left behind", os.listdir(d))
     appinfo.download_file(url, out, digest=real, size=len(body))
-    assert appinfo.verify_installer(out, real, len(body)) and appinfo.verify_installer(out)
-    assert not appinfo.verify_installer(out, good_sum) and not appinfo.verify_installer(out, size=7)
+    assert appinfo.verify_installer(out, real, len(body)) and appinfo.verify_installer(out, real)
+    assert not appinfo.verify_installer(out, good_sum) and not appinfo.verify_installer(out, real, 7)
+    assert not appinfo.verify_installer(out, None, len(body)), "without a checksum nothing is run"
+
+    def refuse(part, dest):
+        raise appinfo.Superseded()
+    try:  # the caller no longer wants it: nothing is replaced, nothing left behind
+        appinfo.download_file(url, os.path.join(d, "late.exe"), digest=real, publish=refuse)
+        raise AssertionError("published anyway")
+    except appinfo.Superseded:
+        pass
+    assert sorted(os.listdir(d)) == ["got.exe", "src.exe"], os.listdir(d)
     with open(out, "r+b") as f:  # changed after it was downloaded, same size
         f.seek(5000)
         f.write(b"x")
@@ -2186,11 +2201,23 @@ def setup_problems_found():
     found = appinfo.setup_problems(req)
     assert len(found) == 2 and "0.0.1" in found[0] and "no-such-package-here" in found[1], found
     assert [p for p in appinfo.setup_problems(req, pins=False) if "0.0.1" in p] == []
-    d = tempfile.mkdtemp(dir=TMP)
-    open(os.path.join(d, appinfo.SETUP_MARK), "w").close()
-    appinfo.forget_setup(d)
-    appinfo.forget_setup(d)
-    assert os.listdir(d) == []
+    # deno can look installed while its program is gone.
+    with open(req, "w", encoding="utf-8") as f:
+        f.write("deno\n")
+    prefix, sys.prefix = sys.prefix, tempfile.mkdtemp(dir=TMP)
+    try:
+        assert appinfo.setup_problems(req) == ["deno.exe is missing"], appinfo.setup_problems(req)
+        assert appinfo.setup_problems(req, pins=False) == []
+    finally:
+        sys.prefix = prefix
+    # One lock on .venv at a time.
+    venv = os.path.join(tempfile.mkdtemp(dir=TMP), ".venv")
+    held = appinfo.lock_setup(venv)
+    assert held and appinfo.lock_setup(venv) is None
+    appinfo.unlock_setup(held)
+    again = appinfo.lock_setup(venv)
+    assert again
+    appinfo.unlock_setup(again)
 
 
 # A small program that stands in for python.exe, py.exe, pythonw.exe, winget.exe, makensis.exe, deno.exe and
@@ -2234,9 +2261,14 @@ class StandIn {
             Set("remade");
             return 0;
         }
+        if (first == "-m" && a[i + 1] == "ensurepip") { File.Delete(At("nopip")); return 0; }
         if (first == "-m" && a[i + 1] == "pip") {
+            if (Has("nopip")) return 1;
             if (all.Contains(" list ")) { Console.WriteLine("pyinstaller==6.22.3"); return 0; }
+            if (Has("slow")) System.Threading.Thread.Sleep(4000);
             if (Env("PIP_FAILS") == "1") return 1;
+            // A damaged package looks installed to pip: only --force-reinstall puts it back.
+            if (all.Contains("--force-reinstall")) File.Delete(At("broken"));
             if (all.Contains(" -r ")) { Set("full"); Set("loads"); }
             return 0;
         }
@@ -2247,7 +2279,7 @@ class StandIn {
         if (first.EndsWith("appinfo.py")) {
             bool imports = all.EndsWith(" imports");
             if (!imports && Env("BAD_PINS") == "1") return 1;
-            return Has(imports ? "loads" : "full") ? 0 : 1;
+            return Has(imports ? "loads" : "full") && !Has("broken") ? 0 : 1;
         }
         if (first.EndsWith("prepare.py")) Console.WriteLine("9.9.9");
         return 0;
@@ -2325,41 +2357,76 @@ class _Bat:
                 return r.returncode, r.stdout + r.stderr, asked
             time.sleep(0.05)
 
-    def marked(self) -> bool:
-        mark = os.path.join(self.venv, "setup-done.txt")
-        if not os.path.exists(mark):
-            return False
-        with open(mark, "rb") as a, open(os.path.join(self.app, "requirements.txt"), "rb") as b:
-            return a.read() == b.read()
+    def has(self, state) -> bool:
+        return os.path.exists(os.path.join(self.state, state))
 
 
 @check
 def run_bat_setup():
-    """run.bat: a half-made .venv is repaired, changed requirements are installed, a 1.9.0 .venv goes on working
-    offline, a wrong Python is refused. Nothing real is installed: stand-ins answer for Python, pip and winget."""
+    """run.bat: every start looks at what is there; a half-made or damaged .venv is repaired, changed requirements
+    are installed, a whole one goes on working offline, a wrong Python is refused, and nothing is changed while
+    someone else holds the lock. Nothing real is installed: stand-ins answer for Python, pip and winget."""
     files = ("run.bat", "requirements.txt", "appinfo.py")
     old_day = "Mon 01/01/2001"
 
     b = _Bat(*files)  # first start
     code, out, asked = b.run("run.bat")
-    assert code == 0 and "-m venv" in asked and "-r " in asked and "pythonw " in asked and b.marked(), (out, asked)
-    code, out, asked = b.run("run.bat")  # the next one, the same day: straight to the app
-    assert code == 0 and "-m pip" not in asked and "-m venv" not in asked and "pythonw " in asked, (out, asked)
+    assert code == 0 and "-m venv" in asked and "-r " in asked and "pythonw " in asked, (out, asked)
+    code, out, asked = b.run("run.bat")  # the next one, the same day: looked at, then straight to the app
+    assert code == 0 and "setup-check" in asked and "-m pip" not in asked and "-m venv" not in asked, (out, asked)
+    assert "pythonw " in asked, (out, asked)
+    os.remove(os.path.join(b.venv, "Scripts", "pythonw.exe"))  # a launcher gone: made again
+    code, out, asked = b.run("run.bat")
+    assert code == 0 and "-m venv --clear" in asked and "pythonw " in asked, (out, asked)
+    open(os.path.join(b.state, "broken"), "w").close()  # a damaged package that pip takes for installed
+    code, out, asked = b.run("run.bat")
+    assert code == 0 and "--force-reinstall" in asked and not b.has("broken") and "pythonw " in asked, (out, asked)
+
+    b = _Bat(*files)  # pip itself is gone
+    b.have_venv("nopip", stamp=old_day)
+    code, out, asked = b.run("run.bat")
+    assert code == 0 and "-m ensurepip" in asked and "-r " in asked and "pythonw " in asked, (out, asked)
+    assert "-m venv" not in asked, asked
+
+    b = _Bat(*files)  # someone else is setting up or updating: wait, then go on; held the whole time it works
+    import threading
+
+    import appinfo
+    b.have_venv("slow", stamp=old_day)
+    got: list = []
+    held = appinfo.lock_setup(b.venv)
+    runner = threading.Thread(target=lambda: got.append(b.run("run.bat")))
+    runner.start()
+    time.sleep(3)
+    assert not os.path.exists(os.path.join(b.state, "log.txt")) and not got, "it went on although .venv is in use"
+    appinfo.unlock_setup(held)
+    end = time.time() + 20
+    while not os.path.exists(os.path.join(b.state, "log.txt")) or "-m pip" not in open(
+            os.path.join(b.state, "log.txt")).read():
+        assert time.time() < end, "it never went on"
+        time.sleep(0.1)
+    assert appinfo.lock_setup(b.venv) is None, "run.bat installs without holding the lock"
+    runner.join(60)
+    code, out, asked = got[0]
+    assert code == 0 and "Waiting for another" in out and "pythonw " in asked, (out, asked)
+    free = appinfo.lock_setup(b.venv)
+    assert free, "the lock stays after run.bat is done"
+    appinfo.unlock_setup(free)
 
     b = _Bat(*files)  # setup that stopped halfway: python is there, the libraries are not
     b.have_venv()
     code, out, asked = b.run("run.bat")
-    assert "-r " in asked and "-m venv" not in asked and b.marked() and "pythonw " in asked, (out, asked)
+    assert "-r " in asked and "-m venv" not in asked and b.has("full") and "pythonw " in asked, (out, asked)
 
-    b = _Bat(*files)  # first setup without internet: no note, no start
+    b = _Bat(*files)  # first setup without internet: no start
     code, out, asked = b.run("run.bat", launches=False, PIP_FAILS="1")
-    assert code == 1 and "Setup failed" in out and not b.marked() and "pythonw " not in asked, (code, out, asked)
+    assert code == 1 and "Setup failed" in out and "pythonw " not in asked, (code, out, asked)
 
     b = _Bat(*files)  # a whole 1.9.0 environment, no internet: goes on, nothing installed again
     b.have_venv("full", "loads", stamp=old_day)
     code, out, asked = b.run("run.bat", PIP_FAILS="1")
     assert code == 0 and "-r " not in asked and "-m venv" not in asked and "pythonw " in asked, (out, asked)
-    assert b.marked() and "no internet" in out, out
+    assert "no internet" in out, out
 
     b = _Bat(*files)  # requirements.txt names other versions now
     b.have_venv("full", "loads", stamp=old_day)
@@ -2367,15 +2434,15 @@ def run_bat_setup():
     with open(os.path.join(b.app, "requirements.txt"), "a") as f:
         f.write("pillow==99.0.0\n")
     code, out, asked = b.run("run.bat", BAD_PINS="1", PIP_FAILS="1")  # offline: the app still starts
-    assert code == 0 and "-r " in asked and "pythonw " in asked and not b.marked(), (out, asked)
+    assert code == 0 and "-r " in asked and "pythonw " in asked, (out, asked)
     os.remove(os.path.join(b.state, "full"))
     code, out, asked = b.run("run.bat")
-    assert "-r " in asked and b.marked() and "pythonw " in asked, (out, asked)
+    assert "-r " in asked and b.has("full") and "pythonw " in asked, (out, asked)
 
     b = _Bat(*files)  # a half-made environment on a Python that is too old: made again
     b.have_venv()
     code, out, asked = b.run("run.bat", VENV_OLD="1")
-    assert "-m venv --clear" in asked and b.marked(), (out, asked)
+    assert "-m venv --clear" in asked and b.has("full"), (out, asked)
 
     b = _Bat(*files)  # only an old or 32-bit Python on the PC
     code, out, asked = b.run("run.bat", launches=False, PY_OLD="1")
