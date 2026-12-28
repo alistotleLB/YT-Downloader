@@ -583,8 +583,10 @@ class Quick:
         self.fresh("unpacking")
         proc = self.start(self.V2, "/S")
         new = os.path.join(self.target, "" if "--nsi" in sys.argv else "_ytdl_new", "_internal", "lib")
-        assert wait_until(lambda: proc.poll() is not None or os.path.isfile(os.path.join(new, "150.txt"))
-                          and not os.path.isfile(os.path.join(new, "300.txt")), 30)
+        end = time.time() + 30  # no pause between looks: unpacking takes a fraction of a second
+        while proc.poll() is None and time.time() < end and not (
+                os.path.isfile(os.path.join(new, "050.txt")) and not os.path.isfile(os.path.join(new, "300.txt"))):
+            pass
         proc.kill()
         assert proc.wait(10) == 1 and not os.path.isfile(os.path.join(new, "zz-last.bin")), "killed too late"
         self.is_whole(self.V1, leftovers=True)
@@ -686,7 +688,7 @@ class Quick:
         assert now == self.payload[self.V1], "the other copy was changed"
 
     def no_shortcut(self):
-        """Windows refuses the shortcut: the user is told, the new version opens, the next start finishes it."""
+        """Windows refuses the shortcut: the user is told, the new version opens, installing again makes it."""
         self.fresh("shortcut")
         lnk = shortcuts(APP)[0]
         os.remove(lnk)
@@ -702,10 +704,50 @@ class Quick:
             self.opened_again(self.V2)
         finally:
             os.rmdir(lnk)
+        self.then_updates()
+        assert os.path.isfile(lnk), "still no shortcut"
+
+    def entry_lost(self):
+        """No Installed apps entry, and Windows keeps refusing the shortcut: every start tries again, also after one
+        that couldn't finish. The entry of a copy in another folder isn't touched."""
+        self.fresh("entry")
+        proc = self.paused(self.V2, 7)
+        proc.kill()
+        proc.wait(10)
+        winreg.DeleteKey(winreg.HKEY_CURRENT_USER, REGKEY)
+        start_menu, desktop = shortcuts(APP)
+        os.remove(start_menu)
+        os.remove(desktop)
+        os.mkdir(start_menu)  # a folder in its place
+        try:
+            assert self.run(self.V1, "/S", "/UPDATE", "/NEEDMB=99999999") == 3
+            self.opened_again(self.V2)
+            assert not os.path.exists(desktop), "an update put a shortcut on the desktop"
+        finally:
+            os.rmdir(start_menu)
+        winreg.DeleteKey(winreg.HKEY_CURRENT_USER, REGKEY)  # as if refused as well
         assert self.run(self.V1, "/S", "/NEEDMB=99999999") == 3
-        assert os.path.isfile(lnk), "not finished at the next start"
         self.is_whole(self.V2)
         self.entry_says(self.V2)
+        assert os.path.isfile(start_menu), "no Start menu shortcut"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REGKEY, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.SetValueEx(key, "InstallLocation", 0, winreg.REG_SZ, r"C:\somewhere else")
+            winreg.SetValueEx(key, "DisplayVersion", 0, winreg.REG_SZ, "0.0.1")
+        assert self.run(self.V1, "/S", "/NEEDMB=99999999") == 3
+        self.entry_says("0.0.1")
+
+    def marker_refused(self):
+        """Nothing moves before the installer has marked the folder for the old version as its own."""
+        self.fresh("marker")
+        proc = self.paused(self.V2, 0)
+        marker = os.path.join(self.target, "_ytdl_old", "made by the installer")
+        os.makedirs(marker)  # a folder in its place
+        os.remove(self.setups[self.V2] + ".paused")  # go on
+        assert proc.wait(90) == 3, f"exit code {proc.returncode}"
+        os.rmdir(marker)
+        self.is_whole(self.V1, leftovers=True)
+        self.entry_says(self.V1)
+        self.then_updates()
 
     def write_fails(self):
         """What a disk that fills up while unpacking looks like: Windows refuses to write on in a new file."""
@@ -840,8 +882,12 @@ class Quick:
 
     CHECKS = ("names", "install", "update_while_open", "locked", "locked_for_a_moment", "locked_page",
               "killed_unpacking", "killed_in_the_swap", "killed_in_the_repair", "killed_first_install",
-              "file_taken_away", "foreign_files", "given_folder", "no_shortcut", "write_fails", "no_room",
-              "deno_running", "two_at_once", "uninstall", "uninstall_locked")
+              "file_taken_away", "foreign_files", "given_folder", "no_shortcut", "entry_lost", "marker_refused",
+              "write_fails", "no_room", "deno_running", "two_at_once", "uninstall", "uninstall_locked")
+    # With --old-nsi: the ones that ask only the new installer to behave, not the old one or its uninstaller.
+    FROM_OLD = ("install", "update_while_open", "locked", "locked_for_a_moment", "locked_page", "killed_unpacking",
+                "killed_in_the_swap", "killed_in_the_repair", "file_taken_away", "given_folder", "no_shortcut",
+                "marker_refused", "write_fails", "two_at_once")
 
 
 # --------------------------------------------------------------------------- #
@@ -977,7 +1023,8 @@ def inside(report_path: str, tmp: str) -> int:
                     break  # each step needs the one before it
         else:
             only = option("--only")
-            chosen = [c for c in Quick.CHECKS if only is None or only == c]
+            usual = Quick.FROM_OLD if "--old-nsi" in sys.argv else Quick.CHECKS
+            chosen = [c for c in Quick.CHECKS if (only == c if only else c in usual)]
             assert chosen, f"no check called {only!r}; there are: {', '.join(Quick.CHECKS)}"
             quick = Quick(tmp)
             for name in chosen:
