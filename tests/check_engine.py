@@ -985,6 +985,33 @@ def lists_download_nothing():
             assert info["is_playlist"] and info["title"] == "Many" and info["analysis"] is None, info
 
 
+def playlist_run():
+    """run_job for a playlist of two videos. Returns (events, folder)."""
+    one = {"extractor": "t", "extractor_key": "T", **two_streams()}
+    entries = [{**one, "id": f"v{n}", "title": f"V{n}", "webpage_url": f"http://127.0.0.1/{n}"} for n in (1, 2)]
+    ev, out, real = [], tempfile.mkdtemp(dir=TMP), yt_dlp.YoutubeDL.extract_info
+    yt_dlp.YoutubeDL.extract_info = lambda self, url, download=True, **k: self.process_ie_result(
+        {"_type": "playlist", "id": "L", "title": "List", "extractor": "t", "extractor_key": "T",
+         "webpage_url": "http://127.0.0.1/l", "entries": entries}, download=download)
+    try:
+        engine.run_job(Job(1, "https://example.com/l", Options(out_dir=out, playlist=True, tag=TAG)),
+                       lambda **k: ev.append(k))
+    finally:
+        yt_dlp.YoutubeDL.extract_info = real
+    return ev, out
+
+
+@check
+def playlist_ends_well():
+    """Every video of a playlist gets its tidy name, the bar never goes back, and the row leads to a file that exists."""
+    ev, out = playlist_run()
+    last = ev[-1]
+    assert last["status"] == "done" and "2 of 2" in last["detail"] and os.path.isfile(last["filepath"]), last
+    assert sorted(os.listdir(os.path.join(out, "List"))) == ["001 - V1 - 1080p.mp4", "002 - V2 - 1080p.mp4"]
+    bar = [e["progress"] for e in ev if e.get("status") == "downloading"]
+    assert bar and bar == sorted(bar), bar
+
+
 @check
 def resume_other_stream():
     """Between Pause and Resume the site changes what it gives: the file starts again and is one whole stream."""
@@ -1001,7 +1028,6 @@ def resume_other_stream():
 
         def info(fid):
             return {"formats": [{**fmt, "format_id": fid}]}
-        on_disk = os.path.join(out, f"T [abc {TAG}].mp4")
 
         def half_way(y):  # breaks off at once, then the unfinished file is made to hold what a longer run would
             def stop(d):
@@ -1010,7 +1036,7 @@ def resume_other_stream():
 
         def pause(fid):
             run_info(info(fid), ydl=half_way, out_dir=out)
-            with open(on_disk + ".part", "wb") as f:
+            with open(os.path.join(out, next(x for x in os.listdir(out) if x.endswith(".part"))), "wb") as f:
                 f.write(part)
         # the same stream: it goes on where it was
         pause("a")
@@ -1049,18 +1075,19 @@ def helper_cancel_download():
 def helper_pause_resume():
     """Pause keeps the unfinished file; Resume asks the server for the rest and finishes as Done."""
     s = local_server()
-    out = tempfile.mkdtemp(dir=TMP)
-    ev, proc = run_helper(s["url"] + "/slow/long.mp4", Options(out_dir=out), pause=True,
-                          stop_when=lambda e, p: e.get("status") == "downloading" and e.get("progress", 0) > 0.05)
-    assert ev[-1]["status"] == "paused", ev[-1]
-    left = os.listdir(out)
-    assert any(f.endswith(".part") for f in left), f"Pause should keep the .part file: {left}"
-    s.pop("ranges", None)
-    ev, proc = run_helper(s["url"] + "/long.mp4", Options(out_dir=out, resumed=True))
-    assert ev[-1]["status"] == "done" and ev[-1]["detail"].startswith("Done"), ev[-1]
-    assert s.get("ranges") and s["ranges"][0] > 0, f"Resume started from the beginning: {s.get('ranges')}"
-    files = os.listdir(out)
-    assert len(files) == 1 and files[0].endswith(".mp4"), files
+    for tag in ("", engine.new_tag()):  # one saved by 1.9.0, and a new one
+        out = tempfile.mkdtemp(dir=TMP)
+        ev, proc = run_helper(s["url"] + "/slow/long.mp4", Options(out_dir=out, tag=tag), pause=True,
+                              stop_when=lambda e, p: e.get("status") == "downloading" and e.get("progress", 0) > 0.05)
+        assert ev[-1]["status"] == "paused", ev[-1]
+        left = os.listdir(out)
+        assert any(f.endswith(".part") for f in left), f"Pause should keep the .part file: {left}"
+        s.pop("ranges", None)
+        ev, proc = run_helper(s["url"] + "/slow/long.mp4", Options(out_dir=out, resumed=True, tag=tag))
+        assert ev[-1]["status"] == "done" and ev[-1]["detail"].startswith("Done"), ev[-1]
+        assert s.get("ranges") and s["ranges"][0] > 0, f"Resume started from the beginning: {s.get('ranges')}"
+        files = os.listdir(out)
+        assert files == ["long.mp4"], files
 
 
 @check
@@ -1845,7 +1872,8 @@ def helper_tells_of_the_rename():
 
 @check
 def helpers_end_with_the_app():
-    """The app is ended from outside (as in a crash): its helper and that one's ffmpeg end too."""
+    """The app is ended from outside (as in a crash): its helper and that one's ffmpeg end too, also when the app
+    itself was started inside a job object. What it starts in the ordinary way (the update installer) goes on."""
     import subprocess
     out = tempfile.mkdtemp(dir=TMP)
     root = os.path.dirname(os.path.abspath(engine.__file__))
@@ -1854,22 +1882,27 @@ def helpers_end_with_the_app():
     code = (f"import sys, time; sys.path.insert(0, {root!r}); import engine\n"
             f"engine.child_cmd = lambda: [sys.executable, '-c', {busy!r}, {engine.find_ffmpeg()!r}]\n"
             "import subprocess\np = engine.start_helper([], stdout=subprocess.PIPE)\n"
-            "print(p.pid, p.group is not None, flush=True)\ntime.sleep(120)")
-    app = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, creationflags=engine.NO_WINDOW, cwd=out)
-    pid, grouped = app.stdout.readline().split()
+            "other = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+            "print(p.pid, p.group is not None, other.pid, flush=True)\ntime.sleep(120)")
+    app = engine.winjob.start([sys.executable, "-c", code], stdout=subprocess.PIPE, creationflags=engine.NO_WINDOW,
+                              cwd=out)
+    pid, grouped, other = app.stdout.readline().split()
     assert grouped == b"True", "Windows refused the job object"
     end = time.monotonic() + 20
     while time.monotonic() < end and not any("ffmpeg" in x for x in procs.tree(int(pid)).values()):
         time.sleep(0.1)
-    tree, whole = procs.tree(int(pid)), procs.tree(app.pid)
+    tree, installer, whole = procs.tree(int(pid)), procs.tree(int(other)), procs.tree(app.pid)
     assert any("ffmpeg" in x for x in tree.values()), tree
     for p, what in whole.items():
-        if p not in tree:  # only "the app" itself (python.exe from .venv and the real Python)
+        if p not in tree and p not in installer:  # only "the app" itself (python.exe from .venv and the real Python)
             subprocess.run(["taskkill", "/F", "/PID", str(p)], capture_output=True)
     left = procs.still_running(tree, 10)
     for p in left:
         subprocess.run(["taskkill", "/F", "/PID", str(p)], capture_output=True)
+    goes_on = procs.still_running(installer, 0)
+    app.group.end()  # the outer one: ends "the installer"
     assert not left, f"went on without the app: {left}"
+    assert goes_on, "the installer ended with the app"
 
 
 @check

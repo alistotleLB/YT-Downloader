@@ -623,7 +623,7 @@ def same_video_twice(t):
 @check
 def resume_then_cancel(t):
     """Cancel removes a paused download's unfinished file, also while it waits to go on."""
-    part = t.path("V - 1080p [x].f137.mp4")
+    part = t.path("V - 1080p [k3Lr9Q2vX0M].f137.mp4")  # the video of URL
     other = t.path("Someone else.mp4.part")
     for p in (part + ".part", other):
         open(p, "w").close()

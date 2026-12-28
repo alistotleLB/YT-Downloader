@@ -1396,7 +1396,7 @@ def run_job(job: Job, emit: Emit) -> None:
             if subs.failed:
                 words.append("subtitles unavailable")
             last = {"status": "done", "progress": 1.0, "detail": " · ".join(words),
-                    "filepath": st["last"] or opts.out_dir, "size": ""}
+                    "filepath": tidy.final[-1] if tidy.final else opts.out_dir, "size": ""}
         else:
             if not info or errors:
                 raise DownloadError(errors[0] if errors else "The download didn't finish.")
