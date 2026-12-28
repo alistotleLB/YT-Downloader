@@ -3,27 +3,67 @@ setlocal EnableExtensions
 cd /d "%~dp0"
 set "VENV=%~dp0.venv"
 set "VPY=%VENV%\Scripts\python.exe"
+set "PYW=%VENV%\Scripts\pythonw.exe"
 set "REQ=%~dp0requirements.txt"
-rem A copy of requirements.txt, written only when everything in it is installed and loads.
-set "MARK=%VENV%\setup-done.txt"
 set "CHECK=%~dp0appinfo.py"
 set "PYOK=import sys,struct;sys.exit(not(sys.version_info[:2]>=(3,11)and struct.calcsize('P')==8))"
+rem Held while .venv is checked, set up or updated, also by the app's "Update engine": never two at once.
+set "LOCK=%~dp0.venv.lock"
+set "TRIES=0"
 
-if not exist "%VPY%" goto setup
-"%VPY%" -c "" >nul 2>&1 || goto setup
-fc /b "%REQ%" "%MARK%" >nul 2>&1 && goto daily
-rem No note (set up by 1.9.0, or stopped halfway) or requirements.txt changed: look at what is there.
+:lock
+set "NEXT="
+2>nul (>>"%LOCK%" break) && call :prepare 9>"%LOCK%"
+if defined NEXT goto %NEXT%
+set /a TRIES+=1
+if %TRIES% GEQ 150 goto busy
+if %TRIES% EQU 1 echo Waiting for another YT Downloader setup or update to finish ...
+ping -n 3 127.0.0.1 >nul
+goto lock
+
+:launch
+start "" "%PYW%" "%~dp0app.py"
+exit /b 0
+
+rem ---- with the lock held: ends by naming what to do next in NEXT ----
+:prepare
+rem Everything must be there and load: both launchers, a suitable Python, every package at its pinned version.
+if not exist "%PYW%" goto setup
+"%VPY%" -c "%PYOK%" >nul 2>&1 || goto setup
 "%VPY%" "%CHECK%" setup-check "%REQ%" >nul 2>&1 || goto setup
-copy /y "%REQ%" "%MARK%" >nul
-goto daily
+
+:daily
+set "STAMP="
+if exist "%VENV%\.updated" set /p STAMP=<"%VENV%\.updated"
+if "%STAMP%"=="%date%" goto ready
+echo Checking for yt-dlp updates (YouTube changes often) ...
+rem Only the download engine updates by itself; the window libraries stay at the versions in requirements.txt.
+set "UPDATED=yes"
+"%VPY%" -m pip install -U -q --timeout 10 --retries 1 "yt-dlp[default]" deno || set "UPDATED="
+"%VPY%" "%CHECK%" setup-check "%REQ%" >nul 2>&1 || goto setup
+if not defined UPDATED goto not_updated
+>"%VENV%\.updated" echo %date%
+goto ready
+
+:not_updated
+echo Couldn't update right now - no internet? Starting with the current version.
+
+:ready
+set "NEXT=launch"
+exit /b
 
 :setup
 title YT Downloader - setup
 echo.
 echo  YT Downloader - setup (about a minute, needs internet)
 echo  ------------------------------------------------------
-rem An environment on a suitable Python that still runs is completed; anything else is made again.
-if exist "%VPY%" "%VPY%" -c "%PYOK%" >nul 2>&1 && goto install
+rem An environment with both launchers, a suitable Python and a working pip is completed; else it is made again.
+if not exist "%PYW%" goto find_python
+"%VPY%" -c "%PYOK%" >nul 2>&1 || goto find_python
+"%VPY%" -m pip --version >nul 2>&1 && goto install
+"%VPY%" -m ensurepip --upgrade >nul 2>&1 && goto install
+
+:find_python
 set "PY="
 py -3 -c "%PYOK%" >nul 2>&1 && set "PY=py -3"
 if not defined PY python -c "%PYOK%" >nul 2>&1 && set "PY=python"
@@ -32,51 +72,38 @@ set "WHY=Python was not found on this PC."
 set "OLD=YT Downloader needs 64-bit Python 3.11 or newer. The Python on this PC is older or 32-bit."
 py -3 --version >nul 2>&1 && set "WHY=%OLD%"
 python --version >nul 2>&1 && set "WHY=%OLD%"
-goto no_python
+set "NEXT=no_python"
+exit /b
 
 :make_venv
 echo Creating private Python environment in .venv ...
-%PY% -m venv --clear "%VENV%" || goto fail
+%PY% -m venv --clear "%VENV%" || goto failed
 
 :install
 echo Installing yt-dlp, ffmpeg and the interface libraries ...
-del "%MARK%" >nul 2>&1
 "%VPY%" -m pip install --upgrade pip -q --timeout 15 --retries 2
 "%VPY%" -m pip install --timeout 15 --retries 2 -r "%REQ%" || goto install_failed
+"%VPY%" "%CHECK%" setup-check "%REQ%" >nul 2>&1 && goto installed
+rem A package with damaged or missing files still looks installed to pip: put all of them in afresh.
+echo Repairing damaged files ...
+"%VPY%" -m pip install --timeout 15 --retries 2 --force-reinstall -r "%REQ%" || goto install_failed
 "%VPY%" "%CHECK%" setup-check "%REQ%" || goto install_failed
+
+:installed
 >"%VENV%\.updated" echo %date%
-copy /y "%REQ%" "%MARK%" >nul
-goto launch
+goto ready
 
 :install_failed
 rem New versions that can't be installed right now don't stop an app that still loads.
-"%VPY%" "%CHECK%" setup-check "%REQ%" imports >nul 2>&1 || goto fail
+"%VPY%" "%CHECK%" setup-check "%REQ%" imports >nul 2>&1 || goto failed
 echo Couldn't install everything right now - no internet? Starting with what is there.
-goto launch
+goto ready
 
-:daily
-set "STAMP="
-if exist "%VENV%\.updated" set /p STAMP=<"%VENV%\.updated"
-if "%STAMP%"=="%date%" goto launch
-echo Checking for yt-dlp updates (YouTube changes often) ...
-rem Without the note, an update that is stopped halfway is noticed at the next start.
-del "%MARK%" >nul 2>&1
-rem Only the download engine updates by itself; the window libraries stay at the versions in requirements.txt.
-set "UPDATED=yes"
-"%VPY%" -m pip install -U -q --timeout 10 --retries 1 "yt-dlp[default]" deno || set "UPDATED="
-"%VPY%" "%CHECK%" setup-check "%REQ%" >nul 2>&1 || goto setup
-copy /y "%REQ%" "%MARK%" >nul
-if not defined UPDATED goto not_updated
->"%VENV%\.updated" echo %date%
-goto launch
+:failed
+set "NEXT=fail"
+exit /b
 
-:not_updated
-echo Couldn't update right now - no internet? Starting with the current version.
-
-:launch
-start "" "%VENV%\Scripts\pythonw.exe" "%~dp0app.py"
-exit /b 0
-
+rem ---- without the lock ----
 :no_python
 echo.
 echo  %WHY%
@@ -95,6 +122,12 @@ echo  winget couldn't install Python.
 :manual_python
 echo  Install Python 3.12 from https://www.python.org/downloads/
 echo  (tick "Add python.exe to PATH"), then double-click run.bat again.
+pause
+exit /b 1
+
+:busy
+echo.
+echo  Another setup or update of YT Downloader is still running. Close it, then double-click run.bat again.
 pause
 exit /b 1
 

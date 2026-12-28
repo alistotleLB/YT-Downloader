@@ -203,6 +203,9 @@ class Stream:
                 p.over.set()
 
 
+SECRET = ("cookie", "authorization")  # headers that carry a sign-in
+
+
 class Relay:
     """Passes one address on as it is, asked for with open_url, which knows the cookies. In an HLS playlist every
     address is replaced by one of this server, so that its pieces come the same way."""
@@ -211,6 +214,7 @@ class Relay:
         self.server, self.url, self.open_url = server, url, open_url
         self.headers = {**(headers or {}), "Accept-Encoding": "identity"}
         self.closed = False
+        self.broken = 0  # the site's answer broke off: its status, or 502
 
     def close(self) -> None:
         self.closed = True
@@ -230,18 +234,33 @@ class Relay:
         try:
             r = self._open({**self.headers, **({"Range": asked} if asked else {})})
         except Refused as e:
+            self.broken = e.status
             return h.send_error(e.status)
+
+        def read() -> bytes:
+            nonlocal left
+            try:
+                got = r.read(65536)
+            except Exception as e:  # noqa: BLE001
+                self.broken = _status(e)
+                raise
+            left -= len(got)
+            if not got and left > 0:  # it ended early without saying so
+                self.broken = 502
+            return got
+        size = r.headers.get("Content-Length") or ""
+        left = int(size) if size.isdigit() else 0
         try:
-            data = r.read(65536)
+            data = read()
             if data.lstrip(b"\xef\xbb\xbf").startswith(b"#EXTM3U"):
-                while more := r.read(65536):
+                while more := read():
                     data += more
                 text = self._playlist(data.decode("utf-8-sig", "replace"), getattr(r, "url", None) or self.url)
                 return self._send(h, 200, {"Content-Type": "application/vnd.apple.mpegurl"}, text.encode())
             keep = ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges")
             self._send(h, r.status, {k: r.headers.get(k) for k in keep if r.headers.get(k)}, data, whole=False)
             while data and not self.closed:
-                data = r.read(65536)
+                data = read()
                 h.wfile.write(data)
         except Exception:  # noqa: BLE001 - ffmpeg hung up, or the site did: ffmpeg sees that bytes are missing
             pass
@@ -259,7 +278,12 @@ class Relay:
     def _playlist(self, text: str, base: str) -> str:
         def local(address: str) -> str:
             url = urljoin(base, address)
-            return self.server.relay(url, self.headers, self.open_url) if re.match(r"https?://", url, re.I) else address
+            if not re.match(r"https?://", url, re.I):
+                return address
+            # A sign-in is for the site it was given for. (open_url adds the cookies meant for the other one.)
+            headers = self.headers if urlsplit(url)[:2] == urlsplit(self.url)[:2] else {
+                k: v for k, v in self.headers.items() if k.lower() not in SECRET}
+            return self.server.relay(url, headers, self.open_url)
         return "\n".join(re.sub(r'URI="([^"]+)"', lambda m: f'URI="{local(m.group(1))}"', line)
                          if line.startswith("#") else local(line.strip()) if line.strip() else ""
                          for line in text.splitlines()) + "\n"
@@ -291,6 +315,13 @@ class Server:
         self._http.daemon_threads = True
         self._http.handle_error = lambda *a: None
         threading.Thread(target=self._http.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
+
+    def broken(self) -> int:
+        """Whether an answer to ffmpeg broke off since the last time this was asked: its status, or 0."""
+        found = 0
+        for s in list(self._streams.values()):
+            found, s.broken = found or s.broken, 0
+        return found
 
     def relay(self, url: str, headers: Optional[dict], open_url: Callable) -> str:
         """A local address for one that needs cookies."""

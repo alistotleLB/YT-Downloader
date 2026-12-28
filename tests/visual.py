@@ -569,6 +569,20 @@ def inside(argv) -> int:
         shot("44c", "whole-small-window")
         a.geometry("1320x840")
         settle(0.5)
+        a._set_part_mode(True)  # read again as a video that no longer has the chosen part: Add waits
+        before = a.info
+        a.time_vars["in"].set("4:00")
+        a.time_vars["out"].set("5:00")
+        assert a._take_times()
+        a._show_info(a.info_url, {**before, "duration": 30}, None)
+        a._download()
+        settle(0.4)
+        shot("49", "part-gone-past-end")
+        a._show_info(a.info_url, {**before, "live": True}, None)  # and as one that can't be cut at all
+        settle(0.4)
+        shot("49b", "part-gone-no-cut")
+        a._switch_part(False)
+        a._show_info(a.info_url, before, None)
         a.time_vars["in"].set("4:75")
         a._set_part_mode(True)
         a.time_vars["in"].set("4:75")

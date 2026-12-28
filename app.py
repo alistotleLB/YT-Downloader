@@ -50,6 +50,7 @@ from PIL import Image
 import appinfo
 import engine
 import parts as parts_mod
+import winjob
 from engine import Job, Options
 
 LOOKUP_TIMEOUT = 60  # seconds before a lookup is abandoned
@@ -1103,6 +1104,10 @@ def describe_finished(o: Options, detail: str, filepath) -> str:
 LEFT_W = 400  # the New download panel
 READ_FIRST = "Reading the new link first. Then choose the part."
 READ_AGAIN = "Reading the video again. Your parts stay."
+# The video was read again and the chosen parts no longer exist on it: Add to queue waits for the user.
+PARTS_NO_CUT = "This video can't be cut as it was read now. Click Whole video to add all of it."
+PARTS_PAST_END = "Your parts are past the end of the video now. Choose new ones, or click Whole video."
+PARTS_AGAIN = "Choose your parts again, or click Whole video."
 TITLE_BAR = 32  # Windows' title bar, in customtkinter's units
 COMPACT_SAVES = 80  # more than the tight spacing ever gains (54 to 58), or it would flip back and forth
 PREVIEW_W = LEFT_W - 40
@@ -1830,8 +1835,8 @@ class AboutWindow(ctk.CTkToplevel):
             button, notes = ("Try again", a._download_update), True
         elif upd[0] == "available":
             page = upd[2]
-            if INSTALLED and a.app_release.get("setup_url"):
-                text, color = f"Version {upd[1]} is out.", AMBER
+            if INSTALLED and a.app_release.get("setup_url") and a.app_release.get("digest"):
+                text, color = f"Version {upd[1]} is out.", AMBER  # being fetched
             elif INSTALLED:
                 text, color = f"Version {upd[1]} is out.", AMBER
                 button = (f"Get {upd[1]}", lambda: webbrowser.open(page))
@@ -1916,6 +1921,8 @@ class App(ctk.CTk):
         self._thumb_ref = None
         self._added, self._added_at = None, 0.0  # what was last added to the queue, see _choice
         self._want_part = None  # a link whose timeline opens as soon as it was read
+        self._parts_gone = ""  # why Add to queue waits after a new read took the parts away (see PARTS_…)
+        self._info_token = 0  # the lookup whose answer is on screen: only its picture goes into the preview
         self._lookup_url = None  # the link of the lookup that is running or was made for the text in the box
         self._hand_pick = None  # (resolution, format family) chosen by hand, kept when the video is read again
         self._left_top = 0  # how far the left panel is scrolled, in pixels (only in a short window)
@@ -2364,10 +2371,12 @@ class App(ctk.CTk):
 
     def _paint_part_switch(self):
         can = self._parts_possible()
+        gone = bool(self._parts_gone)  # Part of it stays chosen, and Whole video is the way out of it
         for on, b in self.part_btns.items():
-            chosen = on == self.part_on
+            chosen = on == (self.part_on or gone)
             b.configure(fg_color=(ACCENT if can else CARD2) if chosen else "transparent",
-                        hover_color=ACCENT_HOVER if chosen else BORDER, state="normal" if can else "disabled",
+                        hover_color=ACCENT_HOVER if chosen else BORDER,
+                        state="normal" if can or gone and not on else "disabled",
                         text_color=(ON_ACCENT if can else MUTED) if chosen else TEXT, text_color_disabled=MUTED,
                         font=font(14, "bold") if chosen and can else font(14))
 
@@ -2375,6 +2384,10 @@ class App(ctk.CTk):
         """Whole video / Part of it, chosen by hand."""
         if not on:
             self._want_part = None  # the whole video is wanted, so Add to queue needn't wait for a timeline
+            if self._parts_gone:
+                self._parts_gone = ""
+                self._paint_part_switch()
+                self._show_ready()
         self._set_part_mode(on)
 
     def _set_part_mode(self, on: bool):
@@ -2415,6 +2428,7 @@ class App(ctk.CTk):
         if self.frames is not None:
             self.frames.close()
         self.frames = None
+        self._parts_gone = ""
         self._set_part_mode(False)
         self.parts = []
         self.timeline.load(0.0, self.parts, None)
@@ -2422,6 +2436,8 @@ class App(ctk.CTk):
 
     def _part_moved(self, what: str):
         """The timeline changed a part ("in", "out", "move") or another one was chosen ("choose")."""
+        if what != "choose":
+            self._parts_gone = ""  # the user's own parts again
         self._paint_parts()
         a, b = self.parts[self.timeline.active]
         out = self.timeline.handle == "out"
@@ -2582,6 +2598,10 @@ class App(ctk.CTk):
     def _show_ready(self):
         """'Ready to download · about 200 MB', or what is selected and about how large that is."""
         if not self.info or self.info.get("problem") or self.info.get("is_playlist"):
+            return
+        if self._parts_gone:  # not "ready": Add to queue waits
+            self._set_state("⚠ " + self._parts_gone, AMBER)
+            self._ready_shown = True
             return
         size, dur = self._size_now(), self._length()
         about = f"  ·  about {engine.fmt_size(size)}" if size else ""
@@ -2994,6 +3014,7 @@ class App(ctk.CTk):
             o.merge = v.get("merge")
             o.height = v.get("height")
             o.family = v.get("family")
+            o.fps, o.hdr = int(v.get("fps") or 0), bool(v.get("hdr"))
         return o
 
     def _collect_base(self) -> Options:
@@ -3305,6 +3326,7 @@ class App(ctk.CTk):
 
     def _schedule_fetch_now(self):
         self._last_text = self._url_text()  # one lookup: the next look at the box must not start another
+        self.fetch_token += 1  # an answer still on its way belongs to what was there before
         if self._debounce:
             self.after_cancel(self._debounce)
         self._debounce = self.after(10, self._start_fetch)
@@ -3355,6 +3377,8 @@ class App(ctk.CTk):
             LOG.error("thumbnail reset failed:\n%s", traceback.format_exc())
 
     def _start_fetch(self):
+        if self._debounce:  # called straight (a held lookup let go) while a timer still waits: one lookup
+            self.after_cancel(self._debounce)
         self._debounce = None
         self.fetch_token += 1  # first, so an older lookup that is only just starting gives up by itself
         self._kill_probes()
@@ -3406,7 +3430,7 @@ class App(ctk.CTk):
                         img = engine.prepare_thumbnail(engine.fetch_thumbnail(info["thumbnail"]), size=(384, 216))
                     except Exception as e:  # noqa: BLE001 - the preview is optional
                         LOG.info("lookup #%d: no preview picture (%s)", token, e)
-                    self.events.put(("info_pic", url, img))
+                    self.events.put(("info_pic", token, url, img))
             except _Superseded:
                 LOG.info("lookup #%d superseded by a newer one", token)
             except Exception as e:  # noqa: BLE001
@@ -3432,6 +3456,9 @@ class App(ctk.CTk):
             # Start and register under one lock, so a newer lookup (or quitting) can't miss this one.
             with self._probe_lock:
                 if token != self.fetch_token or self._closing:
+                    raise _Superseded()
+                if not self.engine_free.is_set():  # the update began a moment ago: looked up when it's done
+                    self._held_lookup = True
                     raise _Superseded()
                 proc = engine.start_helper(args, stdout=subprocess.DEVNULL)
                 self._probes[token] = proc
@@ -3480,7 +3507,7 @@ class App(ctk.CTk):
         if kept and img is None:
             img = self._preview_img  # the same video: its picture stays until the new one is in
         self._drop_parts()
-        self.info, self.info_url = info, url
+        self.info, self.info_url, self._info_token = info, url, self.fetch_token
         self._paint_part_switch()
         self.last_report = info
         self.title_var.set(info["title"])
@@ -3516,8 +3543,11 @@ class App(ctk.CTk):
         if self.info is None or self.info_url != url:
             return None
         typed = self.title_var.get()
+        now = self.parts[self.timeline.active] if self.part_on else []
         return {"part_on": self.part_on, "parts": [list(p) for p in self.parts], "duration": self._length(),
-                "active": self.timeline.active, "version": self._hand_pick,
+                "active": self.timeline.active, "version": self._hand_pick, "gone": bool(self._parts_gone),
+                "typing": {w: self.time_vars[w].get() for w, sec in zip(("in", "out"), now)  # not used yet
+                           if self.time_vars[w].get().strip() != parts_mod.fmt_time(sec)},
                 "title": typed if typed != self.info.get("title") else None}
 
     def _restore_choices(self, kept) -> Optional[str]:
@@ -3529,31 +3559,45 @@ class App(ctk.CTk):
             same = self.versions.get(res)
             if same:
                 self._pick_version(next((v for v in same if v["family"] == family), same[0]))
-        old, dur = kept["parts"], self._length()
-        if not old:
+        old, dur, gone = kept["parts"], self._length(), kept["gone"]
+        if not old and not gone:
             return None
         if not self._parts_possible():
-            return "Your parts can't be used on the video as it was read now." if kept["part_on"] else None
-        was_whole = parts_mod.is_whole(old, kept["duration"])
+            return self._lose_parts(PARTS_NO_CUT) if kept["part_on"] or gone else None
+        was_whole = bool(old) and parts_mod.is_whole(old, kept["duration"])
         self.parts = [[0.0, dur]] if was_whole else parts_mod.clean(old, dur)
+        if gone or kept["part_on"] and not self.parts:
+            # Nothing the user chose is left: the timeline shows the whole video, and Add to queue waits.
+            self.parts = []
+            self._set_part_mode(True)
+            return self._lose_parts(PARTS_AGAIN if gone else PARTS_PAST_END)
         lost = not was_whole and (len(self.parts) != len(old)
                                   or any(abs(a - b) > 0.5 for p, q in zip(old, self.parts) for a, b in zip(p, q)))
         self.timeline.active, self.timeline.handle = max(0, min(kept["active"], len(self.parts) - 1)), "in"
         if kept["part_on"]:
             self._set_part_mode(True)
+            for which, text in kept["typing"].items():  # typed but not used yet: back in its box, for Add
+                self.time_vars[which].set(text)
+                self.time_entries[which].icursor("end")
         self._want_part = None  # it has its timeline back (or the user chose Whole video meanwhile)
         return "The video's length changed, so check your parts." if lost else None
 
-    def _picture_arrived(self, url, img):
-        """The preview picture, some time after the rest: for the video if it is still the one on screen, and
-        for any row that was added meanwhile."""
+    def _lose_parts(self, why: str) -> str:
+        """Part of it stays chosen without parts of the user's own: held until they choose, or take it all."""
+        self._parts_gone, self._want_part = why, None
+        self._paint_part_switch()
+        return why
+
+    def _picture_arrived(self, token, url, img):
+        """The preview picture, some time after the rest: for the video if its answer is still the one on screen,
+        and for any row that was added meanwhile."""
         if img is not None:
             for row in self.rows.values():
                 if row.job.url == url and row.thumb_img is None:
                     row.thumb_url_seen = True
                     row.set_picture(img)
                     self._queue_changed()
-        if url != self.info_url:
+        if url != self.info_url or token != self._info_token:
             return
         if img is not None:
             self._preview_img = img
@@ -3620,7 +3664,7 @@ class App(ctk.CTk):
         if problem:
             self._answer("⚠ " + problem, AMBER)
             return
-        if not known and self.part_on or self._want_part == url:
+        if not known and (self.part_on or self._parts_gone) or self._want_part == url:
             # Another link was just typed (the timeline is still the old video's), or this one is being read and
             # parts were chosen for it.
             if self._want_part != url:
@@ -3630,6 +3674,9 @@ class App(ctk.CTk):
             return
         if known and not self._take_times():
             self._reveal(self.state_row)
+            return
+        if known and self._parts_gone:  # (after _take_times: a time just typed is a choice)
+            self._answer("⚠ " + self._parts_gone, AMBER)
             return
         opts = self._collect_options(use_versions=known)
         if known and self.info.get("is_playlist"):
@@ -4402,9 +4449,6 @@ class App(ctk.CTk):
                 self.events.put(("app_latest", seq, None, None, str(e)))
                 return
             newer = bool(r["version"]) and appinfo.is_newer(r["version"], APP_VERSION)
-            if INSTALLED:  # earlier updates' installers, about 90 MB each
-                temp = tempfile.gettempdir()
-                appinfo.remove_old_installers(temp, appinfo.installer_path(temp, r["version"]) if newer else None)
             if newer:
                 r["changes"] = appinfo.release_changes(GITHUB_REPO, r, APP_VERSION)
             self.events.put(("app_latest", seq, r["version"], r["page"], None, r["setup_url"], r["notes"], r))
@@ -4421,26 +4465,38 @@ class App(ctk.CTk):
             self.app_update = ("available", version, page)
             self.app_release = {**(more or {}), "version": version, "setup_url": setup_url,
                                 "notes": list(notes or [])}
+            # What was fetched stays only while the release still offers that very file: same version, asset
+            # and checksum. Without a checksum nothing is fetched or started: About offers the release page.
+            digest = self.app_release.get("digest")
             dl = self.app_dl
-            same = (dl[0] != "idle" and dl[1] == version
-                    and self.app_dl_release.get("digest") == self.app_release.get("digest"))
-            if dl[0] != "idle" and dl[1] != version:
-                self._drop_download()  # it belongs to an older release
-            if same and setup_url:
+            same = bool(dl[0] != "idle" and dl[1] == version and setup_url and digest
+                        and self.app_dl_release.get("digest") == digest)
+            if same:
                 self.app_dl_release = dict(self.app_release)
+            elif dl[0] != "idle":
+                self._drop_download()
             # A damaged download isn't fetched again by itself, only with "Try again".
             done = same and (dl[0] in ("downloading", "ready") or (dl[0] == "failed" and dl[2] == "damaged"))
-            if INSTALLED and setup_url and not done:
+            if INSTALLED and setup_url and digest and not done:
                 self._download_update()
         else:  # nothing newer than this copy (any more)
             self.app_update = ("current",)
             self.app_release = {}
             self._drop_download()
+        # Earlier updates' installers, about 90 MB each. Only here, by an answer that counts: a late, older
+        # check must not remove what a newer one just fetched.
+        if INSTALLED and version is not None and not self._closing:
+            temp = tempfile.gettempdir()
+            newer = self.app_update[0] == "available"
+            appinfo.remove_old_installers(temp, appinfo.installer_path(temp, version) if newer else None)
         self._render_engine()
 
     # ------------------------------------------- app updates (installed) --- #
+    _dl_lock = threading.Lock()  # around _dl_token and around putting a finished installer in its place
+
     def _drop_download(self):
-        self._dl_token += 1
+        with self._dl_lock:
+            self._dl_token += 1
         self.app_dl, self.app_dl_release = ("idle",), {}
 
     def _download_update(self):
@@ -4448,11 +4504,12 @@ class App(ctk.CTk):
         release = dict(self.app_release)
         v, url = release.get("version"), release.get("setup_url")
         digest, size = release.get("digest"), release.get("size")
-        if not v or not url or (self.app_dl[0] == "downloading" and self.app_dl[1] == v
+        if not v or not url or not digest or (self.app_dl[0] == "downloading" and self.app_dl[1] == v
                                 and self.app_dl_release.get("digest") == digest):
             return
-        self._dl_token += 1
-        token = self._dl_token
+        with self._dl_lock:
+            self._dl_token += 1
+            token = self._dl_token
         dest = appinfo.installer_path(tempfile.gettempdir(), v)
         self.app_dl, self.app_dl_release = ("downloading", v, None), release
         self._render_engine()
@@ -4466,13 +4523,19 @@ class App(ctk.CTk):
                 last[0] = now
                 self.events.put(("app_dl", token, "downloading", v, frac))
 
+        def publish(part, path):
+            with self._dl_lock:  # no newer download can take over between this look and the swap
+                if token != self._dl_token:
+                    raise appinfo.Superseded()
+                os.replace(part, path)
+
         def work():
             try:
                 if appinfo.verify_installer(dest, digest, size):  # fetched at an earlier start
                     LOG.info("app update %s is already downloaded", v)
                 else:
                     LOG.info("downloading app update %s", v)
-                    appinfo.download_file(url, dest, progress, digest=digest, size=size)
+                    appinfo.download_file(url, dest, progress, digest=digest, size=size, publish=publish)
                 self.events.put(("app_dl", token, "ready", v, dest))
             except appinfo.Superseded:
                 LOG.info("app update %s: stopped, a newer download took over", v)
@@ -4567,19 +4630,19 @@ class App(ctk.CTk):
             self._render_engine()
             self.open_about()
             return
-        try:
-            # /UPDATE: the installer skips its welcome page, waits for this window to close, installs over
-            # this copy and opens the new version. Started on its own so it outlives this process.
-            subprocess.Popen([path, "/UPDATE"], close_fds=True,
-                             creationflags=getattr(subprocess, "DETACHED_PROCESS", 0)
-                             | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
-        except OSError as e:
-            LOG.warning("could not start the installer: %s", e)
-            self.app_dl = ("failed", v, str(e))
-            self._render_engine()
-            return
-        LOG.info("restarting to update to %s", v)
-        self._quit_now()
+        def start():
+            try:
+                # /UPDATE: the installer skips its welcome page, waits for this window to close, installs over
+                # this copy and opens the new version. Started on its own so it outlives this process. One string,
+                # not a list: /D= (this copy's folder) has to come last and without quotes, spaces and all.
+                subprocess.Popen(f'"{path}" /UPDATE /D={APP_DIR}', close_fds=True,
+                                 creationflags=getattr(subprocess, "DETACHED_PROCESS", 0)
+                                 | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+                LOG.info("restarting to update to %s", v)
+            except OSError as e:
+                LOG.warning("could not start the installer: %s", e)
+
+        self._quit_now(then=start)  # downloads are stopped and the list saved first
 
     def _engine_checked(self, latest, err):
         if self.engine_state == "updating":
@@ -4612,7 +4675,8 @@ class App(ctk.CTk):
         self._set_state("The video is looked up when the engine update is done.", ACCENT)
 
     def _release_engine(self):
-        self.engine_free.set()
+        with self._probe_lock:
+            self.engine_free.set()
         if self.p_state.cget("text") == HELD_DOWNLOAD:
             self._set_state("")
         if self._held_lookup:
@@ -4627,25 +4691,44 @@ class App(ctk.CTk):
             self._render_engine()
             return
         self._set_engine("updating")
-        lookups = list(self._probes.values())
-        self.engine_free.clear()
+        with self._probe_lock:  # the lock a lookup starts under: none can slip in after this
+            self.engine_free.clear()
+            lookups = list(self._probes.values())
         url = engine.extract_url(self._url_text())
-        if url and url != self.info_url:  # being looked up, or about to be: stopped, and done again afterwards
+        # A link being looked up or read again, or about to be: stopped, and done again afterwards.
+        if lookups or (url and url != self.info_url):
             self._start_fetch()
         py = sys.executable
-        # run.bat then looks the environment over at its next start, also if this is stopped halfway.
-        appinfo.forget_setup(sys.prefix)
 
         def work():
+            # run.bat holds the same lock: never two of us changing .venv at once.
+            lock = appinfo.lock_setup(sys.prefix)
+            if lock is None:
+                why = "another setup or update of YT Downloader is running. Try again when it's done."
+                self.events.put(("update", False, why, None))
+                return
+            try:
+                update()
+            finally:
+                appinfo.unlock_setup(lock)
+
+        def update():
             no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             why = ""
             try:
-                for proc in lookups:
-                    proc.wait(15)
-                r = subprocess.run([py, "-m", "pip", "install", "-U", "-q", "yt-dlp[default]", "deno"],
-                                   capture_output=True, text=True, timeout=300, creationflags=no_window)
-                if r.returncode != 0:
-                    why = (r.stderr.strip().splitlines() or ["unknown reason"])[-1][:160]
+                if not all([engine.kill_tree(p) or p.poll() is not None for p in lookups]):  # or gone already
+                    raise RuntimeError("a lookup didn't stop. Try again in a moment.")
+                # In a job object: pip can't go on after this app is gone. run.bat then repairs what's half done.
+                pip = winjob.start([py, "-m", "pip", "install", "-U", "-q", "yt-dlp[default]", "deno"],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace",
+                                   creationflags=no_window)
+                try:
+                    err = pip.communicate(timeout=300)[1]
+                except subprocess.TimeoutExpired:
+                    engine.kill_tree(pip)
+                    raise
+                if pip.returncode != 0:
+                    why = (err.strip().splitlines() or ["unknown reason"])[-1][:160]
             except Exception as e:  # noqa: BLE001
                 why = str(e)
             try:

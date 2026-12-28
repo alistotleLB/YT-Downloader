@@ -492,6 +492,78 @@ def read_again_keeps_choices(t):
 
 
 @check
+def read_again_loses_the_parts(t):
+    """A video read again that no longer has any of the chosen parts, or can't be cut at all: Part of it stays
+    on and Add to queue waits for new parts or a click on Whole video. It never takes the whole video by itself."""
+    t.engine.JobProcess = Held
+    a = t.start()
+    answer = {**info(1080), "duration": 600}
+    a._probe = lambda *_: dict(answer)
+
+    def read_again(**k):
+        old = a.info
+        answer.update(k)
+        a._signin_changed()
+        t.wait("the video read again", lambda: a.info is not old)
+        t.settle(0.3)
+
+    def held(why):
+        a._download()
+        t.settle(0.2)
+        assert not a.rows, f"{why}: queued {[r.job.opts.parts for r in a.rows.values()]}"
+        said = a.p_state.cget("text")
+        assert "Whole video" in said, (why, said)
+
+    pasted(t, **answer)
+    a._set_part_mode(True)
+    a.time_vars["in"].set("1:00"), a.time_vars["out"].set("2:00")
+    a._take_times()
+    read_again(duration=30)  # both ends are past it now
+    assert a.part_on, "Part of it was switched off"
+    held("no part left")
+    read_again()  # read once more: the range shown now is not one the user chose
+    held("read a second time")
+    a.time_vars["in"].set("0:05"), a.time_vars["out"].set("0:20")
+    a._download()
+    assert [r.job.opts.parts for r in a.rows.values()] == [[[5, 20]]], a.p_state.cget("text")
+
+    a.rows.clear()
+    read_again(duration=600, live=True)  # can't be cut at all
+    assert str(a.part_btns[True].cget("fg_color")) != "transparent", "Part of it no longer shows as chosen"
+    assert a.part_btns[False].cget("state") == "normal", "Whole video can't be clicked"
+    held("can't be cut")
+    a.part_btns[False].invoke()
+    assert str(a.part_btns[True].cget("fg_color")) == "transparent" and "Ready" in a.p_state.cget("text")
+    a._download()
+    assert [r.job.opts.parts for r in a.rows.values()] == [[]], a.p_state.cget("text")
+
+
+@check
+def typed_time_survives_a_new_read(t):
+    """A time typed but not used yet is still there when the video has been read again."""
+    t.engine.JobProcess = Held
+    a = t.start()
+    go = threading.Event()
+
+    def probe(*_):
+        go.wait(20)
+        return {**info(1080), "duration": 600}
+    a._probe = probe
+    pasted(t, duration=600)
+    a._set_part_mode(True)
+    old = a.info
+    a._signin_changed()
+    t.settle(0.2)
+    a.time_vars["in"].set("1:00")  # still in its box when the answer comes
+    go.set()
+    t.wait("the video read again", lambda: a.info is not old)
+    t.settle(0.2)
+    assert a.time_vars["in"].get() == "1:00", a.time_vars["in"].get()
+    a._download()
+    assert [r.job.opts.parts for r in a.rows.values()] == [[[60, 600]]], a.p_state.cget("text")
+
+
+@check
 def panel_settles(t):
     """No window height makes the left panel switch back and forth between its two spacings."""
     a = t.start()
@@ -892,6 +964,7 @@ def update_damaged(t):
     the file is checked once more before it is started."""
     a, answer, fetched = installed_copy(t)
     started = []
+    a._quit_now = lambda then=None: then()  # what the real one does, without ending the test
 
     def popen(cmd, **k):
         started.append(cmd)
@@ -920,8 +993,56 @@ def update_damaged(t):
     a.about.app_upd_btn.invoke()  # Try again
     t.wait("the new download", lambda: a.app_dl[0] == "ready")
     a._run_update()
-    assert len(started) == 1 and started[0][1] == "/UPDATE", started
+    assert len(started) == 1 and "/UPDATE" in started[0], started
     t.app.subprocess.Popen = real_popen
+
+
+@check
+def restart_starts_installer_last(t):
+    """Restart to update: downloads are stopped and the list saved (_quit_now) before the installer starts, and
+    it is told this copy's folder as its last, unquoted argument, as NSIS wants."""
+    a, answer, fetched = installed_copy(t)
+    answer[0] = release(t, "9.0.0")
+    check_for_update(t)
+    started, later = [], []
+    real_popen, t.app.subprocess.Popen = t.app.subprocess.Popen, lambda cmd, **k: started.append(cmd)
+    a._quit_now = lambda then=None: later.append(then)
+    t.app.APP_DIR = t.path("Some folder (x86)")
+    a.restart_to_update()
+    t.settle(0.3)
+    t.app.subprocess.Popen = real_popen
+    assert len(later) == 1 and later[0] and not started, ("started before the app was closed", started, later)
+    t.app.subprocess.Popen = lambda cmd, **k: started.append(cmd)
+    later[0]()
+    t.app.subprocess.Popen = real_popen
+    assert started == [f'"{a.app_dl[2]}" /UPDATE /D={t.app.APP_DIR}'], started
+
+
+@check
+def update_needs_checksum(t):
+    """A release GitHub gives no checksum for, or whose installer is taken down, is never fetched, reused or
+    started: About offers the release page instead."""
+    a, answer, fetched = installed_copy(t)
+
+    def offered(release_):
+        answer[0] = release_
+        check_for_update(t)
+        btn = a.about.app_upd_btn
+        assert a.app_dl == ("idle",) and btn.winfo_manager() and btn.cget("text") == "Get 9.0.0", (
+            a.app_dl, a.about.app_upd_lbl.cget("text"), btn.winfo_manager() and btn.cget("text"))
+
+    good = release(t, "9.0.0")
+    shutil.copy(t.path("asset-9.0.0.bin"), t.path("YT-Downloader-Setup-9.0.0.exe"))  # as if fetched earlier
+    offered(dict(good, digest=None))
+    assert fetched == [], fetched
+    answer[0] = good
+    check_for_update(t)
+    assert a.app_dl[:2] == ("ready", "9.0.0"), a.app_dl
+    offered(dict(good, setup_url=None, digest=None, size=None))  # the installer is taken off the release
+    answer[0] = good
+    check_for_update(t)
+    assert a.app_dl[:2] == ("ready", "9.0.0"), a.app_dl
+    offered(dict(good, digest=None))  # now without a checksum
 
 
 @check
@@ -984,6 +1105,67 @@ def update_follows_releases(t):
     t.wait("the old one to end", lambda: late)
     t.settle(0.5)
     assert late == ["stopped"] and a.app_dl[:2] == ("ready", "9.3.0"), (late, a.app_dl)
+
+
+@check
+def update_late_answers(t):
+    """What was overtaken changes nothing on disk: an older check that ends late removes no installer, and an
+    older download that is past its last progress report does not replace the newer file."""
+    import hashlib
+
+    import appinfo
+
+    a, answer, fetched = installed_copy(t)
+    newest = appinfo.latest_app_release_info
+    hold, asked = threading.Event(), []
+
+    def first_is_slow(repo, timeout=10):
+        r = newest(repo)
+        asked.append(r["version"])
+        if len(asked) == 1:
+            hold.wait(30)
+        return r
+    appinfo.latest_app_release_info = first_is_slow
+    answer[0] = release(t, "9.2.0")
+    a.check_app()
+    t.wait("the first check", lambda: asked)
+    answer[0] = release(t, "9.3.0")
+    check_for_update(t)
+    assert a.app_dl[:2] == ("ready", "9.3.0"), a.app_dl
+    hold.set()
+    t.settle(1.0)
+    assert installers(t) == ["YT-Downloader-Setup-9.3.0.exe"], installers(t)
+
+    # The same version published twice: the first file is still being checked when the second one is in place.
+    appinfo.latest_app_release_info = newest
+    first = release(t, "9.4.0")
+    body = b"MZ" + b"second" + bytes(1_100_000)
+    with open(t.path("second.bin"), "wb") as f:
+        f.write(body)
+    second = dict(first, setup_url=first["setup_url"].replace("asset-9.4.0.bin", "second.bin"), size=len(body),
+                  digest="sha256:" + hashlib.sha256(body).hexdigest())
+    check, hold, checking, over = appinfo._check_installer, threading.Event(), [], []
+
+    def slow_check(path, digest, size):
+        check(path, digest, size)
+        if path.endswith(".part") and digest == first["digest"]:
+            checking.append(path)
+            hold.wait(30)
+            over.append(path)
+    appinfo._check_installer = slow_check
+    answer[0] = first
+    a.check_app()
+    t.wait("the first file", lambda: checking)
+    answer[0] = second
+    a.check_app()
+    t.wait("the second", lambda: a.app_dl[:2] == ("ready", "9.4.0"))
+    hold.set()
+    t.wait("the first to end", lambda: over)
+    t.settle(0.5)
+    appinfo._check_installer = check
+    with open(a.app_dl[2], "rb") as f:
+        assert f.read() == body, "the older download replaced the newer file"
+    assert installers(t) == ["YT-Downloader-Setup-9.4.0.exe"], installers(t)
 
 
 @check
@@ -1100,6 +1282,36 @@ def preview_picture_late(t):
 
 
 @check
+def newer_picture_stays(t):
+    """Two readings of the same video: the first one's picture, arriving late, doesn't replace the second's."""
+    import io
+    from PIL import Image
+    a = t.start()
+    go, came, colour = threading.Event(), [], ["red"]
+
+    def fetch(url):
+        name = url.rsplit("/", 1)[1]
+        if name == "red":
+            go.wait(20)
+        b = io.BytesIO()
+        Image.new("RGB", (64, 36), name).save(b, "PNG")
+        came.append(name)
+        return b.getvalue()
+    t.engine.fetch_thumbnail = fetch
+    a._probe = lambda *_: {**info(1080), "duration": 600, "thumbnail": "https://i.example/" + colour[0]}
+    shown = lambda: a._preview_img.convert("RGB").getpixel((a._preview_img.width // 2, a._preview_img.height // 2))
+    a._set_url_text(URL)
+    t.wait("the first details", lambda: a.info is not None)
+    colour[0], old = "blue", a.info
+    a._signin_changed()
+    t.wait("the second picture", lambda: a.info is not old and a._preview_img is not None)
+    go.set()
+    t.wait("the first picture", lambda: "red" in came)
+    t.settle(0.8)
+    assert shown()[2] > 200 > shown()[0], f"the older picture replaced the newer one: {shown()}"
+
+
+@check
 def part_quit(t):
     """A part that is running at Quit starts over next time, with nothing of it left on the disk."""
     t.engine.JobProcess = Held
@@ -1178,16 +1390,13 @@ def engine_update_holds_work(t):
     import appinfo
     t.engine.JobProcess = Held
     a = t.start()
-    sys.prefix = t.data  # stands in for run.bat's .venv
-    t.write(getattr(appinfo, "SETUP_MARK", "setup-done.txt"), "x")
+    sys.prefix = os.path.join(t.data, ".venv")  # stands in for run.bat's .venv
     pip_may_end, loads, looked_up = threading.Event(), [True], []
+    pips = fake_pip(t, pip_may_end)
     real_run = t.app.subprocess.run
 
     def fake_run(cmd, *args, **k):
         done = lambda code, out="", err="": t.app.subprocess.CompletedProcess(cmd, code, out, err)
-        if "pip" in cmd:
-            pip_may_end.wait(30)
-            return done(0)
         if len(cmd) > 2 and "yt_dlp" in str(cmd[2]):
             return done(0, "2099.1.1\n") if loads[0] else done(1, "", "ModuleNotFoundError: yt_dlp")
         return real_run(cmd, *args, **k)
@@ -1203,7 +1412,8 @@ def engine_update_holds_work(t):
     a._set_url_text(URL)
     a._last_text = URL
     a._update_engine()
-    assert not os.path.exists(t.path("setup-done.txt")), "quit now, and run.bat would trust a half update"
+    t.wait("pip", lambda: pips)
+    assert appinfo.lock_setup(sys.prefix) is None, "run.bat could change .venv at the same time"
     t.add("one")
     t.settle(0.5)
     assert not Held.runs, "a download started during the update"
@@ -1230,6 +1440,79 @@ def engine_update_holds_work(t):
                                                                                     a.engine_detail())
     t.add("two")
     t.wait("work to go on", lambda: len(Held.runs) == 2)
+    Held.runs[1].go.set()
+    t.wait("it to finish", lambda: t.rows()["two"] == "done")
+
+    # run.bat is setting up or updating: the app leaves .venv alone.
+    held, ran = appinfo.lock_setup(sys.prefix), len(pips)
+    a._update_engine()
+    t.wait("it to give up", lambda: a.engine_state != "updating")
+    appinfo.unlock_setup(held)
+    assert a.engine_state == "failed" and len(pips) == ran and "another" in a.engine_detail()[0], (
+        a.engine_state, len(pips), a.engine_detail())
+
+
+def fake_pip(t, may_end):
+    """pip as the app starts it (in a job object, so it ends with the app): waits for may_end, then succeeds."""
+    started = []
+
+    class Pip:
+        returncode = 0
+
+        def communicate(self, timeout=None):
+            may_end.wait(30)
+            return None, ""
+
+    def start(cmd, **kw):
+        assert "pip" in cmd, cmd
+        started.append(cmd)
+        return Pip()
+    t.app.winjob.start = start
+    return started
+
+
+@check
+def engine_update_stops_rereading(t):
+    """A video that is only being read again (same link) is stopped by the engine update too, and read afterwards;
+    a lookup that is just starting waits."""
+    a = t.start()
+    sys.prefix = os.path.join(t.data, ".venv")
+    pip_may_end, looked_up = threading.Event(), []
+    pips = fake_pip(t, pip_may_end)
+    real_run = t.app.subprocess.run
+    t.app.subprocess.run = lambda cmd, *args, **k: (
+        t.app.subprocess.CompletedProcess(cmd, 0, "2099.1.1\n", "") if "yt_dlp" in str(cmd[2:3])
+        else real_run(cmd, *args, **k))
+    a._set_url_text(URL)
+    a._last_text = URL
+    a._show_info(URL, info(720), None)
+    a._lookup_url = URL
+
+    def probe(token, url, playlist, cookies):
+        looked_up.append(url)
+        return info(720)
+    real_probe, a._probe = a._probe, probe
+    running = t.app.subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                                     creationflags=0x08000000)
+    a._probes[0] = running
+    a._update_engine()
+    t.wait("the re-read to be stopped", lambda: running.poll() is not None, 10)
+    t.wait("pip", lambda: pips, 10)
+    a._probes.clear()
+
+    helpers, start_helper = [], t.engine.start_helper
+    t.engine.start_helper = lambda *args, **k: helpers.append(args)
+    a._held_lookup = False
+    try:
+        real_probe(a.fetch_token, URL, False, None)  # admitted just before the update began
+        raise AssertionError("a lookup helper started during the update")
+    except t.app._Superseded:
+        pass
+    t.engine.start_helper = start_helper
+    assert not helpers and a._held_lookup, (helpers, a._held_lookup)
+    assert not looked_up, looked_up
+    pip_may_end.set()
+    t.wait("the video to be read again", lambda: looked_up == [URL])
 
 
 @check
@@ -1969,6 +2252,31 @@ def one_lookup(t):
 
 
 @check
+def held_lookup_once(t):
+    """A lookup held for an engine update, let go while the box's newest text still waits for its own: one lookup.
+    And a new sign-in disowns the answer that is on its way at once."""
+    a = t.start()
+    seen = []
+
+    def probe(token, url, *_):
+        seen.append(url)
+        return {**info(1080), "duration": 600}
+    a._probe = probe
+    a.engine_free.clear()
+    a._set_url_text(URL)
+    t.settle(1.0)
+    assert not seen, seen
+    a._set_url_text(URL + "b")
+    t.settle(0.2)  # seen in the box: its own lookup is half a second away
+    a._release_engine()
+    t.settle(1.5)
+    assert seen == [URL + "b"], f"looked up {seen}"
+    token = a.fetch_token
+    a._signin_changed()
+    assert a.fetch_token != token, "the answer for the old sign-in could still be shown"
+
+
+@check
 def refused_links(t):
     """What the engine turns away before a lookup is turned away here: channels, profiles and playlists."""
     a = t.start()
@@ -2175,15 +2483,15 @@ def subtitle_menu(t):
 def quit_right_after_cancel(t):
     """Step 1: Cancel, then Quit before the download has really stopped."""
     import procs
-    part = t.path("V [x].mp4")
-    code = ("import json, time; "
-            f"print(json.dumps(dict(status='downloading', progress=0.3, detail='x', file={part!r})), flush=True); "
-            "time.sleep(60)")
+    # Like the real helper: the download's own code is in the file's name.
+    code = ("import json, sys, time; tag = json.load(open(sys.argv[-1]))['opts']['tag']; "
+            f"f = {t.path('V [x ')!r} + tag + '].mp4'; open(f + '.part', 'w').close(); "
+            "print(json.dumps(dict(status='downloading', progress=0.3, detail='x', file=f)), flush=True); time.sleep(60)")
     t.engine.child_cmd = lambda: [sys.executable, "-c", code]
     t.start()
-    open(part + ".part", "w").close()
     row = t.add("V")
     t.wait("the download", lambda: row.status == "downloading")
+    assert os.path.exists(t.path(f"V [x {row.job.opts.tag}].mp4.part")) and row.job.opts.tag
     t.write("helper.json", procs.tree(next(iter(t.a.active.values())).proc.pid))
     t.a._cancel_row(row)
     t.a._quit_now()  # ends this process
@@ -2195,7 +2503,8 @@ def stayed_cancelled(t):
     t.engine.JobProcess = Held
     t.start()
     assert t.rows() == {"V": "cancelled"}, f"a cancelled download came back: {t.rows()}"
-    assert not left and not os.path.exists(t.path("V [x].mp4.part")), left
+    files = [f for f in os.listdir(t.path("")) if f.startswith("V [x")]
+    assert not left and not files, (left, files)
 
 
 CHECKS["quit_right_after_cancel"] += (stayed_cancelled,)

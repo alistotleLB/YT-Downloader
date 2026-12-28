@@ -16,3 +16,4 @@ crash.log
 queue.json
 queue.json.*
 thumbs/
+.venv.lock
