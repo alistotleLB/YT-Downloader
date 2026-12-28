@@ -476,6 +476,10 @@ class Frames:
     """The pictures of one video, loaded in the background. at() never waits: it gives the best picture loaded
     so far and asks for a better one; `ready` is called (from another thread) when something new arrived."""
 
+    # How many sheets are kept, the last used ones. A large one is about 2 MB, and a long video has hundreds. The
+    # strip shows fewer sheets at once than this; a smaller number would load them over and over.
+    KEEP = {"large": 24, "strip": 64}
+
     def __init__(self, info: dict, fetch: Callable[[str], bytes], ffmpeg: Optional[str],
                  ready: Callable[[], None]) -> None:
         self.boards = info.get("storyboard")
@@ -544,7 +548,7 @@ class Frames:
                         self._busy += 1
                         threading.Thread(target=self._load, daemon=True).start()
                 return None
-            sheet = self._sheets[key]
+            sheet = self._sheets[key] = self._sheets.pop(key)  # the last used one goes to the end
         if sheet is None:
             return None
         rows = max(1, sheet.height // b["h"])
@@ -580,6 +584,9 @@ class Frames:
             with self._lock:
                 self._sheets[key] = sheet
                 self._loading.discard(key)
+                same = [k for k in self._sheets if k[0] == key[0]]
+                for old in same[:-self.KEEP[key[0]]]:
+                    del self._sheets[old]
             if not self._closed:
                 self._ready()
 

@@ -2,6 +2,7 @@
 
     .venv\\Scripts\\python.exe tests\\visual.py              all screens -> dist\\visual\\NN-name.png
     .venv\\Scripts\\python.exe tests\\visual.py --only 03    one screen
+    .venv\\Scripts\\python.exe tests\\visual.py --screens    small and scaled screens -> screen-*.png
     .venv\\Scripts\\python.exe tests\\visual.py --exe        the built exe (build_exe.bat first): fresh
                                                       install, second start, first start after an update
     add --quiet to run on a separate, invisible Windows desktop instead (nothing appears at all)
@@ -16,7 +17,9 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes as W
+import glob
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -28,6 +31,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 OUT = os.path.join(ROOT, "dist", "visual")
 DESKTOP = "ytdl_quiet_test"
+SCREENS = ("1920x1080@125", "1920x1080@150", "1366x768@100", "1366x768@125", "2560x1440@150", "1280x720@100")
 
 u = ctypes.windll.user32
 k = ctypes.windll.kernel32
@@ -49,6 +53,9 @@ class _PI(ctypes.Structure):
 
 
 def outside(argv) -> int:
+    if "--screens" in argv:  # each screen is a start of its own, as on the real one
+        rest = [x for x in argv if x != "--screens"]
+        return max([outside(rest + ["--screen", s]) for s in SCREENS])
     os.makedirs(OUT, exist_ok=True)
     quiet = "--quiet" in argv
     hdesk = None
@@ -93,7 +100,7 @@ def outside(argv) -> int:
                 pass
         if (pid.value == pi.pid or pid.value in ours) and not stolen:
             stolen.append(time.time() - t0)
-        if time.time() - t0 > 180:
+        if time.time() - t0 > 420:
             k.TerminateProcess(pi.hp, 1)
             print("Timed out")
             break
@@ -118,6 +125,43 @@ def outside(argv) -> int:
 # --------------------------------------------------------------------------- #
 # Inside: drive the real app into each screen and capture it
 # --------------------------------------------------------------------------- #
+WRITTEN = ("settings.json", "queue.json", "crash.log", "YT Downloader.log")  # what the app writes next to itself
+
+
+def copy_built(src: str) -> str:
+    """The built app in a folder of its own: --exe starts that one, so the settings and list beside the real
+    one are never touched. Hard links, so nothing is written twice; what the app writes itself is left out."""
+    for old in glob.glob(os.path.join(tempfile.gettempdir(), "ytdl_exe_*")):  # left by a stopped run
+        pid = os.path.basename(old).split("_")[2]
+        h = k.OpenProcess(0x1000, False, int(pid)) if pid.isdigit() else 1
+        if h:
+            k.CloseHandle(h)
+        else:
+            remove_copy(old)
+    dst = tempfile.mkdtemp(prefix=f"ytdl_exe_{os.getpid()}_")
+    for folder, dirs, files in os.walk(src):
+        rel = os.path.relpath(folder, src)
+        if rel == ".":
+            dirs[:] = [d for d in dirs if d != "thumbs"]
+            files = [f for f in files if not f.startswith(WRITTEN)]
+        os.makedirs(os.path.join(dst, rel), exist_ok=True)
+        for name in files:
+            a, b = os.path.join(folder, name), os.path.join(dst, rel, name)
+            try:
+                os.link(a, b)
+            except OSError:  # another disk
+                shutil.copy2(a, b)
+    return dst
+
+
+def remove_copy(folder: str) -> None:
+    for _ in range(20):  # a program that was just ended can hold its files a moment longer
+        shutil.rmtree(folder, ignore_errors=True)
+        if not os.path.exists(folder):
+            return
+        time.sleep(0.25)
+
+
 def grab(win, path):
     from PIL import Image
 
@@ -126,23 +170,35 @@ def grab(win, path):
     r = W.RECT()
     u.GetWindowRect(hwnd, ctypes.byref(r))
     w, h = r.right - r.left, r.bottom - r.top
-    hdc = u.GetWindowDC(hwnd)
-    mdc = g.CreateCompatibleDC(hdc)
-    bmp = g.CreateCompatibleBitmap(hdc, w, h)
-    g.SelectObject(mdc, bmp)
-    u.PrintWindow(hwnd, mdc, 2)  # PW_RENDERFULLCONTENT
-
     class BIH(ctypes.Structure):
         _fields_ = [("s", W.DWORD), ("w", W.LONG), ("h", W.LONG), ("p", W.WORD), ("b", W.WORD),
                     ("c", W.DWORD), ("x1", W.DWORD), ("x2", W.LONG), ("x3", W.LONG), ("x4", W.DWORD),
                     ("x5", W.DWORD)]
     bi = BIH(ctypes.sizeof(BIH), w, -h, 1, 32, 0, 0, 0, 0, 0, 0)
     buf = ctypes.create_string_buffer(w * h * 4)
-    g.GetDIBits(mdc, bmp, 0, h, buf, ctypes.byref(bi), 0)
-    g.DeleteObject(bmp)
-    g.DeleteDC(mdc)
-    u.ReleaseDC(hwnd, hdc)
+    hdc = u.GetWindowDC(hwnd)
+    mdc = bmp = old = None
+    try:
+        mdc = g.CreateCompatibleDC(hdc)
+        bmp = g.CreateCompatibleBitmap(hdc, w, h)
+        old = g.SelectObject(mdc, bmp)
+        u.PrintWindow(hwnd, mdc, 2)  # PW_RENDERFULLCONTENT
+        g.SelectObject(mdc, old)  # Windows: a bitmap must not be selected while it is read or deleted
+        old = None
+        g.GetDIBits(mdc, bmp, 0, h, buf, ctypes.byref(bi), 0)
+    finally:
+        if old:
+            g.SelectObject(mdc, old)
+        if bmp:
+            g.DeleteObject(bmp)
+        if mdc:
+            g.DeleteDC(mdc)
+        u.ReleaseDC(hwnd, hdc)
     Image.frombuffer("RGBA", (w, h), buf, "raw", "BGRA", 0, 1).convert("RGB").save(path)
+
+
+class _Done(Exception):
+    pass
 
 
 def inside(argv) -> int:
@@ -150,17 +206,27 @@ def inside(argv) -> int:
     only = argv[argv.index("--only") + 1] if "--only" in argv else None
     sys.path.insert(0, ROOT)
     lines, errors = [], []
+    screen = argv[argv.index("--screen") + 1] if "--screen" in argv else None  # e.g. 1920x1080@150
     import app
     from engine import Job, Options
     from PIL import Image, ImageDraw
 
+    if screen:  # customtkinter's scaling and a work area without the taskbar stand in for that screen
+        import customtkinter as ctk
+        sw, sh, percent = (int(x) for x in screen.replace("@", "x").split("x"))
+        ctk.ScalingTracker.activate_high_dpi_awareness()
+        dpi = u.GetDpiForSystem() / 96
+        ctk.set_window_scaling(percent / 100 / dpi)
+        ctk.set_widget_scaling(percent / 100 / dpi)
+        app.App._work_area = lambda self: (0, 0, sw, sh - round(48 * percent / 100))
     a = app.App()
     a.unbind("<FocusIn>")  # don't pick up whatever link is on the real clipboard
     def no_lookup(*_):  # the links in these screens are made up: never ask the sites about them
         raise app._Superseded()
     a._probe = no_lookup
     a.report_callback_exception = lambda *e: errors.append("".join(traceback.format_exception(*e)))
-    a.geometry("1320x840+20+20")
+    if not screen:
+        a.geometry("1320x840+20+20")
     out_dir = os.path.join(os.environ.get("YTDL_TEST_DATA_DIR") or tempfile.gettempdir(), "downloads")
 
     def settle(sec=0.4):
@@ -191,6 +257,7 @@ def inside(argv) -> int:
         return r
 
     def preview():
+        a._reset_preview()  # another video: the same link again would keep what was chosen
         im = picture("#1d3b2a", "#2f5d3a", 440)
         info = {"title": "Night exterior lighting: three setups compared", "uploader": "Grip & Gaffer Notes",
                 "duration": 1124, "is_playlist": False, "count": 1, "problem": None, "warnings": [],
@@ -289,7 +356,30 @@ def inside(argv) -> int:
         settle(0.6)  # past customtkinter's icon swap
         shot(num, name, a.about)
 
+    def small_screen():
+        """--screens: a fresh start on a made-up small or scaled screen; what doesn't fit must scroll."""
+        shot_as = lambda what: shot("screen", f"{screen.replace(chr(64), chr(45))}-{what}")
+        settle(1.5)
+        shot_as("1-tour")
+        a.end_tour()
+        fill_queue()
+        preview()
+        settle(0.8)
+        shot_as("2-whole")
+        with_pictures()
+        a._set_part_mode(True)
+        a._scroll_left(0)
+        settle(0.8)
+        shot_as("3-part")
+        if a._left_overflow():
+            a._scroll_left(10 ** 6)
+            settle(0.4)
+            shot_as("4-part-scrolled")
+
     try:
+        if screen:
+            small_screen()
+            raise _Done()
         settle(1.0)
         # A fresh install (no settings file): the tour starts by itself, inside the Downloads card.
         assert a._tour_step == 0, "the first-run tour did not start on a fresh install"
@@ -339,7 +429,8 @@ def inside(argv) -> int:
         a._set_mode("Video")
         a.title_var.set("My own name for this file")
         a.sub_var.set(True)
-        a.sub_lang_vars["fr"].set(True)
+        for code in ("en", "ar", "fr"):
+            a.sub_lang_vars[code].set(True)
         a._paint_options()
         assert a.sub_field.get() == "English + 2 more", a.sub_field.get()
         shot("30", "title-and-subtitles")
@@ -363,6 +454,11 @@ def inside(argv) -> int:
                 assert "Open in YouTube" in labels and "Resume" in labels, labels
             shot(num, name, m)
             m.close()
+        a._set_subs(False)  # off: nothing is ticked
+        a._sub_menu()
+        settle(0.3)
+        shot("33b", "menu-subtitles-off", app.PopupMenu.current)
+        app.PopupMenu.current.close()
         # Playlists are off for now: a playlist link gets a short note and is not added
         a.title_var.set("")
         a._set_url_text("https://www.youtube.com/playlist?list=PLvisualtest")
@@ -659,6 +755,8 @@ def inside(argv) -> int:
         a.open_about()
         about_shot("21", "readme-about")
         a.about.destroy()
+    except _Done:
+        pass
     except Exception:  # noqa: BLE001
         errors.append(traceback.format_exc())
     if errors:
@@ -694,23 +792,14 @@ def inside_exe(argv) -> int:
     import re
 
     report_path = argv[argv.index("--inside-exe") + 1]
-    exe_dir = os.path.join(ROOT, "dist", "YT Downloader")
+    built = os.path.join(ROOT, "dist", "YT Downloader")  # never started or written: a copy of it is
+    exe_dir = copy_built(built) if os.path.exists(os.path.join(built, "YT Downloader.exe")) else built
     exe = os.path.join(exe_dir, "YT Downloader.exe")
     lines, errors = [], []
     with open(os.path.join(ROOT, "app.py"), encoding="utf-8") as f:
         version = re.search(r'^APP_VERSION = "(.+?)"', f.read(), re.M).group(1)
-    made = [os.path.join(exe_dir, n)
-            for n in ("settings.json", "YT Downloader.log", "crash.log", "queue.json", "queue.json.bad")]
+    made = [os.path.join(exe_dir, n) for n in ("settings.json", "YT Downloader.log", "crash.log")]
     pids = []
-
-    def clean():
-        import shutil
-        for f in made:
-            try:
-                os.remove(f)
-            except OSError:
-                pass
-        shutil.rmtree(os.path.join(exe_dir, "thumbs"), ignore_errors=True)
 
     def run(name, title_start, wait=4.0):
         proc = subprocess.Popen([exe], cwd=exe_dir)
@@ -737,7 +826,6 @@ def inside_exe(argv) -> int:
         if not os.path.exists(exe):
             raise AssertionError("no exe: run build_exe.bat first")
         assert os.path.exists(os.path.join(exe_dir, "_internal", "CHANGELOG.md")), "CHANGELOG.md is not in the exe"
-        clean()
         log = run("01-fresh-install", "YT Downloader")
         assert f" v{version} " in log, f"the exe is not version {version}: rebuild it"
         assert "first-run screen: tour" in log, log
@@ -751,7 +839,8 @@ def inside_exe(argv) -> int:
     except Exception:  # noqa: BLE001
         errors.append(traceback.format_exc())
     finally:
-        clean()
+        if exe_dir != built:
+            remove_copy(exe_dir)
     nl = chr(10)
     if errors:
         lines.append("ERRORS:" + nl + nl.join(errors))

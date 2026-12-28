@@ -272,6 +272,20 @@ def added_before_it_was_read(t):
 
 
 @check
+def nothing_that_small(t):
+    """No version as small as the chosen resolution: the smallest there is, SDR before HDR."""
+    a = t.start()
+    a.std_q = "360p"
+    a.q_var.set("360p")
+    analysis = info(1080, 720, 576)["analysis"]
+    pasted(t, analysis=analysis)
+    assert t.app.res_key(a.pick) == "576p", t.app.res_key(a.pick)
+    analysis["versions"].insert(2, {**analysis["versions"][2], "hdr": "HDR", "vid": "h", "family": "VP9"})
+    pasted(t, URL + "2", analysis=analysis)
+    assert t.app.res_key(a.pick) == "576p", t.app.res_key(a.pick)
+
+
+@check
 def part_editing(t):
     a = t.start()
     pasted(t)
@@ -396,6 +410,66 @@ def part_then_another_link(t):
 
 
 @check
+def read_again_keeps_choices(t):
+    """Another browser sign-in reads the same video again: the parts, the title and the version stay, and Add to
+    queue waits instead of taking the whole video."""
+    t.engine.JobProcess = Held
+    a = t.start()
+    go = threading.Event()
+    answer = {**info(1080, 720), "duration": 600}
+
+    def probe(*_):
+        go.wait(20)
+        return dict(answer)
+    a._probe = probe
+    pasted(t, **answer)
+    a.title_var.set("My name")
+    a._pick_version(next(vs[0] for vs in a.versions.values() if vs[0]["height"] == 720))
+    a._set_part_mode(True)
+    a.time_vars["in"].set("1:00"), a.time_vars["out"].set("2:00")
+    a._take_times()
+    a.ck_var.set("firefox")
+    a._signin_changed()
+    t.settle(0.5)
+    a._download()
+    t.settle(0.3)
+    assert not a.rows, "added while the video was being read again: " + str([r.job.opts.parts for r in a.rows.values()])
+    go.set()
+    t.wait("the video read again", lambda: "selected" in a.p_state.cget("text"))
+    kept = (a.title_var.get(), a.part_on, a.parts, a.pick["height"])
+    assert kept == ("My name", True, [[60, 120]], 720), kept
+    a._download()
+    o = next(iter(a.rows.values())).job.opts
+    assert (o.title, o.parts, o.height, o.cookies) == ("My name", [[60, 120]], 720, "firefox"), o
+
+    answer["duration"] = 90  # a shorter video this time: the part is cut to it, and that is said
+    a._signin_changed()
+    t.wait("the new length", lambda: a.info["duration"] == 90)
+    t.settle(0.2)
+    assert a.part_on and a.parts == [[60, 90]], a.parts
+    assert "length changed" in a.p_state.cget("text"), a.p_state.cget("text")
+
+    def broken(*_):
+        raise t.app._LookupFailed("no")
+    a._probe = broken
+    a._signin_changed()
+    t.wait("the failed lookup", lambda: a.p_state.cget("text") == "no")
+    assert a.part_on and a.parts == [[60, 90]] and a.title_var.get() == "My name", (a.part_on, a.parts)
+
+    go.clear()
+    a._probe, old, before = probe, a.info, len(a.rows)
+    a._signin_changed()
+    t.settle(0.3)
+    a._switch_part(False)  # Whole video, chosen by hand while it is read: Add takes it without waiting
+    a._download()
+    assert len(a.rows) == before + 1, a.p_state.cget("text")
+    go.set()
+    t.wait("the video read once more", lambda: a.info is not old)
+    t.settle(0.2)
+    assert not a.part_on, "the timeline came back against the user's choice"
+
+
+@check
 def panel_settles(t):
     """No window height makes the left panel switch back and forth between its two spacings."""
     a = t.start()
@@ -411,6 +485,116 @@ def panel_settles(t):
                 a._fit_left()
                 seen.append(a._compact)
             assert len(set(seen[1:])) == 1, f"height {h}, part of it {on}: {seen}"
+
+
+def fits(width, height, scale):
+    """A screen of this size at this Windows scaling (made up: customtkinter's scaling and a work area)."""
+    def step(t):
+        import ctypes
+        import customtkinter as ctk
+        import app
+        ctk.ScalingTracker.activate_high_dpi_awareness()
+        dpi = ctypes.windll.user32.GetDpiForSystem() / 96
+        ctk.set_widget_scaling(scale / dpi)
+        ctk.set_window_scaling(scale / dpi)
+        work = height - round(48 * scale)  # without the taskbar
+        app.App._work_area = lambda self: (0, 0, width, work)
+        a = t.start()
+        t.settle(1.5)
+        pasted(t)
+        for part in (False, True):
+            a._set_part_mode(part)
+            t.settle(0.6)
+            where = f"{width}x{height} at {scale:.0%}, part of it {part}"
+            win = (a.winfo_rootx(), a.winfo_y(), a.winfo_rootx() + a.winfo_width(), a.winfo_rooty() + a.winfo_height())
+            assert win[0] >= 0 and win[1] >= 0 and win[2] <= width and win[3] <= work, f"{where}: window {win}"
+            b, left = a.dl_btn, a.left
+            assert b.winfo_ismapped() and b.winfo_height() >= b.winfo_reqheight() \
+                and b.winfo_rooty() + b.winfo_height() <= left.winfo_rooty() + left.winfo_height(), \
+                f"{where}: Add to queue is cut off ({b.winfo_height()} of {b.winfo_reqheight()} px)"
+        for widget in (a.dir_field, a.time_entries["in"], a.url_box, a.sub_field):  # all of it can be reached
+            a._reveal(widget)
+            t.settle(0.3)
+            view = a.left_view
+            top, bottom = widget.winfo_rooty(), widget.winfo_rooty() + widget.winfo_height()
+            assert view.winfo_rooty() - 1 <= top and bottom <= view.winfo_rooty() + view.winfo_height() + 1, \
+                f"{where}: {widget} stays out of sight ({top}-{bottom})"
+        scrolls = a._left_overflow() > 0
+        assert bool(a.left_bar.winfo_ismapped()) == scrolls, f"{where}: scrollbar {a.left_bar.winfo_ismapped()}"
+        if scrolls:  # the mouse wheel and the scrollbar move it too
+            a._scroll_left(0)
+            t.settle(0.2)
+            a.url_entry._entry.event_generate("<MouseWheel>", delta=-120, x=2, y=2)
+            t.settle(0.2)
+            assert a._left_top > 0, f"{where}: the wheel didn't scroll"
+            a.left_bar.event_generate("<Button-1>", x=1, y=a.left_bar.winfo_height() - 2)
+            t.settle(0.2)
+            assert a._left_top == a._left_overflow(), f"{where}: a press at the end of the scrollbar"
+        print("scrolls" if scrolls else "everything fits", where)
+    return step
+
+
+# The window is wholly on the screen with Add to queue in view, on small and scaled screens too.
+CHECKS["window_fits"] = tuple(fits(*s) for s in ((1920, 1080, 1.25), (1920, 1080, 1.5), (1366, 768, 1.0),
+                                                 (1366, 768, 1.25), (2560, 1440, 1.5), (1280, 720, 1.0),
+                                                 (1920, 1080, 1.0)))
+
+
+@check
+def screenshots_tool(t):
+    """tests\\visual.py: --exe works on a copy of the built app, and a screenshot frees what it made in order."""
+    import ctypes
+    import visual
+    built = t.path("built")
+    mine = ("settings.json", "queue.json", "YT Downloader.log", os.path.join("thumbs", "a.jpg"))
+    program = ("YT Downloader.exe", os.path.join("_internal", "CHANGELOG.md"))
+    for name in mine + program:
+        os.makedirs(os.path.dirname(os.path.join(built, name)), exist_ok=True)
+        with open(os.path.join(built, name), "w") as f:
+            f.write("mine")
+    copy = visual.copy_built(built)
+    try:
+        got = sorted(os.path.relpath(os.path.join(d, f), copy) for d, _, files in os.walk(copy) for f in files)
+        assert got == sorted(program), got
+        assert os.path.samefile(os.path.join(copy, program[0]), os.path.join(built, program[0])), "written twice"
+        with open(os.path.join(copy, "settings.json"), "w") as f:
+            f.write("the test's")
+    finally:
+        visual.remove_copy(copy)
+    assert not os.path.exists(copy)
+    for name in mine + program:
+        with open(os.path.join(built, name)) as f:
+            assert f.read() == "mine", name
+
+    a = t.start()
+    t.settle(0.5)
+    calls, gdi, user = [], ctypes.windll.gdi32, visual.u
+
+    class Spy:
+        def __init__(self, real, broken=""):
+            self.real, self.broken = real, broken
+
+        def __getattr__(self, name):
+            def call(*args):
+                calls.append(name)
+                if name == self.broken:
+                    raise OSError("no picture")
+                return getattr(self.real, name)(*args)
+            return call
+    try:
+        ctypes.windll.gdi32 = Spy(gdi)
+        visual.grab(a, t.path("shot.png"))
+        read = calls.index("GetDIBits")
+        assert calls[:read].count("SelectObject") == 2, f"read while still selected: {calls}"
+        calls.clear()
+        visual.u = Spy(user, "PrintWindow")
+        try:
+            visual.grab(a, t.path("shot.png"))
+        except OSError:
+            pass
+        assert {"DeleteObject", "DeleteDC", "ReleaseDC"} <= set(calls), f"not freed after a failure: {calls}"
+    finally:
+        ctypes.windll.gdi32, visual.u = gdi, user
 
 
 @check
@@ -784,6 +968,44 @@ def about_comes_forward_quietly(t):
     a.open_about()
     t.settle(0.6)
     assert a.about in raised, raised
+
+
+@check
+def preview_picture_late(t):
+    """The title and versions show at once; the picture follows, also onto a row added meanwhile."""
+    import io
+    from PIL import Image
+    t.engine.JobProcess = Held
+    a = t.start()
+    go = threading.Event()
+
+    def fetch(_url):
+        go.wait(20)
+        b = io.BytesIO()
+        Image.new("RGB", (64, 36), "red").save(b, "PNG")
+        return b.getvalue()
+    t.engine.fetch_thumbnail = fetch
+    a._probe = lambda *_: {**info(1080), "duration": 600, "thumbnail": "https://i.example/a.jpg"}
+    a._set_url_text(URL)
+    t.wait("the details before the picture", lambda: a.info is not None, 5)
+    assert a.versions and a._preview_img is None and "Loading" in a.thumb.cget("text"), a.thumb.cget("text")
+    a._download()
+    row = next(iter(a.rows.values()))
+    assert row.thumb_img is None
+    go.set()
+    t.wait("the picture", lambda: a._preview_img is not None and row.thumb_img is not None)
+
+    go.clear()
+    a._set_url_text(URL + "b")
+    t.wait("the next video", lambda: a.info_url == URL + "b", 5)
+    a._download()
+    other = next(r for r in a.rows.values() if r.job.url == URL + "b")
+    a._probe = lambda *_: {**info(1080), "duration": 600}  # a third one, without a picture
+    a._set_url_text(URL + "c")
+    t.wait("the third video", lambda: a.info_url == URL + "c", 5)
+    go.set()
+    t.wait("its row's picture", lambda: other.thumb_img is not None)
+    assert a._preview_img is None, "the picture of another video was shown"
 
 
 @check
@@ -1385,6 +1607,21 @@ CHECKS["damaged_list"] = tuple(damaged(x) for x in ('{"version": 1, "rows": [{"u
 
 
 @check
+def wrong_settings(t):
+    """A value of the wrong type in settings.json falls back to that field's default; the app opens."""
+    t.write("settings.json", {"version": 1, "tour_seen": True, "last_version_seen": "999.0.0", "out_dir": 5,
+                              "mode": ["Audio"], "quality": [], "codec": {}, "audio_format": {},
+                              "audio_bitrate": [1], "playlist": "yes", "subtitles": "yes",
+                              "sub_langs": [["en"], {}, "fr"], "cookies": [], "date_in_name": "no"})
+    a = t.start()
+    t.settle(0.2)
+    o = a._collect_options()
+    got = (o.mode, o.quality, o.out_dir, o.cookies, o.subtitles, o.date_in_name)
+    assert got == ("video", "1080p", t.app.default_download_dir(), "None", False, False), got
+    assert a.sub_field.get() == "Off" and a.std_q == "1080p"
+
+
+@check
 def lookup_leaves_nothing(t):
     """A lookup that a newer link replaces, or that takes too long, ends with everything it started."""
     import procs
@@ -1432,6 +1669,57 @@ def lookup_leaves_nothing(t):
     started, ended = lookup()
     gone("a lookup that took too long", started, ended)
     assert ended == ["_LookupFailed"], ended
+
+
+@check
+def one_lookup(t):
+    """One lookup per link, and only the answer for the text in the box is shown."""
+    a = t.start()
+    seen, clip, go = [], [URL], threading.Event()
+
+    def probe(token, url, *_):
+        seen.append(url)
+        if url.endswith("slow"):
+            go.wait(20)
+        return {**info(1080), "duration": 600}
+    a._probe = probe
+    a.clipboard_get = lambda: clip[0]
+
+    class Focus:
+        widget = a
+    a._paste()
+    t.settle(1.5)
+    assert seen == [URL], f"a Paste looked it up {len(seen)} times"
+    a.url_entry.insert("end", " ")  # typed around the same link
+    t.settle(1.0)
+    assert seen == [URL], seen
+    a._set_url_text("not a link")
+    t.settle(1.0)
+    assert a.info is None and a.title_var.get() == "", "the old video stayed under text that isn't a link"
+    a._set_url_text("")
+    t.settle(0.8)
+    clip[0] = URL + "c"
+    a._on_focus(Focus)  # picked up from the clipboard
+    t.settle(1.5)
+    assert seen == [URL, URL + "c"], seen
+    a._set_url_text(URL + "slow")
+    t.wait("the slow lookup", lambda: URL + "slow" in seen)
+    a._set_url_text(URL + "next")
+    t.settle(0.2)  # seen, but not looked up yet
+    go.set()
+    t.settle(0.2)
+    assert a.info_url != URL + "slow", "the answer for the earlier link was shown"
+    t.wait("the newer link", lambda: a.info_url == URL + "next")
+
+
+@check
+def refused_links(t):
+    """What the engine turns away before a lookup is turned away here: channels, profiles and playlists."""
+    a = t.start()
+    assert a._link_problem("https://www.youtube.com/@someone") == t.engine.MANY_VIDEOS
+    assert a._link_problem("https://www.youtube.com/playlist?list=PLx") == t.app.NO_PLAYLISTS
+    assert a._link_problem("https://www.tiktok.com/@someone") == t.engine.MANY_VIDEOS
+    assert a._link_problem(URL) is None
 
 
 @check
@@ -1591,6 +1879,40 @@ def one_window(t):
         for p in started:
             if p.poll() is None:
                 subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
+
+
+@check
+def subtitle_menu(t):
+    """Off shows no language ticked and the first one clicked is switched on; older settings mean the same."""
+    a = t.start()
+
+    def click(name):
+        a._sub_menu()
+        t.settle(0.3)
+        m = t.app.PopupMenu.current
+        row, action = next((r, x) for r, x in m.rows if r.text == name)
+        m._choose(row, action)
+        t.settle(0.1)
+        t.app.close_popup()
+
+    def state():
+        ticked = [c for c, v in a.sub_lang_vars.items() if v.get()]
+        o = a._collect_options()
+        return o.subtitles, ticked
+    click("English")
+    assert state() == (True, ["en"]), state()
+    click("No subtitles")
+    assert state() == (False, []), state()
+    click("Arabic")
+    assert state() == (True, ["ar"]), state()
+    click("Arabic")
+    assert state() == (False, []), state()
+    for saved, want in (({"subtitles": True, "sub_langs": ["fr", "ja"]}, (True, ["fr", "ja"])),
+                        ({"subtitles": True}, (True, ["en", "ar"])),
+                        ({"subtitles": False, "sub_langs": ["en", "ar"]}, (False, []))):
+        a.settings = saved
+        a._load_settings_into_ui()
+        assert state() == want, (saved, state())
 
 
 @check

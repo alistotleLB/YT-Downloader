@@ -1770,6 +1770,14 @@ def timeline_pictures():
     assert ready.is_set() and len(set(asked)) == len(asked) == 3, asked
     assert grey(9, large=True) == 40, "no large picture: the small one is used"
     f.close()
+    # Of a long video only the last used sheets stay in memory; an older one is loaded again.
+    f = p.Frames({"storyboard": boards, "duration": 20}, fetch, None, ready.set)
+    f.KEEP = {"large": 1, "strip": 2}
+    asked.clear()
+    assert [grey(t) for t in (0, 9, 0, 17, 0)] == [0, 40, 0, 80, 0]
+    assert len(f._sheets) == 2 and len(asked) == 3, (list(f._sheets), asked)
+    assert grey(9) == 40 and len(asked) == 4, asked
+    f.close()
     assert not p.Frames({"duration": 20}, fetch, None, ready.set).possible
     # A video without ready-made pictures: read from its small stream.
     s = local_server()
