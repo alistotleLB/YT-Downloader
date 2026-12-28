@@ -259,6 +259,8 @@ class Options:
     # Resolution and codec family of that pick, so a fallback stays close to it if the streams vanish.
     height: Optional[int] = None
     family: Optional[str] = None
+    fps: int = 0  # its frames per second and whether it is HDR, to say so when another version had to do; 0 = not known
+    hdr: bool = False
     out_dir: str = ""
     mode: str = "video"  # "video" | "audio"
     quality: str = "1080p"  # key of QUALITIES
@@ -875,15 +877,21 @@ def describe_streams(fmts) -> str:
 def version_note(opts: Options, fmts) -> str:
     """What to say when the version that was picked had gone and yt-dlp took another one. "" when it is the picked
     one, or as good as (another stream of the same size and kind)."""
+    gone = "wasn't available any more, so this is"
     v = next((f for f in fmts or [] if _has(f.get("vcodec")) and f.get("height")), None)
     if not opts.format_id or opts.mode == "audio" or opts.playlist or not v \
             or "+".join(str(f.get("format_id")) for f in fmts) == opts.format_id:
         return ""
     if opts.height and short_side(v) != opts.height:
-        return f"{opts.height}p wasn't available any more, so this is {short_side(v)}p."
+        return f"{opts.height}p {gone} {short_side(v)}p."
     kind = codec_family(v.get("vcodec"))
     if opts.family and kind != opts.family:
-        return f"The {opts.family} version wasn't available any more, so this is {kind}."
+        return f"The {opts.family} version {gone} {kind}."
+    fps, hdr = int(round(v.get("fps") or 30)), made_hdr(v)
+    if opts.fps and (opts.fps > 30) != (fps > 30):
+        return f"{opts.fps} frames per second {gone} {fps}."
+    if opts.fps and opts.hdr != hdr:
+        return f"The {'HDR' if opts.hdr else 'normal'} version {gone} {'HDR' if hdr else 'without HDR'}."
     return ""
 
 
@@ -1159,8 +1167,9 @@ def _keep_streams_apart(ydl, tag: str, st: dict, tell: Callable[[str], None]) ->
         try:
             with open(note, encoding="utf-8") as f:
                 old = json.load(f)
-            same = old["stream"] == now["stream"] and (not old["size"] or not now["size"] or old["size"] == now["size"])
-        except (OSError, ValueError, KeyError, TypeError):
+            same = old.get("adopted") == now["stream"][0] if "adopted" in old else (
+                old["stream"] == now["stream"] and (not old["size"] or not now["size"] or old["size"] == now["size"]))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
             old, same = {}, False
         if same and not (os.path.isfile(name) and not os.path.getsize(name)):
             now["total"] = old.get("total")
@@ -1572,6 +1581,54 @@ def cleanup_partials(files, audio_format: Optional[str] = None, converting: bool
     return removed
 
 
+def _old_files(job: Job) -> list:
+    """The files of a download without a code of its own (1.9.0 or older) that its row knows. The names come from
+    queue.json, which may be damaged: only names such a download makes count, in its own folder and (where the link
+    tells) of its own video."""
+    vid = "" if job.opts.playlist else same_video(job.url)
+    vid = re.escape(vid.split(":", 1)[1]) if vid.startswith(("youtube:", "tiktok:")) else r"[^\[\]]+"
+    ours = re.compile(r" \[" + vid + r"(?: p[0-9a-f]{12})?\]\.[^\[\]\\/]+$")
+    return [f for f in dict.fromkeys(x for x in job.files if isinstance(x, str))
+            if _inside(f, job.opts.out_dir) and ours.search(f)]
+
+
+def adopt_old_files(job: Job) -> bool:
+    """Give a download saved by 1.9.0 or older (no code) a code of its own, and its unfinished files with it:
+    "Title [ID].f137.mp4.part" becomes "Title [ID code].f137.mp4.part", so that it goes on from there. For a job that
+    isn't running; save the list afterwards. False: it had a code already.
+    A complete "Title [ID].mp3" (or .mp4, .srt, ...) stays as it is: it may be a finished one from long ago. What
+    can't be renamed stays too, and that stream starts again."""
+    o = job.opts
+    if job_tag(o):
+        return False
+    files = _old_files(job)
+    codes = [c for c in (parts_mod.own_tag(os.path.splitext(f)[0]) for f in files) if c]
+    o.tag = codes[-1] if o.parts and codes else new_tag()  # parts had a code in their names before
+    if o.parts:
+        return True
+    new = {}
+    for f in files:
+        at = f.rindex("]")
+        stem, name = f[:at], f"{f[:at]} {o.tag}{f[at:]}"
+        new[f] = name
+        stream = re.match(r"\]\.f([\w-]+)\.\w+$", f[at:])
+        old = [f + ".part", f + ".ytdl", *glob.glob(glob.escape(f) + ".part-Frag*"),
+               *glob.glob(glob.escape(stem) + "].temp.*")] + ([f] if stream else [])
+        for path in old:
+            try:
+                os.rename(path, stem + " " + o.tag + path[at:])
+            except OSError:  # not there, or in use
+                pass
+        if stream:
+            try:  # all that is known about it; see _keep_streams_apart
+                with open(name + ".src", "w", encoding="utf-8") as fh:
+                    json.dump({"adopted": stream.group(1)}, fh)
+            except OSError:
+                pass
+    job.files = [new.get(f, f) for f in job.files]
+    return True
+
+
 class JobProcess:
     """One download running in a helper process. run() blocks (call it from a worker thread);
     stop() can be called from any thread, at any moment."""
@@ -1690,13 +1747,7 @@ class JobProcess:
         o, tag = self.job.opts, job_tag(self.job.opts)
         if tag:
             return cleanup_tag(_folders(o, self.files), tag, keep=[keep])
-        # From 1.9.0 or older: go by the names. They come from queue.json, which may be damaged, so only names such a
-        # download makes, in its own folder and (where the link tells) of its own video.
-        vid = "" if o.playlist else same_video(self.job.url)
-        vid = vid.split(":", 1)[1] if vid.startswith(("youtube:", "tiktok:")) else ""
-        ours = re.compile(rf" \[{re.escape(vid) if vid else r'[^\[\]]+'}(?: p[0-9a-f]{{12}})?\]\.[^\[\]\\/]+$")
-        files = [f for f in self.files if isinstance(f, str) and _inside(f, o.out_dir) and ours.search(f)
-                 and f != keep]
+        files = [f for f in _old_files(Job(0, self.job.url, o, files=self.files)) if f != keep]
         if o.parts:
             return cleanup_partials(files, owned=True)
         # A conversion counts only when this app saw it: its result has the name of a finished song.

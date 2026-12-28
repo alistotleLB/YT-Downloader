@@ -596,6 +596,58 @@ def cleanup_by_code():
 
 
 @check
+def adopt_old_files():
+    """A download saved by 1.9.0 or older gets a code, and so do its unfinished files. Finished files and other
+    downloads' files keep their names."""
+    d, vid = tempfile.mkdtemp(dir=TMP), "jNQXAC9IVRw"
+    mine = [f"V - 1080p [{vid}]" + e for e in (".f137.mp4", ".f140.m4a.part", ".f140.m4a.ytdl", ".f140.m4a.part-Frag3",
+                                               ".temp.mp4", ".en.vtt.part")]
+    keep = [f"V [{vid}].mp3", f"V - 1080p [{vid}].mp4", f"V - 1080p [{vid}].en.srt", "V - 1080p [zzzzzzzzzzz].f137.mp4",
+            f"Other [{vid}].f137.mp4.part"]
+    touch(*(os.path.join(d, x) for x in mine + keep))
+    listed = [os.path.join(d, x) for x in (f"V - 1080p [{vid}].f137.mp4", f"V - 1080p [{vid}].f140.m4a",
+                                           f"V - 1080p [{vid}].en.vtt", *keep[:4])]
+    job = Job(1, f"https://youtu.be/{vid}", Options(out_dir=d), files=list(listed) + [7])
+    assert engine.adopt_old_files(job) is True and engine.job_tag(job.opts), job.opts.tag
+    tag = job.opts.tag
+    got = [x for x in os.listdir(d) if not x.endswith(".src")]
+    assert sorted(got) == sorted([x.replace(f"{vid}]", f"{vid} {tag}]") for x in mine] + keep), got
+    assert job.files[0].endswith(f"[{vid} {tag}].f137.mp4") and len(job.files) == len(listed) + 1, job.files
+    assert engine.adopt_old_files(job) is False and job.opts.tag == tag
+    engine.JobProcess(job).cleanup()
+    assert sorted(os.listdir(d)) == sorted(keep), os.listdir(d)
+    # Parts of a video already had a code: that one stays, so that its leftovers can still be removed.
+    part = os.path.join(d, f"V - 0m01s to 0m02s [{vid} {TAG}].mp4")
+    touch(part[:-4] + ".temp.1.mov")
+    job = Job(1, f"https://youtu.be/{vid}", Options(out_dir=d, parts=[[1, 2]]), files=[part])
+    engine.adopt_old_files(job)
+    assert job.opts.tag == TAG
+    engine.JobProcess(job).cleanup()
+    assert sorted(os.listdir(d)) == sorted(keep), os.listdir(d)
+
+
+@check
+def adopted_download_goes_on():
+    """What an older version had fetched of a stream is used, not fetched again, when the site still offers that
+    stream; another one starts from the beginning."""
+    s = local_server()
+    with open(os.path.join(s["root"], "grey.mp4"), "rb") as f:
+        half = f.read()
+    half = half[:len(half) // 2]
+    for old_id, first in (("137", [len(half)]), ("136", [])):
+        out = tempfile.mkdtemp(dir=TMP)
+        f = os.path.join(out, f"T - 1080p [abc].f{old_id}.mp4")
+        with open(f + ".part", "wb") as fh:
+            fh.write(half)
+        job = Job(1, "https://example.com/v", Options(out_dir=out), files=[f])
+        engine.adopt_old_files(job)
+        s["ranges"] = []
+        ev, _ = run_info(two_streams(), out_dir=out, tag=job.opts.tag)
+        assert ev[-1]["status"] == "done" and [x for x in s["ranges"] if x] == first, (old_id, ev[-1], s["ranges"])
+        assert os.listdir(out) == ["T - 1080p.mp4"] and len(frames_of(ev[-1]["filepath"])) == 500, os.listdir(out)
+
+
+@check
 def cleanup_damaged_list():
     """File names in a damaged list never make the clean-up remove somebody else's files."""
     d, other = tempfile.mkdtemp(dir=TMP), tempfile.mkdtemp(dir=TMP)
@@ -950,7 +1002,12 @@ def another_version_is_a_note():
     assert ev[-1]["note"] == "1440p wasn't available any more, so this is 1080p.", ev[-1]
     ev, _ = run_info(two_streams(), height=1080, **{**pick, "family": "VP9"})
     assert ev[-1]["note"] == "The VP9 version wasn't available any more, so this is H.264.", ev[-1]
-    for same in ({**pick, "height": 1080}, {**pick, "format_id": "137+140", "height": 1080}, {"quality": "360p"}):
+    ev, _ = run_info(two_streams(), height=1080, fps=60, **pick)
+    assert ev[-1]["note"] == "60 frames per second wasn't available any more, so this is 25.", ev[-1]
+    ev, _ = run_info(two_streams(), height=1080, fps=25, hdr=True, **pick)
+    assert ev[-1]["note"] == "The HDR version wasn't available any more, so this is without HDR.", ev[-1]
+    for same in ({**pick, "height": 1080}, {**pick, "format_id": "137+140", "height": 1080}, {"quality": "360p"},
+                 {**pick, "height": 1080, "fps": 25}):
         ev, _ = run_info(two_streams(), **same)
         assert ev[-1]["status"] == "done" and "note" not in ev[-1], (same, ev[-1])
 

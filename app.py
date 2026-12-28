@@ -2917,6 +2917,7 @@ class App(ctk.CTk):
             o.merge = v.get("merge")
             o.height = v.get("height")
             o.family = v.get("family")
+            o.fps, o.hdr = int(v.get("fps") or 0), bool(v.get("hdr"))
         return o
 
     def _collect_base(self) -> Options:
