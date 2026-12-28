@@ -71,9 +71,10 @@ def payload(app: str, path: str) -> None:
     missing = [f for f in files if not os.path.isfile(f)] + ([] if lib else [os.path.join(app, "_internal")])
     if missing:
         raise SystemExit("The built app isn't complete, missing: " + ", ".join(missing))
-    files += lib
+    exe, deno = map(os.path.getsize, files)
     with open(path, "w", encoding="ascii") as f:
-        f.write(f"!define PAYLOAD_FILES {len(files)}\n!define PAYLOAD_BYTES {sum(map(os.path.getsize, files))}\n")
+        f.write(f"!define EXE_BYTES {exe}\n!define DENO_BYTES {deno}\n"
+                f"!define LIB_FILES {len(lib)}\n!define LIB_BYTES {sum(map(os.path.getsize, lib))}\n")
 
 
 def main(argv) -> int:
