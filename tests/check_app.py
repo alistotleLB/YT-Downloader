@@ -621,6 +621,134 @@ def same_video_twice(t):
 
 
 @check
+def same_video_other_link(t):
+    """Another way to write the link to a video that is already waiting is the same download."""
+    t.engine.JobProcess = Held
+    if not hasattr(t.engine, "same_video"):  # until the engine's half is joined
+        t.app_same = lambda url: url.split("v=")[-1].split("/")[-1].split("?")[0]
+    t.start()
+    if hasattr(t, "app_same"):
+        t.app.same_video = t.app_same
+    a = t.a
+    for link, rows in (("https://youtu.be/k3Lr9Q2vX0M", 1), ("https://www.youtube.com/watch?v=k3Lr9Q2vX0M", 1),
+                       ("https://youtu.be/k3Lr9Q2vX0M?si=abc", 1), ("https://youtu.be/another1234", 2)):
+        pasted(t, link)
+        a._download()
+        t.settle(0.2)
+        assert len(a.rows) == rows, (link, a.p_state.cget("text"))
+
+
+@check
+def own_code(t):
+    """Every download has a code of its own. It stays the same as long as there are files to go on with."""
+    t.engine.JobProcess = Held
+    a = t.start()
+    pasted(t)
+    a.title_var.set("one")
+    a._download()
+    a.title_var.set("two")
+    a._download()
+    t.wait("two running", lambda: list(t.rows().values()) == ["downloading"] * 2)
+    code = {n: t.row(n).job.opts.tag for n in ("one", "two")}
+    assert all(code.values()) and code["one"] != code["two"], code
+    a._pause_row(t.row("one"))
+    t.wait("it to pause", lambda: t.rows()["one"] == "paused")
+    a._retry_row(t.row("one"), resume=True)
+    assert t.row("one").job.opts.tag == code["one"], "Resume needs the files with its code"
+    a._cancel_row(t.row("two"))
+    t.wait("it to be cancelled", lambda: t.rows()["two"] == "cancelled")
+    a._retry_row(t.row("two"))
+    assert t.row("two").job.opts.tag not in ("", code["two"]), "its files are gone: a new download"
+    # one of 1.9.0, without a code
+    old = t.add("old")
+    assert old.job.opts.tag == ""
+    a._cancel_row(old)
+    a._retry_row(old)
+    assert t.row("old").job.opts.tag, "started again: nobody needs the old names"
+
+
+@check
+def failed_goes_on(t):
+    """Step 1: a failed download keeps what it has, also when the app is closed."""
+    t.engine.JobProcess = Held
+    a = t.start()
+    row = t.add("V", files=[t.path("V.f137.mp4")])
+    row.job.opts.tag = "p0123456789ab"
+    t.wait("it", lambda: row.status == "downloading")
+    held = run("V")
+    held.files.append(t.path("V.f140.m4a"))
+    held.stop()
+    held.finished = {"status": "error", "detail": "Lost the connection"}
+    t.wait("it to fail", lambda: row.status == "error")
+    assert a._save_queue() is True
+
+
+def failed_goes_on_later(t):
+    t.engine.JobProcess = Held
+    a = t.start()
+    files = [t.path("V.f137.mp4"), t.path("V.f140.m4a")]
+    row = t.row("V")
+    assert (row.status, row.job.files) == ("error", files), (row.status, row.job.files)
+    a.ck_var.set("firefox")  # what the error asked for
+    a._retry_row(row)
+    t.wait("it to start again", lambda: Held.runs)
+    job = Held.runs[0].job
+    assert (job.files, job.opts.tag, job.opts.resumed) == (files, "p0123456789ab", True), job
+    assert job.opts.cookies == "firefox", "Try again used the old sign-in"
+
+
+CHECKS["failed_goes_on"] += (failed_goes_on_later,)
+
+
+@check
+def failed_leaves_nothing(t):
+    """Removing a failed row removes its unfinished files, and nothing else."""
+    part, other = t.path("V [x].mp4"), t.path("Someone else.mp4.part")
+    for p in (part + ".part", other):
+        open(p, "w").close()
+    t.write("queue.json", {"version": 1, "rows": [{"key": "0" * 32, "url": URL, "title": "V", "opts": {
+        "out_dir": t.data}, "status": "error", "detail": "x", "files": [part]}]})
+    t.start()
+    t.a._clear_finished()
+    t.settle(0.3)
+    assert t.rows() == {"V": "error"} and os.path.exists(part + ".part")
+    t.a._remove_row(t.row("V"))
+    t.wait("its file to go", lambda: not os.path.exists(part + ".part"), 5)
+    assert not t.rows() and os.path.exists(other)
+
+
+@check
+def try_again_after_cancel(t):
+    """Try again right after Cancel starts when the clean-up is done, not in the middle of it."""
+    t.engine.JobProcess = Held
+    t.write("queue.json", {"version": 1, "rows": [{"key": "0" * 32, "url": URL, "title": "V", "opts": {
+        "out_dir": t.data}, "status": "paused", "files": [t.path("V.mp4")]}]})
+    a, go = t.start(), threading.Event()
+    Held.cleanup = lambda self: go.wait(20) and []
+    a._cancel_row(t.row("V"))
+    a._retry_row(t.row("V"))
+    t.settle(0.6)
+    assert t.rows() == {"V": "queued"} and not Held.runs, "started while its old files were being removed"
+    go.set()
+    t.wait("it to start", lambda: Held.runs, 5)
+
+
+@check
+def cannot_be_stopped(t):
+    """A download that Windows can't end says so, and can be cancelled once more."""
+    t.engine.JobProcess = Held
+    a = t.start()
+    row = t.add("V")
+    t.wait("it", lambda: row.status == "downloading")
+    real, Held.stop = Held.stop, lambda self, pause=False: False
+    a._cancel_row(row)
+    t.wait("the row to say so", lambda: "didn't stop" in row.speed.cget("text"), 5)
+    Held.stop = real
+    a._cancel_row(row)
+    t.wait("it to be cancelled", lambda: row.status == "cancelled", 5)
+
+
+@check
 def resume_then_cancel(t):
     """Cancel removes a paused download's unfinished file, also while it waits to go on."""
     part = t.path("V - 1080p [x].f137.mp4")
@@ -667,6 +795,237 @@ def cancel_as_it_starts(t):
     t.wait("its place to be free", lambda: not t.a.active)
     t.settle()
     assert row.status == "cancelled" and not os.path.exists(part + ".part"), row.status
+
+
+@check
+def damaged_entries(t):
+    """Damaged entries in a list that can be read otherwise: kept in queue.json.bad, never started."""
+    good = {"key": "0" * 32, "url": URL, "title": "good", "opts": {"out_dir": t.data}, "status": "done",
+            "progress": 1, "detail": "Done"}
+    opts = good["opts"]
+    bad = [{**good, "title": f"bad {i}", "status": "queued", **x} for i, x in enumerate((
+        {"url": 5}, {"url": None}, {"url": "C:/Users"}, {"opts": None}, {"opts": {}}, {"opts": {**opts, "mode": 3}},
+        {"opts": {**opts, "sub_langs": "en"}}, {"opts": {**opts, "tag": "*"}}, {"opts": {**opts, "playlist": "no"}},
+        {"opts": {**opts, "mode": "audio", "audio_format": "exe"}}))] + ["text", None, [1]]
+    fine = [{**good, "key": "1" * 32, "title": "waiting", "status": "queued", "files": [1, None], "size": 7,
+             "progress": "x", "duration": "long", "thumb": 3, "filepath": 9, "stage": [], "detail": None},
+            {**good, "key": "../../x", "title": "from the future", "status": "sleeping"},
+            {**good, "title": "same key"}]
+    t.engine.JobProcess = Held
+    t.write("queue.json", {"version": 1, "rows": [good] + bad + fine})
+    a = t.start()
+    t.wait("the one that waits", lambda: Held.runs)
+    t.settle(0.6)
+    assert [r.job.title for r in Held.runs] == ["waiting"], [r.job.title for r in Held.runs]
+    assert t.rows() == {"good": "done", "waiting": "downloading", "from the future": "error", "same key": "done"}, \
+        t.rows()
+    assert t.row("waiting").job.files == [] and "Try again" in t.row("from the future").detail_text
+    assert len({r.key for r in a.rows.values()}) == 4 and all(len(r.key) == 32 for r in a.rows.values())
+    assert t.read("queue.json.bad")["rows"] == bad
+    assert a._save_queue() and len(t.read("queue.json")["rows"]) == 4
+
+
+def damaged_entries_again(t):
+    """What can't be set aside stays in the list; a whole damaged file from before is kept too."""
+    data = t.read("queue.json")
+    data["rows"].append({"url": 5})
+    t.write("queue.json", data)
+    t.write("queue.json.bad", "half a fi")
+    os.mkdir(t.path("queue.json.bad.tmp"))
+    t.engine.JobProcess = Held
+    a = t.start()
+    assert a._save_queue() and {"url": 5} in t.read("queue.json")["rows"]
+    os.rmdir(t.path("queue.json.bad.tmp"))
+    a._set_entries_aside([{"url": 5}])
+    assert t.read("queue.json.bad")["rows"] == [{"url": 5}]
+    with open(t.path("queue.json.bad.old"), encoding="utf-8") as f:
+        assert f.read() == "half a fi"
+
+
+CHECKS["damaged_entries"] += (damaged_entries_again,)
+
+
+def saved_rows(t, *statuses):
+    """A list from the last time, oldest first, titled r0, r1, …"""
+    return [{"key": f"{i:032x}", "url": URL + str(i), "title": f"r{i}", "opts": {"out_dir": t.data}, "status": s,
+             "progress": 1, "detail": "x", "files": [t.path(f"r{i}.mp4")] if s in ("paused", "error") else []}
+            for i, s in enumerate(statuses)]
+
+
+@check
+def limit_keeps_unfinished(t):
+    """Only finished, failed and cancelled rows count towards the limit; the others are kept, however old."""
+    import app
+    t.engine.JobProcess = Held
+    app.QUEUE_MAX = 3
+    rows = saved_rows(t, "paused", "queued", "error", "done", "cancelled", "done", "error")
+    t.write("queue.json", {"version": 1, "rows": rows})
+    a = t.start()
+    assert list(t.rows()) == ["r0", "r1", "r4", "r5", "r6"], t.rows()
+    t.wait("the waiting one", lambda: t.rows()["r1"] == "downloading")
+    row = t.add("new")
+    t.wait("it", lambda: row.status == "downloading")
+    run("new").go.set()
+    t.wait("it to finish", lambda: row.status == "done")
+    app.QUEUE_MAX = 1
+    assert a._save_queue()
+    assert [r["title"] for r in t.read("queue.json")["rows"]] == ["r0", "r1", "new"]
+    assert t.row("r6").job.files == [], "nothing could remove its files any more"
+
+
+@check
+def saving_fails(t):
+    """The list can't be saved: the window says so until it can, and Quit and Restart to update ask first."""
+    t.engine.JobProcess = Held
+    a = t.start()
+    t.add("V")
+    a._save_queue()
+    before = t.read("queue.json")
+    os.mkdir(t.path("queue.json.tmp"))  # what is written there now can't be
+    assert a._save_queue() is False
+    t.settle()
+    assert a.save_lbl.winfo_ismapped() and "can't be saved" in a.save_lbl.cget("text")
+    assert a._queue_save, "it isn't tried again"
+    left = []
+    a._quit_now = lambda: left.append(1)
+    a._on_close()
+    ask = a._quit_dialog
+    assert not left and "isn't saved" in ask.winfo_children()[0].winfo_children()[0].cget("text")
+    a._on_close()
+    assert a._quit_dialog is ask, "asked twice"
+    ask.keep_btn.invoke()
+    assert not left and not ask.winfo_exists()
+    a._on_close()
+    a._quit_dialog.confirm_btn.invoke()
+    assert left == [1], "Quit anyway asked again"
+    a.leave_when_saved(lambda: left.append(2), "Update anyway")
+    assert left == [1]
+    a._quit_dialog.confirm_btn.invoke()
+    assert left == [1, 2]
+    assert t.read("queue.json") == before
+    os.rmdir(t.path("queue.json.tmp"))
+    assert a._save_queue() is True
+    t.settle()
+    assert not a.save_lbl.winfo_ismapped()
+    a.leave_when_saved(lambda: left.append(3))
+    assert left == [1, 2, 3], "nothing to ask"
+
+
+@check
+def other_pictures_stay(t):
+    """Only the app's own pictures are removed from the "thumbs" folder, and only when the list was saved."""
+    os.mkdir(t.path("thumbs"))
+    names = ("holiday.jpg", "0123.jpg", "f" * 32 + ".png", "e" * 32 + ".jpg")
+    for n in names:
+        open(t.path("thumbs/" + n), "w").close()
+    a = t.start()
+    os.mkdir(t.path("queue.json.tmp"))
+    a._save_queue()
+    assert sorted(os.listdir(t.path("thumbs"))) == sorted(names), "removed although the list wasn't saved"
+    os.rmdir(t.path("queue.json.tmp"))
+    a._save_queue()
+    assert sorted(os.listdir(t.path("thumbs"))) == sorted(names[:3]), os.listdir(t.path("thumbs"))
+
+
+@check
+def long_list(t):
+    """300 rows on a screen at 150%: only a page of them is made at once, all can be reached, all are drawn."""
+    import customtkinter as ctk
+    ctk.set_widget_scaling(1.5)
+    t.write("queue.json", {"version": 1, "rows": saved_rows(t, *(["paused"] + ["done", "error", "cancelled"] * 100)[:300])})
+    a = t.start()
+    page = getattr(t.app, "PAGE", 300)
+
+    def on(w):  # in the list; drawing every page would take too long here
+        return bool(w.winfo_manager())
+
+    def shown():
+        return [r.job.title for r in sorted(filter(on, a.rows.values()), key=lambda r: r.grid_info()["row"])]
+    t.settle(1)
+    assert a.list.winfo_height() == a.list.winfo_reqheight() < 32767, a.list.winfo_reqheight()
+    assert sum(1 for r in a.rows.values() if r.built) == page
+    seen, where = shown(), []
+    while on(a.pager_end["older"]):
+        where.append(a.pager_end["where"].cget("text"))
+        a.pager_end["older"].invoke()
+        seen += shown()
+        assert on(a.pager_top["newer"])
+    assert seen == [f"r{i}" for i in range(299, -1, -1)], seen
+    assert where[0] == f"1 to {page} of 300", where
+    for b in a.tab_btns.values():
+        assert b.cget("text") in ("All 300", "Active 1", "Queued", "Finished 100"), b.cget("text")
+    a.pager_top["newer"].invoke()
+    assert a._page == 300 // page - 2
+    a._set_tab("Active")
+    assert shown() == ["r0"] and not on(a.pager_end["box"]) and not on(a.pager_top["box"])
+    a._set_tab("Finished")
+    a.pager_end["older"].invoke()
+    t.engine.JobProcess = Held
+    a._set_tab("All")
+    a.pager_end["older"].invoke()
+    t.add("new")
+    assert a._page == 0 and shown()[0] == "new" and len(shown()) == page, "a new download is at the top"
+    a._set_tab("Finished")
+    a._turn_page(1)
+    a._clear_finished()
+    assert on(a.empty) and not shown() and not on(a.clear_btn)
+    assert a.tab_btns["All"].cget("text") == "All 201", a.tab_btns["All"].cget("text")
+
+
+@check
+def thousand_in_a_session(t):
+    t.engine.JobProcess = Held
+    a = t.start()
+    a._grid_counter = 5  # 1.9.0 counted down from 1000 and failed at the end
+    a._set_tab("Finished")  # so that no row has to be drawn
+    a.jobq.put = lambda job: None
+    for i in range(1005):
+        t.add(str(i))
+    a._set_tab("All")
+    t.settle()
+    assert a.tab_btns["All"].cget("text") == "All 1005" and t.row("1004").winfo_ismapped()
+
+
+@check
+def clear_only_finished(t):
+    """Clear finished leaves failed and cancelled rows, with their links, and is there only when it can do something."""
+    t.write("queue.json", {"version": 1, "rows": saved_rows(t, "error", "cancelled", "paused")})
+    a = t.start()
+    t.settle()
+    assert not a.clear_btn.winfo_ismapped(), "nothing to clear"
+    row = t.row("r1")
+    row.update_state(status="done", detail="Done")
+    a._refresh_tabs()
+    t.settle()
+    assert a.clear_btn.winfo_ismapped()
+    a.clear_btn.invoke()
+    t.settle()
+    assert t.rows() == {"r0": "error", "r2": "paused"} and not a.clear_btn.winfo_ismapped(), t.rows()
+
+
+@check
+def note_on_finished(t):
+    """One sentence about a finished download is shown on its row, and is still there the next time."""
+    t.engine.JobProcess = Held
+    a = t.start()
+    row = t.add("V")
+    t.wait("it", lambda: row.status == "downloading")
+    run("V").finished = {"status": "done", "detail": "Done · 720p", "note": "1080p wasn't available any more, so this is 720p."}
+    run("V").go.set()
+    t.wait("it to finish", lambda: row.status == "done")
+    t.settle(0.2)
+    assert row.msg.winfo_ismapped() and "so this is 720p." in row.msg.cget("text"), row.msg.cget("text")
+    assert a._save_queue()
+
+
+def note_stays(t):
+    t.start()
+    t.settle(0.3)
+    row = t.row("V")
+    assert row.note and "so this is 720p." in row.msg.cget("text")
+
+
+CHECKS["note_on_finished"] += (note_stays,)
 
 
 def damaged(broken):
@@ -787,6 +1146,113 @@ def reopened(t):
 
 
 CHECKS["quit_and_reopen"] += (reopened,)
+
+
+@check
+def quit_in_spite_of_errors(t):
+    """Step 1: things go wrong during Quit. The app ends all the same, and the list is saved first."""
+    t.engine.JobProcess = Held
+    a = t.start()
+    t.add("V")
+    t.wait("it", lambda: t.rows()["V"] == "downloading")
+
+    def broken(*_, **k):
+        raise RuntimeError("made to fail")
+    a._kill_probes = a._persist = a.destroy = a._poll_once = broken
+    a._stop_everything = broken if hasattr(a, "_stop_everything") else None
+    a._quit_now()  # ends this process
+
+
+def saved_in_spite_of_errors(t):
+    assert [(r["title"], r["status"]) for r in t.read("queue.json")["rows"]] == [("V", "queued")]
+
+
+CHECKS["quit_in_spite_of_errors"] += (saved_in_spite_of_errors,)
+
+
+@check
+def quit_in_time(t):
+    """Step 1: two downloads and a clean-up that don't come to an end. Quit waits for all of them together."""
+    t.engine.JobProcess = Held
+    a = t.start()
+    t.add("a"), t.add("b")
+    t.wait("two running", lambda: list(t.rows().values()) == ["downloading"] * 2)
+    Held.stop = lambda self, pause=False: time.sleep(40)
+    a._stop_in_background(lambda: time.sleep(40))
+    t.write("began.json", time.time())
+    a._quit_now()  # ends this process
+
+
+def quit_was_in_time(t):
+    took = os.path.getmtime(t.path("queue.json")) - t.read("began.json")
+    assert 0 < took < 12, f"Quit took {took:.1f} s"
+    assert [r["status"] for r in t.read("queue.json")["rows"]] == ["paused", "paused"]
+
+
+CHECKS["quit_in_time"] += (quit_was_in_time,)
+
+
+@check
+def one_window(t):
+    """A second start shows the window that is open and ends. A crashed or closing one is never in the way."""
+    import ctypes
+    import app
+    started = []
+
+    def start(data=t.data):
+        env = dict(os.environ, YTDL_TEST_DATA_DIR=data)
+        started.append(subprocess.Popen([sys.executable, app.__file__], env=env, creationflags=0x08000000))
+        return started[-1]
+
+    def log():
+        try:
+            with open(t.path("YT Downloader.log"), encoding="utf-8") as f:
+                return f.read()
+        except OSError:
+            return ""
+
+    def until(what, true, sec=30):
+        end = time.time() + sec
+        while not true():
+            assert time.time() < end, f"waited {sec} s: {what}\n{log()}"
+            time.sleep(0.05)
+    t.write("settings.json", {"version": 1, "tour_seen": True, "last_version_seen": "999.0.0"})
+    t.write("queue.json", {"version": 1, "rows": saved_rows(t, "done")})
+    try:
+        first = start()
+        until("the first window", lambda: "restored 1" in log())
+        second = start()
+        until("the second start to end", lambda: second.poll() is not None)
+        assert second.returncode == 0 and first.poll() is None, (second.returncode, first.poll())
+        assert log().count("restored 1") == 1, "the second one read the list"
+        assert "comes forward" in log()
+        front = ctypes.c_ulong()
+        ctypes.windll.user32.GetWindowThreadProcessId(ctypes.windll.user32.GetForegroundWindow(), ctypes.byref(front))
+        assert front.value not in [p.pid for p in started], "a test window took the focus"
+        os.mkdir(t.path("other"))
+        with open(t.path("other/settings.json"), "w", encoding="utf-8") as f:
+            json.dump(t.read("settings.json"), f)
+        other = start(t.path("other"))  # another folder is another list
+        until("the other one's window", lambda: os.path.exists(t.path("other/YT Downloader.log"))
+              and "first-run" in open(t.path("other/YT Downloader.log"), encoding="utf-8").read())
+        assert other.poll() is None
+        for p in (first, other):  # as in a crash
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
+        third = start()
+        until("a start after a crash", lambda: log().count("restored 1") == 2)
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(third.pid)], capture_output=True)
+        third.wait(10)
+        closing = app.OneWindow(t.data)  # a window that is just closing: it owns the list, but doesn't answer
+        assert closing.mine()
+        fourth = start()
+        time.sleep(4)
+        assert fourth.poll() is None and log().count("restored 1") == 2, "didn't wait for the one that closes"
+        closing.let_go()
+        until("a start right after an update", lambda: log().count("restored 1") == 3)
+    finally:
+        for p in started:
+            if p.poll() is None:
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
 
 
 @check
