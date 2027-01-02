@@ -50,7 +50,7 @@ Files go to **Downloads\YT Downloader** unless you choose another folder under *
 - **Save only the sound:** switch to **Audio** and choose MP3, M4A or WAV and the bitrate.
 - **Tidy file names:** files are named like `My video - 1080p.mp4`. Tick **Put the publish date in file names** in **Settings** to get `2026-12-03 - My video - 1080p.mp4`, so your folder sorts by date. A new file never replaces an old one: it becomes `My video - 1080p (2).mp4`.
 - **Name the file yourself:** change the **Title** before you add the video.
-- **One video at a time:** downloading whole playlists is switched off for now. A playlist link shows a short note; a video link that is part of a playlist or Mix downloads just that video.
+- **One video at a time:** downloading whole playlists isn't possible. A playlist link shows a short note; a video link that is part of a playlist or Mix downloads just that video.
 - **Add subtitles:** under **Subtitles**, tick the languages you want (English, Arabic, French and more). They're saved as `.srt` files next to the video.
 - **Queue as many as you like:** two downloads run at once and the others wait their turn. The tabs show what's active, queued and finished. **Pause** stops one and keeps what it has so far; resume it later and it carries on. **Cancel** (in the **⋯** menu) stops one straight away and removes its unfinished files. Closing the app keeps the list: running downloads are paused and waiting ones carry on next time.
 - **Open members-only or age-restricted videos:** open **Settings** (the gear), then **Sign in through your browser**, and pick the browser where you're signed in to YouTube or TikTok.

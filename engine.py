@@ -1639,11 +1639,14 @@ def _remove_old_files(job: Job, others=(), wait: float = 0.0) -> list[str]:
             continue
         if o.parts:
             stem = os.path.splitext(f)[0]  # its pieces (.temp.1.mov) and subtitles, nothing else
-            left = re.compile(r"\.temp\.(\d+\.)?\w+|(\.[\w-]+)?(" + "|".join(map(re.escape, SUB_EXTS)) + ")", re.I)
+            left = re.compile(r"\.temp\.txt|\.temp\.(\d+\.)?(" + "|".join(MEDIA_KINDS) + r")|(\.[\w-]+)?("
+                              + "|".join(map(re.escape, SUB_EXTS)) + ")", re.I)
             mine = [p for p in glob.glob(glob.escape(stem) + ".*")
                     if left.fullmatch(p[len(stem):]) and path(p) not in taken]
         else:
-            mine = [f + ".part", f + ".ytdl", *glob.glob(glob.escape(f) + ".part-Frag*")] + ([f] if m.group(1) else [])
+            pieces = [p for p in glob.glob(glob.escape(f) + ".part-Frag*")  # not somebody's copy of one (.bak)
+                      if re.fullmatch(r"\.part-Frag[0-9]+(\.part)?", p[len(f):], re.I)]
+            mine = [f + ".part", f + ".ytdl", *pieces] + ([f] if m.group(1) else [])
         for p in mine:
             _remove(p, give_up, removed)
     return removed

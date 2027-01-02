@@ -1,6 +1,6 @@
 # Developing YT Downloader
 
-Python 3 + [CustomTkinter](https://github.com/TomSchimansky/CustomTkinter) around [yt-dlp](https://github.com/yt-dlp/yt-dlp). How the pieces fit together is in [ARCHITECTURE.md](ARCHITECTURE.md).
+Python 3 + [CustomTkinter](https://github.com/TomSchimansky/CustomTkinter) around [yt-dlp](https://github.com/yt-dlp/yt-dlp). The top of each `.py` file says what it is for.
 
 ## Run from source
 
@@ -19,22 +19,27 @@ Run `build_exe.bat` (after `run.bat` has created `.venv`; needs [NSIS](https://n
 
 ## Checks
 
-None of them takes the keyboard or comes to the front: the screenshot test's windows open behind yours, and the installer test runs on a hidden desktop.
+The window checks and the installer test run on a hidden Windows desktop. The screenshot test's windows open behind yours; Windows can still let one come forward, and then the test fails (`--quiet` uses a hidden desktop there too).
 
 ```powershell
 .venv\Scripts\python.exe tests\check_engine.py
 ```
-Offline checks of file names, options, error wording, clean-up, the download helper process, What's new and first-run logic, the app's own update, and `run.bat` and `build_exe.bat` with stand-ins for Python, pip, winget and NSIS. `--only <name>` runs one; `--live` adds real downloads from YouTube and TikTok.
+Offline checks of file names, options, error wording, clean-up, the download helper process, What's new and first-run logic, the app's own update, and `run.bat` and `build_exe.bat` with stand-ins for Python, pip, winget and NSIS. `--only <name>` runs one (or `a,b,c`); `--live` adds real downloads from YouTube and TikTok; `--limit <seconds>` changes how long one check may take (usually 240), for a busy PC. A check that hangs, ends the program or breaks in a thread fails, and the others still run.
 
 ```powershell
 .venv\Scripts\python.exe tests\check_app.py
 ```
-Runs the real window with stand-in downloads (nothing goes online) and checks the queue, Cancel and Resume, the remembered list, settings, lookups, the app and engine updates and What's new. `--only <name>` runs one.
+Runs the real window on a hidden desktop, with stand-in downloads (nothing goes online) and checks the queue, Cancel and Resume, the remembered list, settings, lookups, the app and engine updates and What's new. `used_by_a_person` uses real lookups and downloads from a small website on this PC: it presses the app's own buttons, pauses, resumes, closes the window while something downloads, and opens the finished files. `--only <name>` runs one (or `a,b,c`). An error the app only writes into its log fails the check.
 
 ```powershell
 .venv\Scripts\python.exe tests\visual.py
 ```
-Runs the real window and saves screenshots to `dist\visual\`. Its windows are visible and full size but open behind your windows, so you can keep working. Fails if a window of ours ever becomes the foreground window. `--only 03` takes one screen; `--exe` tests the built exe (fresh install, second start, first start after an update); `--quiet` runs on a hidden Windows desktop instead. Use `--exe --quiet` for the built exe: when it opens behind, Windows still makes its first window the active one for a moment.
+Runs the real window and saves screenshots to `dist\visual\`. Its windows are visible and full size but open behind your windows, so you can keep working. Fails if a window of ours ever becomes the foreground window, if a screen raises an error, or if a picture is missing or shows a single colour; the pictures of a failed run go to `dist\visual\failed\`, so the last good ones stay. Whether the pictures look right is for a person to judge. `--only 03` takes one screen; `--exe` tests the built exe (fresh install, second start, first start after an update); `--quiet` runs on a hidden Windows desktop instead. The built exe can't be told that it is being tested: it gets a proxy address where nobody answers, so it stays off the internet, but it can still read the clipboard. Use `--exe --quiet` for it: when it opens behind, Windows still makes its first window the active one for a moment.
+
+```powershell
+.venv\Scripts\python.exe tests\check_tests.py
+```
+Gives the three programs above checks that are wrong on purpose, and fails if one of them says "passed". Run it after changing how they run their checks.
 
 ```powershell
 .venv\Scripts\python.exe tests\check_installer.py

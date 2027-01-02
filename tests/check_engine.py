@@ -3,28 +3,39 @@
     .venv\\Scripts\\python.exe tests\\check_engine.py              all offline checks (no internet)
     .venv\\Scripts\\python.exe tests\\check_engine.py --only names one check (or a,b,c)
     .venv\\Scripts\\python.exe tests\\check_engine.py --live       also real downloads from YouTube and TikTok (needs internet)
+    --limit <seconds>                                          how long one check may take (usually 240)
+
+The checks run one after the other in a second process, which reports every start and every end. So a check that ends
+that process, hangs, or breaks in a thread counts as failed, and the ones after it still run.
 """
 from __future__ import annotations
 
 import atexit
+import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
 import time
+import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import procs  # noqa: E402
+import runner  # noqa: E402
 import yt_dlp  # noqa: E402
 
 import engine  # noqa: E402
 from engine import Job, Options  # noqa: E402
 
 CHECKS = {}
-TMP = tempfile.mkdtemp(prefix="ytdl_checks_")
-atexit.register(shutil.rmtree, TMP, True)  # leave nothing behind
+if sys.argv[1:2] == ["--inside"]:  # the folder of the process that watches this one, which removes it
+    TMP = sys.argv[4]
+else:
+    TMP = tempfile.mkdtemp(prefix="ytdl_checks_")
+    atexit.register(shutil.rmtree, TMP, True)  # leave nothing behind
 
 
 def check(fn):
@@ -623,10 +634,12 @@ def start_afresh():
     looks finished, nothing of another video and nothing that another row names too."""
     d, vid = tempfile.mkdtemp(dir=TMP), "jNQXAC9IVRw"
     mine = [f"V - 1080p [{vid}]" + e for e in (".f137.mp4", ".f140.m4a.part", ".f140.m4a.ytdl", ".f140.m4a.part-Frag3",
+                                               ".f140.m4a.part-Frag12.part",
                                                ".en.vtt.part")]
     keep = [f"V [{vid}].mp3", f"V - 1080p [{vid}].mp4", f"V - 1080p [{vid}].en.srt", "V - 1080p [zzzzzzzzzzz].f137.mp4",
-            f"Other [{vid}].f137.mp4.part", f"Shared [{vid}].f137.mp4", f"Shared [{vid}].f137.mp4.part",
-            f"New [{vid} {TAG}].f137.mp4"]
+            f"Other [{vid}].f137.mp4.part", f"V - 1080p [{vid}].f140.m4a.part-Frag3.bak", f"V - 1080p [{vid}].f140.m4a.part-Frag3.مقابلة",
+            f"V - 1080p [{vid}].f140.m4a.part-Fragment.docx", f"Shared [{vid}].f137.mp4", f"Shared [{vid}].f137.mp4.part",
+            new := f"New [{vid} {TAG}].f137.mp4"]
     touch(*(os.path.join(d, x) for x in mine + keep))
     shared = os.path.join(d, f"Shared [{vid}].f137.mp4")
     listed = [os.path.join(d, x) for x in (f"V - 1080p [{vid}].f137.mp4", f"V - 1080p [{vid}].f140.m4a",
@@ -637,18 +650,20 @@ def start_afresh():
     assert sorted(os.listdir(d)) == sorted(keep), os.listdir(d)
     # Parts of a video had a code in their names already. Two copied rows get one each.
     part = os.path.join(d, f"V - 0m01s to 0m02s [{vid} {TAG}].mp4")
-    touch(part, part[:-4] + ".temp.1.mov", part[:-4] + ".en.vtt", part[:-4] + ".mp4.bak", part[:-4] + ".docx")
-    keep += [os.path.basename(part)[:-4] + x for x in (".mp4.bak", ".docx")]
+    touch(part, part[:-4] + ".temp.1.mov", part[:-4] + ".en.vtt", part[:-4] + ".temp.mp4", part[:-4] + ".temp.txt")
+    others = (".mp4.bak", ".docx", ".temp.bak", ".temp.1.bak", ".temp.1.mov.bak")
+    touch(*(part[:-4] + x for x in others))
+    keep += [os.path.basename(part)[:-4] + x for x in others]
     two = [Job(n, f"https://youtu.be/{vid}", Options(out_dir=d, parts=[[1, 2]]), files=[part]) for n in (1, 2)]
     engine.start_afresh(two[0], two[1].files)
-    assert len(os.listdir(d)) == len(keep) + 3, "the other row names them too"
+    assert len(os.listdir(d)) == len(keep) + 5, "the other row names them too"
     engine.start_afresh(two[1], two[0].files)
     assert sorted(os.listdir(d)) == sorted([*keep, os.path.basename(part)]), os.listdir(d)
     assert len({TAG, *(j.opts.tag for j in two)}) == 3, two
     # A copied entry of a new download: the files with that code belong to the first one.
-    job = Job(1, f"https://youtu.be/{vid}", Options(out_dir=d, tag=TAG), files=[os.path.join(d, keep[7])])
+    job = Job(1, f"https://youtu.be/{vid}", Options(out_dir=d, tag=TAG), files=[os.path.join(d, new)])
     engine.start_afresh(job)
-    assert job.opts.tag != TAG and job.files == [] and os.path.isfile(os.path.join(d, keep[7]))
+    assert job.opts.tag != TAG and job.files == [] and os.path.isfile(os.path.join(d, new))
 
 
 @check
@@ -670,6 +685,24 @@ def cleanup_damaged_list():
     touch(os.path.join(d, "V - 720p [jNQXAC9IVRw].f137.mp4"))  # its own, from an older version
     engine.JobProcess(Job(1, "https://youtu.be/jNQXAC9IVRw", Options(out_dir=d), files=files)).cleanup()
     assert sorted(os.listdir(d)) == before[0], os.listdir(d)
+
+
+@check
+def cleanup_only_in_its_own_folder():
+    """A file with this download's own code in another folder (a copy somebody put there) stays, also when the saved
+    list names it."""
+    top = tempfile.mkdtemp(dir=TMP)
+    out, near, far = (os.path.join(top, n) for n in ("Videos", "Videos 2", "مقابلة 🎬"))
+    for d in (out, near, far):
+        os.mkdir(d)
+    names_ = [f"T [abc {TAG}]{e}" for e in (".mp4", ".f137.mp4.part")]
+    touch(*(os.path.join(d, n) for d in (out, near, far) for n in names_), os.path.join(top, names_[0]))
+    files = [os.path.join(d, n) for d in (out, near, far) for n in names_] + [
+        os.path.join(top, names_[0]), os.path.join(out, "..", "Videos 2", names_[0])]
+    engine.JobProcess(Job(1, "https://youtu.be/x", Options(out_dir=out, tag=TAG), files=files)).cleanup()
+    assert os.listdir(out) == [], f"its own unfinished files: {os.listdir(out)}"
+    assert sorted(os.listdir(near)) == sorted(os.listdir(far)) == sorted(names_), (os.listdir(near), os.listdir(far))
+    assert os.path.isfile(os.path.join(top, names_[0]))
 
 
 @check
@@ -1278,6 +1311,28 @@ def what_makes_a_stream_the_same():
     finally:
         engine.json.dump = dump
     assert before["streams"] and engine._read_note(stem + ".src") == before
+
+
+@check
+def helper_missing_piece():
+    """One piece of the video can't be had: that is a failure, never a finished video with a hole."""
+    s = local_server()
+    gap = os.path.join(s["root"], "gap")
+    shutil.copytree(os.path.join(s["root"], "hls"), gap)
+    pieces = sorted(f for f in os.listdir(gap) if f.endswith(".ts"))
+    missing = pieces[len(pieces) // 2]
+    assert len(pieces) > 2
+    for whole in (True, False):
+        out = tempfile.mkdtemp(dir=TMP)
+        if not whole:
+            os.remove(os.path.join(gap, missing))
+        s["asked"] = []
+        ev, _ = run_helper(s["url"] + "/gap/v.m3u8", Options(out_dir=out, tag=engine.new_tag()))
+        assert f"/gap/{missing}" in [x[0] for x in s["asked"]], ("that piece was never asked for", ev[-1], s["asked"])
+        if whole:
+            assert ev[-1]["status"] == "done" and os.listdir(out) == ["v.mp4"], (ev[-1], os.listdir(out))
+    assert ev[-1]["status"] == "error", f"a piece is missing, and the row says {ev[-1]['status']}: {ev[-1]['detail']}"
+    assert "v.mp4" not in os.listdir(out), os.listdir(out)
 
 
 @check
@@ -2038,6 +2093,87 @@ def tidy_name_taken_late():
     assert sorted(os.listdir(d)) == ["T (2).mp4", "T.mp4"] and pp.final == [os.path.join(d, "T (2).mp4")], pp.final
 
 
+def holds(path) -> bytes:
+    with open(path, "rb") as f:
+        return f.read()
+
+
+@check
+def finished_video_without_its_name():
+    """Another program holds on to the finished video, so it can't get its final name: it stays under the one it has,
+    whole, and the row leads to it."""
+    import website
+    real, wait, refused = os.rename, engine.CLEANUP_WAIT, []
+
+    def rename(a, b):
+        if a.endswith(".mp4") and "[" not in os.path.basename(b):
+            refused.append(b)
+            raise PermissionError(13, "The process cannot access the file because it is being used by another process")
+        return real(a, b)
+    os.rename, engine.CLEANUP_WAIT = rename, 0.5
+    try:
+        ev, out = run_info(two_streams())
+    finally:
+        os.rename, engine.CLEANUP_WAIT = real, wait
+    assert refused, "nothing was renamed"
+    name = f"T - 1080p [abc {TAG}].mp4"
+    assert os.listdir(out) == [name], f"the row says {ev[-1]['status']}; in the folder: {os.listdir(out)}"
+    assert ev[-1]["status"] == "done" and ev[-1]["filepath"] == os.path.join(out, name), ev[-1]
+    got = website.what_is_in(ev[-1]["filepath"], engine.find_ffmpeg())
+    assert abs(got["picture"] - 20) < 0.5 and abs(got["sound"] - 20) < 0.5, got
+
+
+@check
+def subtitles_name_taken_late():
+    """Somebody else's subtitle file gets that name just before ours does: theirs stays, ours keeps its longer name."""
+    d = tempfile.mkdtemp(dir=TMP)
+    ours, theirs = os.path.join(d, f"T [x {TAG}].en.srt"), os.path.join(d, "T.en.srt")
+    video_ = os.path.join(d, f"T [x {TAG}].mp4")
+    for path, text in ((video_, b"the video"), (ours, b"ours")):
+        with open(path, "wb") as f:
+            f.write(text)
+
+    def announce(moves, info):  # the names were free a moment ago
+        with open(theirs, "wb") as f:
+            f.write(b"somebody else's")
+    pp = engine.TidyNamePP(tag=TAG, announce=announce)
+    _, info = pp.run({"filepath": video_, "id": "x", "requested_subtitles": {"en": {"filepath": ours}}})
+    assert holds(theirs) == b"somebody else's", "somebody else's subtitles were replaced"
+    assert holds(ours) == b"ours" and holds(os.path.join(d, "T.mp4")) == b"the video", os.listdir(d)
+    assert pp.left == [ours] and info["requested_subtitles"]["en"]["filepath"] == ours, (pp.left, info)
+
+
+@check
+def stopped_while_the_name_was_taken():
+    """Stopped just before the rename, while another video has that name by now: this one isn't finished, and the
+    other one isn't taken for it."""
+    for how in ("pause", "cancel"):
+        out = tempfile.mkdtemp(dir=TMP)
+        ours, theirs = os.path.join(out, f"T [x {TAG}].mp4"), os.path.join(out, "T.mp4")
+        for path, text in ((ours, b"ours"), (theirs, b"another video")):
+            with open(path, "wb") as f:
+                f.write(text)
+        end = {"status": "done", "progress": 1.0, "detail": "Done · 1080p", "filepath": theirs, "size": "1 B"}
+        proc, cmd = scripted([{"moves": [[ours, theirs]], "ending": end}], out_dir=out)
+        real, engine.child_cmd = engine.child_cmd, cmd
+        ev = []
+
+        def emit(**k):
+            ev.append(k)
+            if k.get("detail") == "now":
+                if how == "cancel":
+                    proc.job.cancel.set()
+                threading.Thread(target=proc.stop, args=(how == "pause",), daemon=True).start()
+        try:
+            proc.run(emit)
+        finally:
+            engine.child_cmd = real
+        assert ev[-1]["status"] == {"pause": "paused", "cancel": "cancelled"}[how] and proc.finished is None, \
+            f"{how}: the other video was taken for this one: {ev[-1]}"
+        assert holds(theirs) == b"another video", "the other video was changed"
+        assert os.path.exists(ours) == (how == "pause"), os.listdir(out)
+
+
 @check
 def helper_parts_side_by_side():
     """The same part twice at the same time: two whole files, neither touches the other's pieces."""
@@ -2445,7 +2581,7 @@ def whats_new_from_changelog():
     assert items, f"CHANGELOG.md has no section for {version}: What's new would be empty"
     assert len(items) <= 5, "What's new shows at most 5 items"
     named = [n for n, t in items if n]
-    assert named and all(t for _n, t in items), items
+    assert (named or items == [("", appinfo.GENERAL)]) and all(t for _n, t in items), items  # (a fix-only version)
     sample = "## 2.0.0 (2027-01-01)\n- **Big thing:** does it.\n- General improvements.\n## 1.9.0\n- **Old:** x\n"
     assert appinfo.whats_new(sample, "2.0.0") == [("Big thing", "does it."), ("", "General improvements.")]
     assert appinfo.whats_new(sample, "3.0.0") == []
@@ -3090,32 +3226,120 @@ def live_tiktok():
     assert re.match(r"\d{4}-\d{2}-\d{2} - ", files[0]), files
 
 
-def main(argv):
-    only = argv[argv.index("--only") + 1] if "--only" in argv else None
-    names_ = only.split(",") if only else list(CHECKS)
-    unknown = [n for n in names_ if n not in CHECKS]
-    if unknown:
-        print("no such check:", ", ".join(unknown))
-        return 2
-    failed = 0
+LIVE = {"live": live, "live_tiktok": live_tiktok}
+LIMIT, LIVE_LIMIT = 240, 900  # seconds for one check
+
+
+# --------------------------------------------------------------------------- #
+# Inside: the checks, one after the other. Outside: watches them
+# --------------------------------------------------------------------------- #
+def inside(names_, report) -> int:
+    broken: list = []  # errors in threads: nobody would hear of them
+    threading.excepthook = lambda a: broken.append("".join(
+        traceback.format_exception(a.exc_type, a.exc_value, a.exc_traceback)))
+
+    def tell(what, name=""):
+        with open(report, "a", encoding="utf-8") as f:
+            f.write(json.dumps([what, name]) + "\n")
+
+    def in_a_thread():
+        text = broken[0]
+        broken.clear()
+        return f"an error in a thread: {text.strip().splitlines()[-1]}\n{text}"
     for n in names_:
+        tell("start", n)
+        before = threading.enumerate()
         try:
-            CHECKS[n]()
-            print(f"PASS  {n}")
+            left = {**CHECKS, **LIVE}[n]()
+            assert left is None, f"a check must do its work and return nothing, not {left!r}"
+            runner.threads_done(before)
+            why = ""
         except Exception as e:  # noqa: BLE001
-            failed += 1
-            print(f"FAIL  {n}: {type(e).__name__}: {e}")
-    lives = [live, live_tiktok] if "--live" in argv else []
-    for fn in lives:
-        try:
-            fn()
-            print(f"PASS  {fn.__name__}")
-        except Exception as e:  # noqa: BLE001
-            failed += 1
-            print(f"FAIL  {fn.__name__}: {type(e).__name__}: {e}")
-    print(f"\n{len(names_) + len(lives) - failed} passed, {failed} failed")
-    return 1 if failed else 0
+            why = f"{type(e).__name__}: {e}"
+        if broken:  # (one that was late belongs to a check before this one)
+            why = (why + "\n" + in_a_thread()).strip()
+        print(f"FAIL  {n}: {why}" if why else f"PASS  {n}", flush=True)
+        tell("fail" if why else "pass", n)
+    if broken:
+        print(f"FAIL  {names_[-1]}: {in_a_thread()}", flush=True)
+        tell("fail", names_[-1])
+
+    def while_ending(a):  # Python only prints these, and would still end with code 0
+        print("".join(traceback.format_exception(a.exc_type, a.exc_value, a.exc_traceback)), flush=True)
+        os._exit(6)
+    sys.unraisablehook = while_ending
+    tell("end")
+    return 0
 
 
+def watch(names_, limits) -> dict:
+    """Run these checks in a process of their own, and again with the rest when one ends it. {name: passed}"""
+    results: dict = {}
+    while todo := [n for n in names_ if n not in results]:
+        fd, report = tempfile.mkstemp(dir=TMP, suffix=".report")
+        os.close(fd)
+        temp = os.path.join(TMP, "temp")  # a check that is ended can't tidy up its job files itself
+        os.makedirs(temp, exist_ok=True)
+        proc = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--inside", ",".join(todo), report, TMP],
+                                env={**os.environ, "TEMP": temp, "TMP": temp, **({} if set(LIVE) & set(todo) else runner.offline())})
+        group = runner.Together(proc._handle)
+        now, since, over, seen = None, time.monotonic(), False, 0
+        try:
+            while True:
+                ended = proc.poll() is not None  # looked at first: what it told before that is read below
+                with open(report, encoding="utf-8") as f:
+                    told = [json.loads(x) for x in f if x.endswith("\n")]
+                for what, name in told[seen:]:
+                    now, since, over = (name if what == "start" else None), time.monotonic(), what == "end"
+                    if what in ("pass", "fail"):
+                        results[name] = what == "pass"
+                seen = len(told)
+                if ended:
+                    break
+                if time.monotonic() - since > limits.get(now, 120):  # 120: starting up, or ending
+                    group.close()
+                    proc.wait(30)
+                    if now:
+                        print(f"FAIL  {now}: still running after {limits[now]:g} s", flush=True)
+                        results[now] = False
+                        now = None
+                        break
+                time.sleep(0.05)
+        finally:
+            group.close()
+        if now:
+            print(f"FAIL  {now}: ended the test program before the check was over (code {proc.returncode})", flush=True)
+            results[now] = False
+        elif not seen:
+            print(f"FAIL  {todo[0]}: the test program didn't get as far as its first check (code {proc.returncode})", flush=True)
+            results[todo[0]] = False
+            break  # nor would it the next time
+        elif (not over or proc.returncode) and results[told[-1 - over][1]]:  # in between two checks, or at the very end
+            print(f"FAIL  {told[-1 - over][1]}: ended the test program right after it (code {proc.returncode})", flush=True)
+            results[told[-1 - over][1]] = False
+    return results
+
+
+def main(argv):
+    o = runner.options(argv, flags=("--live",), values=("--only", "--limit"))
+    limit = runner.seconds(o.get("--limit"), LIMIT)
+    names_ = runner.pick(o.get("--only"), CHECKS)
+    limits = dict.fromkeys(names_, limit)
+    if "--live" in o:
+        names_ += LIVE
+        limits.update(dict.fromkeys(LIVE, max(limit, LIVE_LIMIT)))
+    runner.end_together()
+    results = watch(names_, limits)
+    never = [n for n in names_ if n not in results]
+    if never:
+        print(f"Never ran: {', '.join(never)}")
+    passed = sum(results.values())
+    print(f"\n{passed} passed, {len(names_) - passed} failed")
+    return 0 if names_ and passed == len(names_) else 1
+
+
+runner.extra(globals())
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--inside"]:
+        sys.exit(inside(sys.argv[2].split(","), sys.argv[3]))
     sys.exit(main(sys.argv[1:]))

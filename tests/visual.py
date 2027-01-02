@@ -10,7 +10,9 @@
 How it stays out of the way: the app's windows are real, visible and full size, but each one opens behind
 all other windows without taking the keyboard (YTDL_TEST_BEHIND: see open_behind() in app.py) and never
 raises itself. Pictures are taken with PrintWindow, which works on covered windows. The run fails if any
-window of ours ever becomes the foreground window, or if a screen raises an error. Settings and log go to a
+window of ours ever becomes the foreground window, if a screen raises an error (also one the app only wrote into its
+log), if a picture that was asked for is missing, or if one shows nothing but a single colour. Nobody compares what is
+on the pictures: a person has to look. Settings and log go to a
 temporary folder (YTDL_TEST_DATA_DIR), never the real ones. No internet is used.
 """
 from __future__ import annotations
@@ -19,6 +21,7 @@ import ctypes
 import ctypes.wintypes as W
 import glob
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -29,8 +32,28 @@ import traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+import runner  # noqa: E402
+
 OUT = os.path.join(ROOT, "dist", "visual")
+SHOTS_DIR = os.environ.get("YTDL_TEST_SHOTS", OUT)  # inside: a folder of this run, so two runs never mix their pictures
 DESKTOP = "ytdl_quiet_test"
+# Every picture a whole run has to bring back. A new one goes in here too, or the run fails.
+SHOTS = tuple("""
+    01-empty 02-preview 03-queue 03b-queue-middle 03c-queue-end 04-quit-dialog 05-quit-over-app 05b-quit-dialog-finishing
+    06-engine-checking 07-engine-check 08-folder-error 09-small-window 10-tour-1 11-tour-2 12-tour-3 13-tour-4
+    14-about-update-available 15-about-updating 16-about-updated 16b-about-update-failed 17-about-offline
+    18-whats-new 19-footer-update-available 20-readme-main 21-readme-about 22-about-app-downloading
+    23-about-app-download-failed 24-about-app-ready 25-footer-app-ready 26-update-whats-new 27-tab-active
+    27b-tab-finished 28-paused 29-audio-mode 30-title-and-subtitles 31-menu-settings 32-menu-row
+    33-menu-subtitles 33b-menu-subtitles-off 34-menu-resolution 35-playlist-not-supported 36-tiktok-profile
+    37-tiktok-preview 38-menu-settings-ticked 39-update-while-downloading 40-part-start 41-part-chosen
+    42-part-three 42b-part-added 43-part-audio 44-part-small-window 44b-part-small-window-one
+    44c-whole-small-window 44d-part-small-window-dragging 45-part-typed-wrong 46-part-no-pictures 47-part-tiktok
+    48-part-rows 49-part-gone-past-end 49b-part-gone-no-cut 50-long-list-end 50b-long-list-second-page
+""".split())
+EXE_SHOTS = ("exe-01-fresh-install", "exe-02-second-start", "exe-03-after-update")
+SCREEN_SHOTS = ("1-tour", "2-whole", "3-part")  # for each of SCREENS, and "4-part-scrolled" where it doesn't fit
 SCREENS = ("1920x1080@125", "1920x1080@150", "1366x768@100", "1366x768@125", "2560x1440@150", "1280x720@100")
 
 u = ctypes.windll.user32
@@ -52,11 +75,48 @@ class _PI(ctypes.Structure):
     _fields_ = [("hp", W.HANDLE), ("ht", W.HANDLE), ("pid", W.DWORD), ("tid", W.DWORD)]
 
 
+def number(shot: str) -> str:
+    return shot.split("-")[0]
+
+
+def read_options(argv) -> list:
+    """Checked once, before anything starts: [(arguments for the inside part, the pictures it has to bring back)]."""
+    o = runner.options(argv, flags=("--quiet", "--exe", "--screens"), values=("--only", "--screen"))
+    if sum(x in o for x in ("--only", "--exe", "--screens", "--screen")) > 1:
+        runner.refuse("--only, --exe, --screens and --screen can't be used together.")
+    quiet = ["--quiet"] if "--quiet" in o else []
+    if "--exe" in o:
+        return [(quiet + ["--exe"], list(EXE_SHOTS))]
+    if "--screens" in o or "--screen" in o:  # each screen is a start of its own, as on the real one
+        screens = SCREENS if "--screens" in o else runner.pick(o["--screen"], SCREENS)
+        return [(quiet + ["--screen", s], [f"screen-{s.replace('@', '-')}-{x}" for x in SCREEN_SHOTS]) for s in screens]
+    numbers = runner.pick(o.get("--only"), [number(x) for x in SHOTS])
+    return [(quiet + (["--only", ",".join(numbers)] if "--only" in o else []),
+             [x for x in SHOTS if number(x) in numbers])]
+
+
+def wrong_picture(path: str) -> str:
+    """Why this can't be a picture of the app, or "". Its edge is left out: a window that stayed empty still has a frame."""
+    from PIL import Image
+    try:
+        with Image.open(path) as im:
+            im = im.convert("RGB")
+            w, h = im.size
+            inner = im.crop((w // 20, h // 8, w - w // 20, h - h // 20))
+            return "" if any(lo != hi for lo, hi in inner.getextrema()) else "shows one single colour"
+    except FileNotFoundError:
+        return "no picture was saved"
+    except Exception as e:  # noqa: BLE001
+        return f"can't be read ({e})"
+
+
 def outside(argv) -> int:
-    if "--screens" in argv:  # each screen is a start of its own, as on the real one
-        rest = [x for x in argv if x != "--screens"]
-        return max([outside(rest + ["--screen", s]) for s in SCREENS])
+    return max([watch(*run) for run in read_options(argv)])
+
+
+def watch(argv, wanted) -> int:
     os.makedirs(OUT, exist_ok=True)
+    runner.end_together()
     quiet = "--quiet" in argv
     hdesk = None
     if quiet:
@@ -68,7 +128,9 @@ def outside(argv) -> int:
     data = tempfile.mkdtemp(prefix="ytdl_visual_")
     temp = os.path.join(data, "temp")  # never the real one: the app removes its old installers there
     os.mkdir(temp)
-    env = dict(os.environ, YTDL_TEST_DATA_DIR=data, TEMP=temp, TMP=temp)
+    shots = os.path.join(data, "shots")
+    os.mkdir(shots)
+    env = dict(os.environ, YTDL_TEST_DATA_DIR=data, TEMP=temp, TMP=temp, YTDL_TEST_SHOTS=shots)
     if not quiet:
         env["YTDL_TEST_BEHIND"] = "1"  # every window opens behind the user's, without the keyboard
     block = "".join(f"{a}={b}\0" for a, b in env.items()) + "\0"
@@ -81,47 +143,78 @@ def outside(argv) -> int:
     cmd = subprocess.list2cmdline([sys.executable, "-I", os.path.abspath(__file__), mode, report] + argv)
     pids_file = report + ".pids"  # the exe's process ids, written by the inside part
     ours, last_read = set(), 0.0
-    t0 = time.time()
+    t0 = time.monotonic()
     ok = k.CreateProcessW(None, ctypes.create_unicode_buffer(cmd), None, None, False,
                           0x08000000 | 0x00000400, ctypes.create_unicode_buffer(block), ROOT,
                           ctypes.byref(si), ctypes.byref(pi))  # CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT
     if not ok:
         print("Could not start the test app:", ctypes.GetLastError())
         return 1
-    stolen = []
+    group, stolen, late = runner.Together(pi.hp), [], False
     while k.WaitForSingleObject(pi.hp, 5) == 0x102:  # still running
         h = u.GetForegroundWindow()
         pid = W.DWORD()
         u.GetWindowThreadProcessId(h, ctypes.byref(pid))
-        if time.time() - last_read > 0.2:
-            last_read = time.time()
+        if time.monotonic() - last_read > 0.2:
+            last_read = time.monotonic()
             try:
                 with open(pids_file) as f:
                     ours = {int(x) for x in f.read().split()}
             except (OSError, ValueError):
                 pass
         if (pid.value == pi.pid or pid.value in ours) and not stolen:
-            stolen.append(time.time() - t0)
-        if time.time() - t0 > 420:
-            k.TerminateProcess(pi.hp, 1)
-            print("Timed out")
+            stolen.append(time.monotonic() - t0)
+        if time.monotonic() - t0 > 420:
+            late = True
             break
+    group.close()
+    k.WaitForSingleObject(pi.hp, 30000)
     code = W.DWORD()
     k.GetExitCodeProcess(pi.hp, ctypes.byref(code))
     k.CloseHandle(pi.hp)
     k.CloseHandle(pi.ht)
     if hdesk:
         u.CloseDesktop(hdesk)
-    text = open(report, encoding="utf-8").read() if os.path.exists(report) else "(no report)"
-    import shutil
-    shutil.rmtree(data, ignore_errors=True)  # test settings, log and report
-    if "--only" in argv and not text.strip():
-        print("No screen has that number, so nothing was run.")
-        return 2
+    wrong = ["it was still running after 420 s"] if late else []
+    text = "(no report)"
+    if os.path.exists(report):
+        with open(report, encoding="utf-8") as f:
+            text = f.read().strip()
+    else:
+        wrong.append("there is no report: the app ended before the last screen")
+    if code.value:
+        wrong.append(f"the app ended with code {code.value}")
+    if "ERRORS" in text:
+        wrong.append("a screen raised an error")
+    if "--exe" not in argv and not any(os.path.exists(os.path.join(x, "YT Downloader.log")) for x in (data, temp)):
+        wrong.append("the app wrote no log, so nobody knows what went wrong")
+    logged = runner.app_errors(data)
+    if logged:
+        wrong.append("the app wrote errors into its log:\n" + "\n".join(logged))
+    if "--screen" in argv and "The settings fit: yes" not in text:
+        wanted = [*wanted, wanted[-1].replace(SCREEN_SHOTS[-1], "4-part-scrolled")]
+    made = [x for x in text.splitlines() if re.fullmatch(r"[\w@-]+", x)]
+    known = (*SHOTS, *EXE_SHOTS)
+    for name in dict.fromkeys(wanted + made):
+        why = "" if name in made else "the app never came to it"
+        why = why or ("" if name in known or name.startswith("screen-") else "it isn't in the list SHOTS")
+        why = why or wrong_picture(os.path.join(shots, name + ".png"))
+        if why:
+            wrong.append(f"{name}: {why}")
+    if stolen:
+        wrong.append("the app took the foreground")
+    if not os.environ.get("YTDL_TEST_EXTRA"):  # (a trial's pictures are nobody's)
+        to = os.path.join(OUT, "failed") if wrong else OUT  # the good ones from before stay until there are new good ones
+        os.makedirs(to, exist_ok=True)
+        for name in made:
+            if os.path.exists(os.path.join(shots, name + ".png")):
+                shutil.copyfile(os.path.join(shots, name + ".png"), os.path.join(to, name + ".png"))
+        print(f"Screens saved to {to}  ({time.monotonic() - t0:.1f} s)")
+    shutil.rmtree(data, ignore_errors=True)  # test settings, log, report and pictures
     print(text.rstrip())
-    print(f"Screens saved to {OUT}  ({time.time() - t0:.1f} s)")
     print("Foreground: " + ("TAKEN by the test app after %.1f s" % stolen[0] if stolen else "never taken (quiet)"))
-    return 1 if stolen or code.value != 0 or "ERRORS" in text else 0
+    print("FAIL  " + "\nFAIL  ".join(wrong) if wrong else f"PASS  {len(wanted)} of {len(wanted)} pictures", flush=True)
+    return 1 if wrong else 0
 
 
 # --------------------------------------------------------------------------- #
@@ -145,7 +238,8 @@ def copy_built(src: str) -> str:
         rel = os.path.relpath(folder, src)
         if rel == ".":
             dirs[:] = [d for d in dirs if d != "thumbs"]
-            files = [f for f in files if not f.startswith(WRITTEN)]
+            files = [f for f in files if not f.startswith((*WRITTEN, "Uninstall"))]  # with an uninstaller beside it the app
+            # takes itself for the installed one, and would use the real settings
         os.makedirs(os.path.join(dst, rel), exist_ok=True)
         for name in files:
             a, b = os.path.join(folder, name), os.path.join(dst, rel, name)
@@ -184,10 +278,11 @@ def grab(win, path):
         mdc = g.CreateCompatibleDC(hdc)
         bmp = g.CreateCompatibleBitmap(hdc, w, h)
         old = g.SelectObject(mdc, bmp)
-        u.PrintWindow(hwnd, mdc, 2)  # PW_RENDERFULLCONTENT
+        drawn = u.PrintWindow(hwnd, mdc, 2)  # PW_RENDERFULLCONTENT
         g.SelectObject(mdc, old)  # Windows: a bitmap must not be selected while it is read or deleted
         old = None
-        g.GetDIBits(mdc, bmp, 0, h, buf, ctypes.byref(bi), 0)
+        if not drawn or g.GetDIBits(mdc, bmp, 0, h, buf, ctypes.byref(bi), 0) != h:
+            raise OSError(f"Windows gave no picture of the window for {os.path.basename(path)}")
     finally:
         if old:
             g.SelectObject(mdc, old)
@@ -221,15 +316,26 @@ def inside(argv) -> int:
         ctk.set_window_scaling(percent / 100 / dpi)
         ctk.set_widget_scaling(percent / 100 / dpi)
         app.App._work_area = lambda self: (0, 0, sw, sh - round(48 * percent / 100))
+    out_dir = os.path.join(os.environ.get("YTDL_TEST_DATA_DIR") or tempfile.gettempdir(), "downloads")
+
+    def no_clipboard(self, **k):  # the real one may hold a link
+        raise app.tk.TclError("the tests have no clipboard")
+    app.App.clipboard_get = no_clipboard
+    def no_download(job):
+        raise AssertionError(f"a screen started a real download: {job.url}")
+    app.engine.JobProcess = no_download
+    shown_folder, app.default_download_dir = app.default_download_dir(), lambda: out_dir
+    app.reveal = lambda path: errors.append(f"Explorer was opened for {path}")
     a = app.App()
     a.unbind("<FocusIn>")  # don't pick up whatever link is on the real clipboard
     def no_lookup(*_):  # the links in these screens are made up: never ask the sites about them
         raise app._Superseded()
     a._probe = no_lookup
     a.report_callback_exception = lambda *e: errors.append("".join(traceback.format_exception(*e)))
+    threading.excepthook = lambda e: errors.append("".join(traceback.format_exception(
+        e.exc_type, e.exc_value, e.exc_traceback)))
     if not screen:
         a.geometry("1320x840+20+20")
-    out_dir = os.path.join(os.environ.get("YTDL_TEST_DATA_DIR") or tempfile.gettempdir(), "downloads")
 
     def settle(sec=0.4):
         end = time.time() + sec
@@ -351,7 +457,7 @@ def inside(argv) -> int:
         if only and num not in only.split(","):  # --only 41 or --only 41,42
             return
         settle()
-        path = os.path.join(OUT, f"{num}-{name}.png")
+        path = os.path.join(SHOTS_DIR, f"{num}-{name}.png")
         grab(win or a, path)
         lines.append(f"{num}-{name}")
 
@@ -374,6 +480,7 @@ def inside(argv) -> int:
         a._scroll_left(0)
         settle(0.8)
         shot_as("3-part")
+        lines.append("The settings fit: " + ("no" if a._left_overflow() else "yes"))
         if a._left_overflow():
             a._scroll_left(10 ** 6)
             settle(0.4)
@@ -395,10 +502,12 @@ def inside(argv) -> int:
         was = (a.engine_state, a.engine_msg, a.engine_installed, a.engine_latest)
         a.engine_installed = a.engine_latest = "2026.11.23"
         a._set_engine("current")
+        a.dir_var.set(shown_folder)  # shown only, in the picture
         for i in range(len(app.TOUR)):
             settle(0.2)
             shot(f"1{i}", f"tour-{i + 1}")
             a._tour_go(1)
+        a.dir_var.set(out_dir)
         a.engine_installed, a.engine_latest = was[2], was[3]
         a._set_engine(was[0], was[1])
         assert a._tour_step is None, "Done on the last step should end the tour"
@@ -653,6 +762,14 @@ def inside(argv) -> int:
         shot("04", "quit-dialog", dlg)
         shot("05", "quit-over-app")
         dlg.destroy()
+        busy = [r for r in a.rows.values() if r.status == "downloading"]
+        busy[0].update_state(status="processing")
+        a._on_close()
+        settle(0.6)
+        dlg = a._quit_dialog
+        shot("05b", "quit-dialog-finishing", dlg)
+        dlg.destroy()
+        busy[0].update_state(status="downloading")
         a._open_details()
         details = [w for w in a.winfo_children() if w.winfo_class() == "Toplevel" and w is not dlg][-1]
         settle(0.3)
@@ -737,7 +854,9 @@ def inside(argv) -> int:
         about_shot("18", "whats-new")
         assert a.about.close_btn.cget("text") == "Got it"
         a.about.destroy()
-        a.dir_var.set("Q:\\Nowhere\\Downloads")
+        blocked = os.path.join(os.environ["YTDL_TEST_DATA_DIR"], "Downloads")  # a file: no folder can be made in it
+        open(blocked, "w").close()
+        a.dir_var.set(os.path.join(blocked, "Videos"))
         a._open_dir()
         shot("08", "folder-error")
         a.geometry("1040x680")
@@ -778,7 +897,7 @@ def inside(argv) -> int:
         a.foot_lbl.configure(text=f"YT Downloader v{app.APP_VERSION}  ·  yt-dlp 2026.11.23")
         a._app_checked(app.APP_VERSION, "https://github.com/x/y", None)
         a._set_engine("current")
-        a.dir_var.set(app.default_download_dir())  # shown only; nothing is saved there
+        a.dir_var.set(shown_folder)  # shown only; nothing is saved there
         settle(0.2)
         a.list._parent_canvas.yview_moveto(0.0)
         shot("20", "readme-main")
@@ -789,11 +908,17 @@ def inside(argv) -> int:
         pass
     except Exception:  # noqa: BLE001
         errors.append(traceback.format_exc())
+    try:
+        a.update()  # what is due now still counts, and closing too
+        a.destroy()
+        runner.threads_done([])
+    except Exception:  # noqa: BLE001
+        errors.append(traceback.format_exc())
     if errors:
         lines.append("ERRORS:\n" + "\n".join(errors))
-    with open(report_path, "w", encoding="utf-8") as f:
+    with open(report_path + ".part", "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
-    a.destroy()
+    os.replace(report_path + ".part", report_path)  # all of it or nothing
     os._exit(0)
 
 
@@ -832,7 +957,10 @@ def inside_exe(argv) -> int:
     pids = []
 
     def run(name, title_start, wait=4.0):
-        proc = subprocess.Popen([exe], cwd=exe_dir)
+        # The built app can't be told that this is a test: it is kept off the internet, and from the real settings.
+        own = {**os.environ, **runner.offline(), "APPDATA": os.path.join(exe_dir, "appdata"),
+               "LOCALAPPDATA": os.path.join(exe_dir, "appdata")}
+        proc = subprocess.Popen([exe], cwd=exe_dir, env=own)
         pids.append(proc.pid)
         with open(report_path + ".pids", "w") as f:
             f.write(" ".join(map(str, pids)))
@@ -844,13 +972,16 @@ def inside_exe(argv) -> int:
             if hwnd is None:
                 raise AssertionError(f"{name}: no window titled {title_start!r} (has {list(windows_of(proc.pid))})")
             time.sleep(wait)  # tour / What's new / engine check settle
-            grab(hwnd, os.path.join(OUT, f"exe-{name}.png"))
+            grab(hwnd, os.path.join(SHOTS_DIR, f"exe-{name}.png"))
+            assert proc.poll() is None, f"{name}: the app ended by itself with code {proc.returncode}"
             lines.append(f"exe-{name}")
         finally:
             subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True)
             proc.wait(10)
         with open(made[1], encoding="utf-8") as f:
-            return f.read().split("---- app start")[-1]
+            log = f.read().split("---- app start")[-1]
+        assert "lookup #" not in log, "there is a link on the clipboard, which the built app picked up: copy something else and run this again"
+        return log
 
     try:
         if not os.path.exists(exe):
@@ -866,6 +997,8 @@ def inside_exe(argv) -> int:
         log = run("03-after-update", "What's new in YT Downloader")
         assert "first-run screen: whats_new" in log, log
         assert not os.path.exists(made[2]), "the exe wrote crash.log"
+        logged = runner.app_errors(exe_dir)
+        assert not logged, "the exe wrote errors into its log:\n" + "\n".join(logged)
     except Exception:  # noqa: BLE001
         errors.append(traceback.format_exc())
     finally:
@@ -874,14 +1007,16 @@ def inside_exe(argv) -> int:
     nl = chr(10)
     if errors:
         lines.append("ERRORS:" + nl + nl.join(errors))
-    with open(report_path, "w", encoding="utf-8") as f:
+    with open(report_path + ".part", "w", encoding="utf-8") as f:
         f.write(nl.join(lines) + nl)
+    os.replace(report_path + ".part", report_path)
     return 0
 
 
+runner.extra(globals())
 if __name__ == "__main__":
-    if "--inside-exe" in sys.argv:
-        sys.exit(inside_exe(sys.argv))
-    if "--inside" in sys.argv:
-        sys.exit(inside(sys.argv))
+    if sys.argv[1:2] in (["--inside"], ["--inside-exe"]):  # only from watch(), which made the folders for it
+        if not os.environ.get("YTDL_TEST_DATA_DIR") or "YTDL_TEST_SHOTS" not in os.environ:
+            runner.refuse(f"{sys.argv[1]} is only for this program itself.")
+        sys.exit(inside(sys.argv) if sys.argv[1] == "--inside" else inside_exe(sys.argv))
     sys.exit(outside(sys.argv[1:]))

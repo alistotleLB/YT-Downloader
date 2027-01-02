@@ -2,6 +2,9 @@
 
 What changed for you in each version. Newest first.
 
+## 1.9.2 (2027-01-02)
+- General performance and stability improvements.
+
 ## 1.9.1 (2026-12-28)
 - **Downloads never mix:** two versions of the same video can download at the same time, and each gets the right file. Cancel removes only what that download made.
 - **Updates that can't break the app:** an update either finishes completely or puts your old version back. If the app is still downloading, it tells you what will happen first.

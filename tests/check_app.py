@@ -1,12 +1,17 @@
 """Checks of the window's own logic (app.py): the queue, the remembered list, settings, lookups.
 
     .venv\\Scripts\\python.exe tests\\check_app.py                        all checks (no internet)
-    .venv\\Scripts\\python.exe tests\\check_app.py --only quit_and_reopen  one check
+    .venv\\Scripts\\python.exe tests\\check_app.py --only quit_and_reopen  one check (or a,b,c)
     --app <folder>                                                     another copy of the app (e.g. an older one)
+    --limit <seconds>                                                  how long one step may take (usually 90)
 
-Each check runs the real App in a process of its own, with its own settings folder. Its window opens behind
-all others without the keyboard (YTDL_TEST_BEHIND). Downloads and lookups are stand-ins: nothing goes online.
+Each check runs the real App in a process of its own, with its own settings folder. All of it happens on a Windows
+desktop of its own that nobody sees, so no window can come to the front or take the keyboard (runner.on_hidden_desktop). Downloads and lookups are stand-ins: nothing goes online.
 A check with several steps starts the app once per step, on the same folder, like closing and reopening it.
+
+A step only passes when it says that it reached its end. One in which the app ends this process says so: t.quit().
+An error the app only writes into its log (behind a button, in a timer, in a thread) fails the step, unless the step
+makes it happen on purpose: t.expect("words of that error", how often).
 """
 from __future__ import annotations
 
@@ -18,10 +23,15 @@ import sys
 import tempfile
 import threading
 import time
+import tkinter
 import traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+import runner  # noqa: E402
+
+LIMIT = 90  # seconds for one step; a step with more to do has a `limit` of its own
 CHECKS: dict = {}  # name -> its steps
 
 URL = "https://youtu.be/k3Lr9Q2vX0M"
@@ -70,6 +80,15 @@ class Held:
         return []
 
 
+def no_clipboard(app):
+    """The real clipboard is neither read (it may hold a link, which would be looked up) nor changed."""
+    def empty(self, **k):
+        raise tkinter.TclError("the tests have no clipboard")
+    app.App.clipboard_get = empty
+    app.App.clipboard_clear = app.App.clipboard_append = lambda self, *a, **k: None
+    app.Row.clipboard_clear = app.Row.clipboard_append = lambda self, *a, **k: None
+
+
 def run(title):
     """The latest stand-in download with this title."""
     return next(r for r in reversed(Held.runs) if r.job.title == title)
@@ -81,6 +100,78 @@ class T:
     def __init__(self, data):
         import engine
         self.data, self.engine, self.a = data, engine, None
+
+    def tell(self, *what):
+        """For the process outside, which decides whether the step passed."""
+        with open(os.environ["YTDL_TEST_REPORT"], "a", encoding="utf-8") as f:
+            f.write(json.dumps(what) + "\n")
+
+    def doing(self, what):
+        """Named when the step breaks off here."""
+        self.tell("doing", what)
+
+    def expect(self, words, times=1):
+        """This step makes an error happen that the app writes into its log, this many times. Without it the step
+        fails, too. `words`: from the first or last line of that error."""
+        self.tell("expect", words, times)
+
+    def quit(self, right=lambda: True, how=None):
+        """The end of a step in which the app has to end itself, and with it this process. right(): whether all is as
+        it should be by then. Only the app's own last step counts, not whatever else ends the process."""
+        leave = os._exit
+        last_step = "_end" if hasattr(self.app.App, "_end") else "_quit_now"  # the second: before 1.9.1
+
+        def ending(code):
+            by = traceback.extract_stack()[-2]  # who called os._exit
+            good = code == 0 and (by.name, os.path.basename(by.filename)) == (last_step, "app.py") and right()
+            self.tell(*(["over"] if good else ["wrong", "the app ended itself, but not as it should have been"]))
+            leave(0 if good else 3)
+        os._exit = ending
+        (how or self.a._quit_now)()
+        raise AssertionError("the app is still open after Quit")
+
+    def click(self, w, x, y, events):
+        """These mouse events at this place of a widget, sent to what a mouse would really hit there."""
+        across, down = w.winfo_rootx() + x, w.winfo_rooty() + y
+
+        def reached():  # not yet while a window or list is only just appearing
+            hit = self.a.winfo_containing(across, down)
+            return hit if (str(hit) + ".").startswith(str(w) + ".") else None
+        end = time.monotonic() + 5
+        while not (hit := reached()):
+            assert time.monotonic() < end, f"a click on {w} hits {self.a.winfo_containing(across, down)}"
+            self.settle(0.05)
+        for event in events:
+            hit.event_generate(event, x=across - hit.winfo_rootx(), y=down - hit.winfo_rooty())
+
+    def press(self, w):
+        """A click in the middle of a button or box, which a person has to be able to see and reach."""
+        self.a.update()
+        assert w.winfo_viewable(), f"it can't be seen: {w}"
+        self.click(w, w.winfo_width() // 2, w.winfo_height() // 2, ("<Enter>", "<Button-1>", "<ButtonRelease-1>"))
+        self.settle(0.1)
+
+    def choose(self, field, text):
+        """Open the list of this box and click the line with this text."""
+        self.press(field)
+        self.wait("the list", lambda: self.app.PopupMenu.current is not None)
+        menu = self.app.PopupMenu.current
+        line = next((r for r, _ in menu.rows if r.text == text), None)
+        assert line, f"{text!r} isn't in the list: {[r.text for r, _ in menu.rows]}"
+        self.settle(0.1)
+        self.click(menu.canvas, 30, (line.top + line.bottom) // 2, ("<Motion>", "<ButtonRelease-1>"))
+        self.settle(0.2)
+
+    def over(self, before):
+        """The step is done: what it started in the background has an end too, and what is due now still happens."""
+        for _ in range(2):  # what closes or reports can start something once more
+            runner.threads_done(before)
+            try:
+                self.a.update()
+            except (AttributeError, tkinter.TclError):  # no window, or the step closed it
+                pass
+        runner.threads_done(before)
+        self.tell("over")
 
     def path(self, name):
         return os.path.join(self.data, name)
@@ -97,8 +188,11 @@ class T:
         import app
         if not os.path.exists(self.path("settings.json")):  # no tour, no What's new
             self.write("settings.json", {"version": 1, "tour_seen": True, "last_version_seen": "999.0.0"})
+        no_clipboard(app)
+        app.default_download_dir = lambda: self.path("Downloads")  # never the real one, whatever goes wrong
+        self.tell("started")
         self.app, self.a = app, app.App()
-        self.a.unbind("<FocusIn>")  # don't pick up whatever link is on the real clipboard
+        self.a.unbind("<FocusIn>")
         self.a._last_text = self.a._url_text()
         return self.a
 
@@ -404,6 +498,7 @@ def part_then_another_link(t):
     """Enter right after pasting another link: nothing is added until that link was read."""
     t.engine.JobProcess = Held
     a = t.start()
+    t.expect("made to fail")  # the lookup below
     go = threading.Event()
 
     def probe(*_):
@@ -423,11 +518,11 @@ def part_then_another_link(t):
     assert a.info_url == URL + "b" and a.parts == [[0, 600]], (a.info_url, a.parts)
 
     def broken(*_):
-        raise t.app._LookupFailed("no")
+        raise t.app._LookupFailed("made to fail")
     a._probe = broken
     a._set_url_text(URL + "c")
     a._download()
-    t.wait("the failed lookup", lambda: a.p_state.cget("text") == "no")
+    t.wait("the failed lookup", lambda: a.p_state.cget("text") == "made to fail")
     a._download()  # as before: a link that can't be read may still be tried whole
     t.wait("it to be added", lambda: a.rows)
 
@@ -438,6 +533,7 @@ def read_again_keeps_choices(t):
     queue waits instead of taking the whole video."""
     t.engine.JobProcess = Held
     a = t.start()
+    t.expect("made to fail")  # the lookup below
     go = threading.Event()
     answer = {**info(1080, 720), "duration": 600}
 
@@ -473,10 +569,10 @@ def read_again_keeps_choices(t):
     assert "length changed" in a.p_state.cget("text"), a.p_state.cget("text")
 
     def broken(*_):
-        raise t.app._LookupFailed("no")
+        raise t.app._LookupFailed("made to fail")
     a._probe = broken
     a._signin_changed()
-    t.wait("the failed lookup", lambda: a.p_state.cget("text") == "no")
+    t.wait("the failed lookup", lambda: a.p_state.cget("text") == "made to fail")
     assert a.part_on and a.parts == [[60, 90]] and a.title_var.get() == "My name", (a.part_on, a.parts)
 
     go.clear()
@@ -741,13 +837,11 @@ def quit_with_one_waiting(t):
     for n in "abc":
         t.add(n)
     t.wait("two running", lambda: len(Held.runs) == 2)
-    leave = os._exit
 
-    def ending(code):
+    def nothing_new():
         time.sleep(0.5)
-        leave(0 if len(Held.runs) == 2 else 3)
-    os._exit = ending
-    t.a._quit_now()  # ends this process
+        return len(Held.runs) == 2 and Held.now == 0
+    t.quit(nothing_new)
 
 
 @check
@@ -874,7 +968,7 @@ def quit_as_it_finishes(t):
     t.a._download()
     t.wait("the download", lambda: "downloading" in t.rows().values())
     Held.runs[0].finished = {"status": "done", "detail": "Done · 1080p", "filepath": t.path("d.mp4")}
-    t.a._quit_now()  # ends this process
+    t.quit()
 
 
 def finished_stays(t):
@@ -897,7 +991,7 @@ def quit_after_it_finished(t):
         time.sleep(0.5)  # its thread is done and gone, the window doesn't know
         run("b").finished = {"status": "done", "detail": "Done"}
     t.a._poll_once = last_look
-    t.a._quit_now()  # ends this process
+    t.quit()
 
 
 def both_finished(t):
@@ -1424,9 +1518,8 @@ def part_quit(t):
     t.a.time_vars["in"].set("1:00")
     t.a._download()
     t.wait("the download", lambda: "downloading" in t.rows().values())
-    held, leave = Held.runs[0], os._exit
-    os._exit = lambda code: leave(code if held.cleaned and not held.paused else 3)
-    t.a._quit_now()  # ends this process
+    held = Held.runs[0]
+    t.quit(lambda: held.cleaned and not held.paused)
 
 
 def part_quit_again(t):
@@ -1897,7 +1990,7 @@ def cannot_be_stopped_at_quit(t):
     t.wait("it", lambda: row.status == "downloading")
     Held.stop = lambda self, pause=False: time.sleep(20)
     a._cancel_row(row)
-    a._quit_now()  # ends this process
+    t.quit()
 
 
 def goes_next_time(t):
@@ -2320,6 +2413,7 @@ def stopped_just_before_quit(t):
 def question_fails(t):
     """The question about the unsaved list can't be shown: the app doesn't close by itself. A second Quit ends it."""
     a, left = not_saved_at_quit(t, "V")
+    t.expect("made to fail", 5)  # asking, and drawing the row four times
 
     def broken(*_, **k):
         raise RuntimeError("made to fail")
@@ -2479,6 +2573,8 @@ CHECKS["note_on_finished"] += (note_stays,)
 
 def damaged(broken):
     def step(t):
+        if os.path.exists(t.path("queue.json.bad")):  # from the step before
+            os.remove(t.path("queue.json.bad"))
         t.write("queue.json", broken)
         t.start()
         t.settle(0.2)
@@ -2492,7 +2588,59 @@ def damaged(broken):
 
 # An unreadable queue.json is kept as queue.json.bad: cut off, not a list of downloads, not rows.
 CHECKS["damaged_list"] = tuple(damaged(x) for x in ('{"version": 1, "rows": [{"url": "https://yo', "[1, 2]",
-                                                    '{"rows": 5}', '{"rows": "broken"}'))
+                                                    '{"rows": 5}', '{"rows": "broken"}', '{"rows": false}', '{"rows": 0}',
+                                                    '{"rows": ""}', '{"rows": null}', '{"rows": {}}', '{"version": 1}', "{}", "null",
+                                                    "مقابلة", ""))
+
+
+@check
+def good_list_is_not_set_aside(t):
+    """An empty list is a good one: no copy of it is made, and none when there is no list yet."""
+    t.start()
+    t.settle(0.2)
+    assert t.a._save_queue() and not os.path.exists(t.path("queue.json.bad"))
+
+
+def empty_list_again(t):
+    assert t.read("queue.json")["rows"] == []
+    t.start()
+    t.settle(0.2)
+    assert t.a._save_queue() and not os.path.exists(t.path("queue.json.bad"))
+
+
+CHECKS["good_list_is_not_set_aside"] += (empty_list_again,)
+
+
+@check
+def quit_question(t):
+    """The question at Quit says what really happens then: what loads is paused, what is just being put together and
+    parts of a video start again from the beginning (how they end: the check "quit" and its second step)."""
+    t.engine.JobProcess = Held
+    a = t.start()
+    a.jobq.put = lambda *x, **k: None  # nothing runs: only their states count here
+    rows = [t.add(x) for x in ("A", "B مقابلة", "C", "D")]
+    rows[3].job.opts.parts = [[1, 2]]
+    again = "when you open YT Downloader again."
+    for states, words in (
+            ("downloading", f"1 download is still running. If you quit now, it is paused, and you can resume {again} "),
+            ("downloading downloading", f"2 downloads are still running. If you quit now, they are paused, and you can resume {again} "),
+            ("processing", f"1 download is still running. It is just being finished. If you quit now, it starts again from the beginning {again} "),
+            ("processing processing", "2 downloads are still running. They are just being finished. If you quit now, they start again "
+                                      f"from the beginning {again} "),
+            ("downloading processing", f"2 downloads are still running. If you quit now, 1 is paused, and you can resume {again} "
+                                       "The other one starts again from the beginning. "),
+            ("downloading processing downloading processing",
+             f"4 downloads are still running. If you quit now, 2 are paused, and you can resume {again} The other 2 start again from the beginning. "),
+            ("queued queued queued downloading", "1 download is still running. If you quit now, it starts again from the beginning " + again + " "),
+            ("queued queued processing downloading", f"2 downloads are still running. If you quit now, they start again from the beginning {again} ")):
+        for row, status in zip(rows, states.split() + ["queued"] * 4):
+            row.update_state(status=status)
+        a._on_close()
+        said = a._quit_dialog.body.cget("text")
+        assert said == words + "Your list and the downloads waiting in it are kept.", (states, said)
+        a._quit_dialog.keep_btn.invoke()
+        for row in rows:
+            row.update_state(status="queued")
 
 
 @check
@@ -2665,7 +2813,7 @@ def quit_and_reopen(t):
     t.add("just finished")
     t.settle(0.2)
     a.events.put(("job", t.row("just finished").job.id, {"status": "done", "detail": "Done"}))
-    a._quit_now()  # before the window hears of it; ends this process
+    t.quit()  # before the window hears of it
 
 
 def reopened(t):
@@ -2694,6 +2842,7 @@ def quit_in_spite_of_errors(t):
     """Step 1: things go wrong during Quit. The app ends all the same, and the list is saved first."""
     t.engine.JobProcess = Held
     a = t.start()
+    t.expect("made to fail", 4)  # stopping, the lookups, the settings, the window
     t.add("V")
     t.wait("it", lambda: t.rows()["V"] == "downloading")
 
@@ -2701,7 +2850,7 @@ def quit_in_spite_of_errors(t):
         raise RuntimeError("made to fail")
     a._kill_probes = a._persist = a.destroy = a._poll_once = broken
     a._stop_everything = broken if hasattr(a, "_stop_everything") else None
-    a._quit_now()  # ends this process
+    t.quit()
 
 
 def saved_in_spite_of_errors(t):
@@ -2721,7 +2870,7 @@ def quit_in_time(t):
     Held.stop = lambda self, pause=False: time.sleep(40)
     a._stop_in_background(lambda: time.sleep(40))
     t.write("began.json", time.time())
-    a._quit_now()  # ends this process
+    t.quit()
 
 
 def quit_was_in_time(t):
@@ -2736,13 +2885,14 @@ CHECKS["quit_in_time"] += (quit_was_in_time,)
 @check
 def one_window(t):
     """A second start shows the window that is open and ends. A crashed or closing one is never in the way."""
-    import ctypes
     import app
     started = []
+    code = (f"import sys; sys.path[:0] = {[HERE, os.path.dirname(app.__file__)]!r}; import app, check_app; "
+            "check_app.no_clipboard(app); app.main()")
 
     def start(data=t.data):
         env = dict(os.environ, YTDL_TEST_DATA_DIR=data)
-        started.append(subprocess.Popen([sys.executable, app.__file__], env=env, creationflags=0x08000000))
+        started.append(subprocess.Popen([sys.executable, "-c", code], env=env, creationflags=0x08000000))
         return started[-1]
 
     def log():
@@ -2767,9 +2917,6 @@ def one_window(t):
         assert second.returncode == 0 and first.poll() is None, (second.returncode, first.poll())
         assert log().count("restored 1") == 1, "the second one read the list"
         assert "comes forward" in log()
-        front = ctypes.c_ulong()
-        ctypes.windll.user32.GetWindowThreadProcessId(ctypes.windll.user32.GetForegroundWindow(), ctypes.byref(front))
-        assert front.value not in [p.pid for p in started], "a test window took the focus"
         os.mkdir(t.path("other"))
         with open(t.path("other/settings.json"), "w", encoding="utf-8") as f:
             json.dump(t.read("settings.json"), f)
@@ -2790,6 +2937,7 @@ def one_window(t):
         assert fourth.poll() is None and log().count("restored 1") == 2, "didn't wait for the one that closes"
         closing.let_go()
         until("a start right after an update", lambda: log().count("restored 1") == 3)
+        assert not runner.app_errors(t.path("other")), runner.app_errors(t.path("other"))
     finally:
         for p in started:
             if p.poll() is None:
@@ -2845,7 +2993,7 @@ def quit_right_after_cancel(t):
     assert os.path.exists(t.path(f"V [x {row.job.opts.tag}].mp4.part")) and row.job.opts.tag
     t.write("helper.json", procs.tree(next(iter(t.a.active.values())).proc.pid))
     t.a._cancel_row(row)
-    t.a._quit_now()  # ends this process
+    t.quit()
 
 
 def stayed_cancelled(t):
@@ -2862,55 +3010,363 @@ CHECKS["quit_right_after_cancel"] += (stayed_cancelled,)
 
 
 # --------------------------------------------------------------------------- #
+# Nothing of the user's gets lost
+# --------------------------------------------------------------------------- #
+@check
+def settings_on_a_full_disk(t):
+    """The disk is full while the settings are saved: the ones from before stay, all of them."""
+    import builtins
+    a = t.start()
+    a.date_var.set(True)
+    a.ck_var.set("firefox")
+    a._persist()
+    before = t.read("settings.json")
+    assert before["date_in_name"] is True and before["cookies"] == "firefox", before
+    full = []
+
+    class Full:
+        """A file of which the first 30 characters still fit."""
+        def __init__(self, f):
+            self.f, self.room = f, 30
+
+        def write(self, text):
+            self.f.write(text[:self.room])
+            self.f.flush()
+            self.room -= len(text)
+            if self.room < 0:
+                full.append(self.f.name)
+                raise OSError(28, "No space left on device")
+
+        def __getattr__(self, name):
+            return getattr(self.f, name)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *e):
+            self.f.close()
+
+    def opened(path, mode="r", *more, **k):
+        f = builtins.open(path, mode, *more, **k)
+        return Full(f) if "w" in mode and "settings" in os.path.basename(str(path)) else f
+    t.app.open = opened
+    a.date_var.set(False)
+    a._persist()
+    del t.app.open
+    assert full, "the full disk was never met"
+    assert t.read("settings.json") == before == {"version": before["version"], **t.app.load_settings()}
+    a._persist()  # there is room again
+    assert t.read("settings.json") == {**before, "date_in_name": False}
+
+
+@check
+def list_survives_a_crash(t):
+    """Added to the queue, and a few seconds later the app is gone without a word: it is in the list next time."""
+    t.engine.JobProcess = Held
+    t.start()
+    began = time.monotonic()
+    t.add("Straße مقابلة 🎬")
+    t.wait("the list to be saved by itself", lambda: os.path.exists(t.path("queue.json"))
+           and [r["title"] for r in t.read("queue.json")["rows"]] == ["Straße مقابلة 🎬"], 6)
+    assert time.monotonic() - began < 15, "it took too long to be saved"
+    # this process now ends without Quit, as in a crash
+
+
+def still_in_the_list(t):
+    t.engine.JobProcess = Held
+    t.start()
+    assert list(t.rows()) == ["Straße مقابلة 🎬"], t.rows()
+    t.wait("it to go on by itself", lambda: Held.runs)
+
+
+CHECKS["list_survives_a_crash"] += (still_in_the_list,)
+
+CHOSEN = {"mode": "Audio", "quality": "720p", "codec": "Highest quality · VP9/AV1", "audio_format": "wav",
+          "audio_bitrate": "128", "subtitles": True, "sub_langs": ["fr", "ja"], "cookies": "firefox",
+          "date_in_name": True}  # and out_dir; each another value than a fresh install has
+
+
+@check
+def every_setting_stays(t):
+    """Every setting is changed, the app closed and opened again: each is as it was left."""
+    a = t.start()
+    a._persist()
+    fresh = t.read("settings.json")
+    changed = {**CHOSEN, "out_dir": t.path("Meine Videos مقابلة")}
+    known = set(t.app.SETTING_TYPES) - {"playlist", "tour_seen", "last_version_seen"}  # playlists are switched off
+    assert set(changed) == known == {k for k in known if fresh[k] != changed[k]}, (known ^ set(changed), fresh)
+    a.dir_var.set(changed["out_dir"])
+    t.choose(a.res_field, "720p")
+    t.choose(a.fmt_field, t.app.CODEC_NAMES[changed["codec"]])
+    for code in changed["sub_langs"]:
+        t.choose(a.sub_field, t.engine.SUB_LANGS[code])
+        t.app.close_popup()
+    a._set_mode(changed["mode"])
+    t.choose(a.fmt_field, "128 kbps")
+    t.choose(a.res_field, "WAV")
+    a.ck_var.set(changed["cookies"])
+    a.date_var.set(changed["date_in_name"])
+    t.quit()
+
+
+def every_setting_stayed(t):
+    a = t.start()
+    changed = {**CHOSEN, "out_dir": t.path("Meine Videos مقابلة")}
+    saved = t.read("settings.json")
+    assert {k: saved.get(k) for k in changed} == changed, saved
+    o = a._collect_options()
+    now = {k: getattr(o, k) for k in changed}
+    assert now == {**changed, "mode": "audio"}, now
+    assert a.res_field.get() == "WAV" and a.sub_lang_vars["ja"].get() and not a.sub_lang_vars["en"].get(), a.res_field.get()
+
+
+CHECKS["every_setting_stays"] += (every_setting_stayed,)
+
+
+# --------------------------------------------------------------------------- #
+# The app used as a person does: the real lookup and download, from a small website on this PC
+# --------------------------------------------------------------------------- #
+@check
+def used_by_a_person(t):
+    """Paste a link, pick a smaller version, Add to queue, Pause, Resume, open the file; then the window's X while
+    something downloads, Enter at the question, and the X again when all is done. Only buttons and events."""
+    import website
+    title = "Straße مقابلة 🎬"
+    ff = t.engine.find_ffmpeg()
+    site = website.Website(t.path("site"), ff)
+    first, other = site.add(title, 8), site.add("Other video", 5)
+    out = t.path("Videos")
+    os.mkdir(out)
+    t.write("settings.json", {"version": 1, "tour_seen": True, "last_version_seen": "999.0.0", "out_dir": out})
+    a = t.start()
+    copied, shown = [""], []
+    a.clipboard_get = lambda: copied[0]  # never the real clipboard
+    t.app.reveal = shown.append  # never a real Explorer window
+
+    def every(w):
+        yield w
+        for c in w.winfo_children():
+            yield from every(c)
+    paste_btn = next(w for w in every(a) if isinstance(w, t.app.ctk.CTkButton) and w.cget("text") == "Paste")
+
+    def paste(link, its_title):
+        t.doing(f"looking up {its_title}")
+        copied[0] = link
+        t.press(paste_btn)
+        t.wait("the lookup", lambda: a.info_url == link or a.retry_btn.winfo_ismapped(), 60)
+        assert a.info_url == link and a.title_var.get() == its_title, \
+            f"the lookup of a good link: {a.p_state.cget('text')!r}, title {a.title_var.get()!r}"
+
+    def one_row(n):
+        assert len(a.rows) == n, f"{len(a.rows)} downloads in the list after {n} presses; it says {a.p_state.cget('text')!r}"
+        return max(a.rows.values(), key=lambda r: r.job.id)
+
+    def halfway(row, name):
+        """Its first two pieces (and the start of the file, which makes three) are on the disk, the next don't come."""
+        def reached():
+            notes = [f for f in os.listdir(out) if f.endswith(".ytdl")]
+            return row.status == "downloading" and site.waiting and {f"{name}-00001.m4s", f"{name}-00002.m4s"} <= set(
+                site.sent) and notes and '"index": 3' in open(os.path.join(out, notes[0]), encoding="utf-8").read()
+        t.wait("the download to be halfway", reached, 60)
+
+    def finished(row, height, seconds, name):
+        site.go_on()
+        t.wait("the download to end", lambda: row.status in ("done", "error"), 60)
+        assert row.status == "done", row.detail_text
+        assert os.path.dirname(row.filepath) == out and os.path.basename(row.filepath) == name, row.filepath
+        got = website.what_is_in(row.filepath, ff)
+        assert got["height"] == height and abs(got["picture"] - seconds) < 0.5 and abs(got["sound"] - seconds) < 0.5, \
+            f"chosen: {height}p, {seconds} s with sound; in the file: {got}"
+
+    paste(first, title)
+    assert a.res_field.get() == "360p", a.res_field.get()
+    t.doing("picking 180p")
+    t.choose(a.res_field, "180p")
+    assert a.res_field.get() == "180p", a.res_field.get()
+
+    t.doing("adding it to the queue")
+    site.hold(2)
+    t.press(a.dl_btn)
+    row = one_row(1)
+    halfway(row, f"{title}/180")
+    t.doing("pausing it")
+    t.press(row.act)
+    t.wait("the pause", lambda: row.status == "paused")
+    site.go_on()
+    asked = len(site.asked)
+    t.settle(1)
+    assert row.status == "paused" and len(site.asked) == asked, "it went on although it was paused"
+    paste(other, "Other video")
+    t.doing("resuming it with another link in the box")
+    t.press(row.act)
+    t.wait("it to go on", lambda: row.status != "paused", 5)
+    finished(row, 180, 8, f"{title} - 180p.mp4")
+    assert row.job.url == first and os.listdir(out) == [f"{title} - 180p.mp4"], (row.job.url, os.listdir(out))
+    again = [n for n in (1, 2) if site.asked.count(f"{title}/180-0000{n}.m4s") != 1]
+    assert not again, f"Resume fetched pieces again that were there: {again}"
+    assert not [x for x in site.asked if not x.startswith((f"{title}/180-", f"{title}/sound-"))], site.asked
+    t.press(row.act)
+    assert shown == [row.filepath], shown
+
+    t.doing("closing the window while something downloads")
+    site.hold(2)
+    t.press(a.dl_btn)
+    second = one_row(2)
+    halfway(second, "Other video/360")
+    press_x(a)
+    try:
+        t.wait("the question", a._asking, 5)
+    except tkinter.TclError:
+        raise AssertionError("the X closed the window at once, without a question") from None
+    t.settle(0.3)
+    assert second.status == "downloading" and second.job.id in a.active, t.rows()
+    t.doing("pressing Enter at the question")
+    dialog = a._quit_dialog
+    t.wait("the keyboard to be with the question", lambda: str(dialog.focus_get() or "").startswith(str(dialog)), 5)
+    dialog.focus_get().event_generate("<Return>")
+    t.wait("the question to go", lambda: not a._asking(), 5)
+    t.settle(0.5)
+    assert second.status == "downloading" and not a._closing, f"Enter stopped the download: {t.rows()}"
+    finished(second, 360, 5, "Other video - 360p.mp4")
+    t.doing("closing the window with nothing running")
+
+    def close():
+        press_x(a)
+        t.settle(8)
+    t.quit(lambda: len(os.listdir(out)) == 2, close)
+
+
+def press_x(win):
+    """What Windows sends when the X of a window is pressed."""
+    import ctypes
+    ctypes.windll.user32.PostMessageW(ctypes.c_void_p(int(win.wm_frame(), 16)), 0x10, 0, 0)  # WM_CLOSE
+
+
+used_by_a_person.limit = 300
+
+
+def both_in_the_list(t):
+    t.engine.JobProcess = Held
+    t.start()
+    assert t.rows() == {"Straße مقابلة 🎬": "done", "Other video": "done"}, t.rows()
+    for title, name in (("Straße مقابلة 🎬", "Straße مقابلة 🎬 - 180p.mp4"), ("Other video", "Other video - 360p.mp4")):
+        assert t.row(title).filepath == t.path(os.path.join("Videos", name)) and os.path.isfile(t.row(title).filepath)
+    t.settle(1)
+    assert not Held.runs, "a finished one was started again"
+
+
+CHECKS["used_by_a_person"] += (both_in_the_list,)
+
+
+# --------------------------------------------------------------------------- #
 # Outside: one process per step
 # --------------------------------------------------------------------------- #
 def inside(name, step, root) -> None:
-    sys.path[:0] = [root, HERE]
-    data = os.environ["YTDL_TEST_DATA_DIR"]
+    sys.path.insert(0, root)
     leave = os._exit  # a check can put a stand-in there
+    code = 1
     try:
-        CHECKS[name][step](T(data))
+        on, before = runner.desktop(), threading.enumerate()
+        if not on or on != os.environ.get("YTDL_TEST_DESKTOP"):
+            raise RuntimeError(f"this would open windows on the desktop {on!r}")
+        t = T(os.environ["YTDL_TEST_DATA_DIR"])
+        threading.excepthook = lambda e: t.tell("thread", "".join(  # until the app puts its own there
+            traceback.format_exception(e.exc_type, e.exc_value, e.exc_traceback)))
+        left = CHECKS[name][step](t)
+        assert left is None, f"a step must do its work and return nothing, not {left!r}"
+        t.over(before)
         code = 0
     except Exception:  # noqa: BLE001
         traceback.print_exc()
-        code = 1
     sys.stdout.flush()
     sys.stderr.flush()
     leave(code)
 
 
+def verdict(code, out, told, errors) -> str:
+    """Why this step failed, or "". `told`: what the step reported; `errors`: what the app wrote into its log."""
+    def words(kind):
+        return [x[1] for x in told if x[0] == kind]
+    where = f" (while {words('doing')[-1]})" if words("doing") else ""
+    if words("wrong"):
+        return words("wrong")[-1] + where
+    if code:
+        return out.strip() + where or f"ended with code {code}{where}"
+    if ["over"] not in told:
+        return f"{out.strip()}\nthe app or the check ended this process before the check was over{where}".strip()
+    bad = runner.wrong_errors(words("thread") + errors, [x[1:] for x in told if x[0] == "expect"])
+    if bad:
+        return "\n".join(bad).strip() + "\nan error the app only wrote into its log: " + bad[0].strip().splitlines()[-1]
+    return ""
+
+
+def run_step(name, step, root, data, limit, before) -> tuple:
+    """(why it failed or "", all errors the app's log holds by now). `before`: those it held before this step."""
+    fd, report = tempfile.mkstemp(prefix="ytdl_told_")  # not in the app's folder: some checks look at all that is there
+    os.close(fd)
+    temp, late = os.path.join(data, "temp"), ""
+    try:
+        proc = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--inside", name, str(step), root],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                                errors="replace", creationflags=0x08000000,
+                                env={**os.environ, **runner.offline(), "YTDL_TEST_DATA_DIR": data, "TEMP": temp, "TMP": temp,
+                                     # Nobody sees this desktop: windows may come forward and take the keyboard.
+                                     "YTDL_TEST_BEHIND": "", "PYTHONIOENCODING": "utf-8", "YTDL_TEST_REPORT": report})
+        group = runner.Together(proc._handle)
+        try:
+            out = proc.communicate(timeout=limit)[0]
+        except subprocess.TimeoutExpired:
+            late = f"\n{'still running' if proc.poll() is None else 'something it started is still running'} after {limit:g} s"
+            group.close()
+            out = proc.communicate(timeout=30)[0]
+        finally:
+            group.close()
+        with open(report, encoding="utf-8") as f:
+            told = [json.loads(x) for x in f if x.endswith("\n")]
+    finally:
+        os.remove(report)
+    errors = runner.app_errors(data)
+    if ["started"] in told and not any(os.path.isfile(os.path.join(x, "YT Downloader.log")) for x in (data, temp)) \
+            or errors[:len(before)] != before:
+        return f"{out}\nthe app's log is gone or was replaced, so nobody knows what went wrong", errors
+    return verdict(proc.returncode or bool(late), out + late, told, errors[len(before):]), errors
+
+
 def main(argv) -> int:
-    root = os.path.abspath(argv[argv.index("--app") + 1]) if "--app" in argv else ROOT
-    names = [argv[argv.index("--only") + 1]] if "--only" in argv else list(CHECKS)
-    failed = 0
+    o = runner.options(argv, values=("--only", "--app", "--limit"))
+    root, limit = os.path.abspath(o.get("--app", ROOT)), runner.seconds(o.get("--limit"), 0)
+    if not os.path.isfile(os.path.join(root, "app.py")):
+        runner.refuse(f"There is no app.py in {root}.")
+    with open(os.path.join(root, "app.py"), encoding="utf-8") as f:
+        if "YTDL_TEST_DATA_DIR" not in f.read():
+            runner.refuse(f"The app in {root} is too old for these checks: it would use its real settings and list.")
+    names = runner.pick(o.get("--only"), CHECKS)
+    if not os.environ.get("YTDL_TEST_DESKTOP"):
+        runner.end_together()
+        return runner.on_hidden_desktop([os.path.abspath(__file__), *argv])
+    passed = 0
     for name in names:
         data = tempfile.mkdtemp(prefix="ytdl_app_")
-        temp = os.path.join(data, "temp")  # never the real one: the app removes its old installers there
-        os.mkdir(temp)
-        why = ""
-        for step in range(len(CHECKS[name])):
-            proc = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--inside", name, str(step), root],
-                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
-                                    errors="replace", creationflags=0x08000000,
-                                    env=dict(os.environ, YTDL_TEST_DATA_DIR=data, TEMP=temp, TMP=temp, YTDL_TEST_BEHIND="1",
-                                             PYTHONIOENCODING="utf-8"))
-            try:
-                out = proc.communicate(timeout=90)[0]
-            except subprocess.TimeoutExpired:
-                subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
-                out = proc.communicate()[0] + "\nstill running after 90 s"
-            if proc.returncode:
-                why = out.strip() or f"ended with code {proc.returncode}"
-                break
-        shutil.rmtree(data, ignore_errors=True)
-        failed += bool(why)
+        os.mkdir(os.path.join(data, "temp"))  # never the real one: the app removes its old installers there
+        why, errors, ran = "", [], 0
+        try:
+            for step, fn in enumerate(CHECKS[name]):
+                why, errors = run_step(name, step, root, data, limit or getattr(fn, "limit", LIMIT), errors)
+                ran += 1
+                if why:
+                    break
+        finally:
+            shutil.rmtree(data, ignore_errors=True)
+        if not why and ran != len(CHECKS[name]) or not ran:
+            why = f"only {ran} of its {len(CHECKS[name])} steps ran"
+        passed += not why
         print(f"FAIL  {name}: {why.splitlines()[-1]}\n{why}" if why else f"PASS  {name}", flush=True)
-    print(f"\n{len(names) - failed} passed, {failed} failed")
-    return 1 if failed else 0
+    print(f"\n{passed} passed, {len(names) - passed} failed")
+    return 0 if names and passed == len(names) else 1
 
 
+runner.extra(globals())
 if __name__ == "__main__":
-    if "--inside" in sys.argv:
-        i = sys.argv.index("--inside")
-        inside(sys.argv[i + 1], int(sys.argv[i + 2]), sys.argv[i + 3])
+    if sys.argv[1:2] == ["--inside"]:
+        inside(sys.argv[2], int(sys.argv[3]), sys.argv[4])
     sys.exit(main(sys.argv[1:]))

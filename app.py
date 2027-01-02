@@ -1,7 +1,7 @@
 """YT Downloader — paste a link, pick a quality, download. Powered by yt-dlp."""
 from __future__ import annotations
 
-APP_VERSION = "1.9.1"  # the one place the version is written
+APP_VERSION = "1.9.2"  # the one place the version is written
 GITHUB_REPO = "alistotleLB/YT-Downloader"
 GITHUB_URL = f"https://github.com/{GITHUB_REPO}"
 
@@ -58,8 +58,8 @@ LOOKUP_TIMEOUT = 60  # seconds before a lookup is abandoned
 SETTINGS_VERSION = 1
 BUSY = ("queued", "fetching", "downloading", "processing")
 PARALLEL = 2  # downloads running at the same time
-# Playlist downloads are switched off for now (Ali, 2026-12-05): a playlist link shows a warning, and a
-# video link with list= downloads that one video. The playlist code stays; set True to bring it back.
+# Playlist downloads are switched off: a playlist link shows a warning, and a video link with list= downloads
+# that one video. The playlist code stays; True switches it on.
 PLAYLISTS = False
 NO_PLAYLISTS = "Downloading playlists is not supported yet."
 HELD_DOWNLOAD = "Updating the engine. Your download starts when that's done."
@@ -67,7 +67,7 @@ HELD_DOWNLOAD = "Updating the engine. Your download starts when that's done."
 # --------------------------------------------------------------------------- #
 # Look & feel
 # --------------------------------------------------------------------------- #
-# Dark neutral with one amber accent (Ali's mockup, 2026-12-05). Amber is for actions, selection and
+# Dark neutral with one amber accent. Amber is for actions, selection and
 # progress; status colours always come with words. "Needs you" is orange so it never reads as progress.
 BG = "#141619"          # window
 HEAD = "#16181A"        # top bar
@@ -3080,17 +3080,30 @@ class App(ctk.CTk):
             self._quit_now()
 
     def _ask_to_quit(self):
-        running = sum(1 for r in self._busy_rows() if r.status != "queued")
+        running = [r for r in self._busy_rows() if r.status != "queued"]
         if running:
-            body = (f"{running} download{'s are' if running > 1 else ' is'} still running. If you quit now, "
-                    f"{'they are' if running > 1 else 'it is'} paused, and you can resume when you open "
-                    "YT Downloader again. Your list and the downloads waiting in it are kept.")
-            if any(not r.can_pause for r in self._busy_rows() if r.status != "queued"):
-                body += " Parts of a video start again from the beginning."
-            self._quit_dialog = ConfirmDialog(self, "Quit while downloading?", body, "Keep downloading",
-                                              "Quit", on_confirm=self._quit_now)
+            self._quit_dialog = ConfirmDialog(self, "Quit while downloading?", self._quit_warning(running),
+                                              "Keep downloading", "Quit", on_confirm=self._quit_now)
             return
         self._quit_now()
+
+    @staticmethod
+    def _quit_warning(running) -> str:
+        """What Quit really does to the downloads running now (see _stop_everything)."""
+        n = len(running)
+        again = sum(1 for r in running if r.status == "processing" or not r.can_pause)  # these start over
+        paused, body = n - again, f"{n} download{'s are' if n > 1 else ' is'} still running. "
+        if all(r.can_pause and r.status == "processing" for r in running):
+            body += f"{'They are' if n > 1 else 'It is'} just being finished. "
+        if paused:
+            who = f"{paused} {'are' if paused > 1 else 'is'}" if again else "they are" if n > 1 else "it is"
+            body += f"If you quit now, {who} paused, and you can resume when you open YT Downloader again. "
+            if again:
+                body += f"The other {f'{again} start' if again > 1 else 'one starts'} again from the beginning. "
+        else:
+            body += (f"If you quit now, {'they start' if n > 1 else 'it starts'} again from the beginning when you open "
+                     "YT Downloader again. ")
+        return body + "Your list and the downloads waiting in it are kept."
 
     def _quit_now(self, then=None):
         """Stop the downloads, save the list, run `then`, end. Running downloads are paused (their unfinished files
@@ -4056,8 +4069,8 @@ class App(ctk.CTk):
                     return False
                 time.sleep(0 if late else pause)
         try:
-            entries = json.loads(text.decode("utf-8")).get("rows") or []
-            if not isinstance(entries, list):
+            entries = json.loads(text.decode("utf-8"))["rows"]
+            if not isinstance(entries, list):  # an empty one is fine; nothing at all, or false, is damage
                 raise ValueError("no list of downloads in it")
         except Exception:  # noqa: BLE001 - a damaged file: start with an empty list, keep the file
             LOG.warning("download list could not be read; set aside as queue.json.bad:\n%s",
